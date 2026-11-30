@@ -859,7 +859,7 @@ requires-dist = [
     { name = "apscheduler", specifier = ">=3.10" },
     { name = "exchange-calendars", specifier = ">=4.13.2" },
     { name = "fedtools", specifier = ">=0.0.7" },
-    { name = "httpx", specifier = "<0.29" },
+    { name = "httpx", specifier = "<0.30" },
     { name = "lseg-data" },
     { name = "numpy", specifier = ">=1.24.0" },
     { name = "openpyxl", specifier = ">=3.1.0" },
