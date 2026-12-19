@@ -3,6 +3,8 @@
 from datetime import date
 from unittest.mock import patch
 
+import httpx
+
 from lseg_toolkit.timeseries.boe.models import BoEMeeting, RateDecision
 
 BOE_HTML = """
@@ -130,7 +132,7 @@ class TestFetchBoEMeetings:
     def test_falls_back_when_iadb_unreachable(self, mock_rate, mock_future):
         from lseg_toolkit.timeseries.boe.fetcher import fetch_boe_meetings
 
-        mock_rate.side_effect = RuntimeError("BoE IADB unreachable")
+        mock_rate.side_effect = httpx.ConnectError("BoE IADB unreachable")
         mock_future.return_value = [
             BoEMeeting(meeting_date=date(2026, 3, 20), source="boe_calendar")
         ]
@@ -155,3 +157,16 @@ class TestFetchBoEMeetings:
         assert decision_dates == [date(2024, 8, 1), date(2024, 11, 7)]
         assert meetings[1].decision == RateDecision.CUT
         assert meetings[1].rate_change_bps == -25
+
+
+def test_section_does_not_relabel_footer_dates():
+    from lseg_toolkit.timeseries.boe import parse_future_boe_meetings
+
+    html = """
+    2027 provisional dates
+    Thursday 4 February
+    Thursday 19 March 2026
+    <footer>Thursday 7 October</footer>
+    """
+    meetings = parse_future_boe_meetings(html, today=date(2026, 1, 1))
+    assert [m.meeting_date for m in meetings] == [date(2027, 2, 4)]

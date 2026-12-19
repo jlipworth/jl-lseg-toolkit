@@ -3,6 +3,8 @@
 from datetime import date
 from unittest.mock import patch
 
+import httpx
+
 from lseg_toolkit.timeseries.boc.models import BoCMeeting, RateDecision
 
 BOC_HTML = """
@@ -47,7 +49,7 @@ class TestFetchBoCMeetings:
     def test_falls_back_when_valet_unreachable(self, mock_rate, mock_future):
         from lseg_toolkit.timeseries.boc.fetcher import fetch_boc_meetings
 
-        mock_rate.side_effect = RuntimeError("Valet 503")
+        mock_rate.side_effect = httpx.ConnectError("Valet 503")
         mock_future.return_value = [
             BoCMeeting(meeting_date=date(2026, 4, 16), source="boc_calendar")
         ]

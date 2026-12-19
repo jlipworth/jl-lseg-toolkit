@@ -3,20 +3,14 @@ Pydantic models for FOMC data.
 """
 
 from datetime import date
-from enum import StrEnum
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
-
-class RateDecision(StrEnum):
-    """FOMC rate decision type."""
-
-    CUT = "cut"
-    HIKE = "hike"
-    HOLD = "hold"
+from lseg_toolkit.timeseries._meetings.models import BaseMeeting
+from lseg_toolkit.timeseries._meetings.models import RateDecision as RateDecision
 
 
-class FOMCMeeting(BaseModel):
+class FOMCMeeting(BaseMeeting):
     """FOMC meeting record."""
 
     meeting_date: date = Field(..., description="Announcement date (day 2 of meeting)")

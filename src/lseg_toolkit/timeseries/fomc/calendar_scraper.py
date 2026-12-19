@@ -7,8 +7,7 @@ from __future__ import annotations
 import re
 from datetime import date
 
-import httpx
-
+from lseg_toolkit.timeseries._meetings.calendar import MONTHS, fetch_html
 from lseg_toolkit.timeseries.fomc.models import FOMCMeeting
 
 FED_FOMC_CALENDAR_URL = (
@@ -16,58 +15,30 @@ FED_FOMC_CALENDAR_URL = (
 )
 
 _YEAR_BLOCK_RE = re.compile(
-    r'<h4><a id="[^"]+">(\d{4}) FOMC Meetings</a></h4></div>(.*?)(?=<div class="panel panel-default"><div class="panel-heading"><h4><a id="|</body>)',
-    re.S,
+    r"<h4\b[^>]*>\s*<a\b[^>]*>\s*(\d{4})\s+FOMC\s+Meetings\s*</a>\s*</h4>"
+    r"(.*?)(?=<h4\b[^>]*>\s*<a\b|</body>|\Z)",
+    re.S | re.I,
 )
 _ROW_RE = re.compile(
     r'<div class="(?:fomc-meeting--shaded )?row fomc-meeting"[^>]*>.*?<div class="[^"]*fomc-meeting__month[^"]*"><strong>([^<]+)</strong></div>.*?<div class="fomc-meeting__date[^"]*">([^<]+)</div>',
     re.S,
 )
 
-_MONTH_NUMBERS = {
-    "jan": 1,
-    "january": 1,
-    "feb": 2,
-    "february": 2,
-    "mar": 3,
-    "march": 3,
-    "apr": 4,
-    "april": 4,
-    "may": 5,
-    "jun": 6,
-    "june": 6,
-    "jul": 7,
-    "july": 7,
-    "aug": 8,
-    "august": 8,
-    "sep": 9,
-    "sept": 9,
-    "september": 9,
-    "oct": 10,
-    "october": 10,
-    "nov": 11,
-    "november": 11,
-    "dec": 12,
-    "december": 12,
-}
-
 
 def fetch_fomc_calendar_html(url: str = FED_FOMC_CALENDAR_URL) -> str:
     """Fetch the official Federal Reserve FOMC calendar page."""
-    response = httpx.get(url, timeout=30.0, follow_redirects=True)
-    response.raise_for_status()
-    return response.text
+    return fetch_html(url)
 
 
 def _parse_month_range(month_text: str) -> tuple[int, int]:
     parts = [
         part.strip().lower() for part in month_text.replace("&nbsp;", " ").split("/")
     ]
-    if not parts:
+    if not all(part in MONTHS for part in parts):
         raise ValueError(f"Could not parse month text: {month_text!r}")
 
-    start_month = _MONTH_NUMBERS[parts[0]]
-    end_month = _MONTH_NUMBERS[parts[-1]]
+    start_month = MONTHS[parts[0]]
+    end_month = MONTHS[parts[-1]]
     return start_month, end_month
 
 
@@ -101,19 +72,24 @@ def parse_future_fomc_meetings(
     for year_text, block in _YEAR_BLOCK_RE.findall(html):
         year = int(year_text)
         for month_text, day_text in _ROW_RE.findall(block):
-            start_month, end_month = _parse_month_range(month_text)
-            start_day, end_day = _parse_day_range(day_text)
-
+            try:
+                start_month, end_month = _parse_month_range(month_text)
+                start_day, end_day = _parse_day_range(day_text)
+                start = date(year, start_month, start_day)
+                end_year = year + 1 if (start_month, end_month) == (12, 1) else year
+                end = date(end_year, end_month, end_day)
+            except ValueError:
+                continue
+            if end < start or end < today:
+                continue
             meeting = FOMCMeeting(
-                meeting_date=date(year, end_month, end_day),
-                meeting_start_date=date(year, start_month, start_day),
+                meeting_date=end,
+                meeting_start_date=start,
                 has_sep=end_month in (3, 6, 9, 12),
                 has_presser=True,
-                is_scheduled=True,
                 source="fed_calendar",
             )
-            if meeting.meeting_date >= today:
-                meetings.append(meeting)
+            meetings.append(meeting)
 
     meetings.sort(key=lambda meeting: meeting.meeting_date)
     return meetings
