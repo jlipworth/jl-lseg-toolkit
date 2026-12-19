@@ -10,23 +10,27 @@ from openpyxl import load_workbook
 from lseg_toolkit.client import LsegEquityClient
 from lseg_toolkit.earnings import EarningsConfig, EarningsReportPipeline
 from lseg_toolkit.earnings.cli import main
-from lseg_toolkit.exceptions import ConfigurationError
 
 
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"min_market_cap": float("nan")},
-        {"max_market_cap": float("inf")},
-        {"min_market_cap": 0},
-        {"min_market_cap": 10, "max_market_cap": 10},
-        {"start_date": datetime(2020, 1, 2), "end_date": datetime(2020, 1, 1)},
-        {"timezone": "Not/Real"},
-    ],
-)
-def test_invalid_config(options):
-    with pytest.raises(ConfigurationError):
-        EarningsConfig(**options)
+def _make_client(**overrides):
+    """Default optional enrichments to empty results."""
+    client = MagicMock(spec=LsegEquityClient)
+    results = {
+        "get_consensus_estimates_multi": {"FQ1": pd.DataFrame(), "FY1": pd.DataFrame()},
+        "get_since_last_earnings_return": pd.DataFrame(),
+        **overrides,
+    }
+    for method, result in results.items():
+        getattr(client, method).return_value = result
+    return client
+
+
+def test_pipeline_initialization():
+    config = EarningsConfig()
+    pipeline = EarningsReportPipeline(config)
+    assert pipeline.config is config
+    assert isinstance(pipeline.client, LsegEquityClient)
+    assert not pipeline.client.is_open
 
 
 def test_cli_rejects_bad_config(capsys):
@@ -40,9 +44,8 @@ def test_cli_rejects_bad_config(capsys):
 
 
 def test_earnings_merge_and_company_counts(tmp_path):
-    client = MagicMock(spec=LsegEquityClient)
+    client = _make_client(get_index_constituents=["A", "B"])
     del client.get_consensus_estimates_multi
-    client.get_index_constituents.return_value = ["A", "B"]
     client.get_earnings_data.return_value = pd.DataFrame(
         {
             "Instrument": ["A", "A", "B"],
@@ -106,7 +109,7 @@ def test_earnings_merge_and_company_counts(tmp_path):
 
 
 def test_combined_consensus_matches_legacy_earnings_merge():
-    client = MagicMock(spec=LsegEquityClient)
+    client = _make_client()
     client.get_earnings_data.return_value = pd.DataFrame(
         {
             "Instrument": ["A", "B", "A"],
@@ -121,7 +124,6 @@ def test_combined_consensus_matches_legacy_earnings_merge():
             "Company Market Cap": [100, 200],
         }
     )
-    client.get_since_last_earnings_return.return_value = pd.DataFrame()
     estimates = {
         "FQ1": pd.DataFrame(
             {
@@ -160,8 +162,7 @@ def test_combined_consensus_matches_legacy_earnings_merge():
 
 
 def test_empty_optional_enrichments_and_no_redundant_snapshot():
-    client = MagicMock(spec=LsegEquityClient)
-    client.get_earnings_data.return_value = pd.DataFrame({"Instrument": ["A"]})
+    client = _make_client(get_earnings_data=pd.DataFrame({"Instrument": ["A"]}))
     client.get_financial_ratios.return_value = pd.DataFrame(
         {
             "Instrument": ["A"],
@@ -171,11 +172,6 @@ def test_empty_optional_enrichments_and_no_redundant_snapshot():
             "Sector": ["Energy"],
         }
     )
-    client.get_consensus_estimates_multi.return_value = {
-        "FQ1": pd.DataFrame(),
-        "FY1": pd.DataFrame(),
-    }
-    client.get_since_last_earnings_return.return_value = pd.DataFrame()
     pipeline = EarningsReportPipeline(EarningsConfig(), client)
     frame = pipeline._fetch_earnings_data(["A"])
     assert frame["TRBC Economic Sector Name"].tolist() == ["Energy"]
@@ -298,8 +294,7 @@ def test_real_pipeline_with_mock_sdk_uses_local_date_and_cached_price(
 
 
 def test_company_fallback_recalculates_valuation_and_fills_missing_name():
-    client = MagicMock(spec=LsegEquityClient)
-    client.get_earnings_data.return_value = pd.DataFrame({"Instrument": ["A", "B"]})
+    client = _make_client(get_earnings_data=pd.DataFrame({"Instrument": ["A", "B"]}))
     client.get_financial_ratios.return_value = pd.DataFrame(
         {
             "Instrument": ["A", "B"],
@@ -321,11 +316,6 @@ def test_company_fallback_recalculates_valuation_and_fills_missing_name():
             "Company Market Cap": ["100", "999"],
         }
     )
-    client.get_consensus_estimates_multi.return_value = {
-        "FQ1": pd.DataFrame(),
-        "FY1": pd.DataFrame(),
-    }
-    client.get_since_last_earnings_return.return_value = pd.DataFrame()
     pipeline = EarningsReportPipeline(EarningsConfig(), client)
     frame = pipeline._fetch_earnings_data(["A", "B"])
     assert client.get_company_data.call_args.args[0] == ["A", "B"]

@@ -25,7 +25,7 @@ def test_get_jgb_tickers_rejects_unknown_tenors():
         jgb_module.get_jgb_tickers(["2Y", "99Y"])
 
 
-def test_extract_jgb_snapshot_normalizes_supported_schema(monkeypatch):
+def test_extract_jgb_snapshot_normalizes_supported_schema(bloomberg_session):
     snapshot_df = pd.DataFrame(
         [
             {
@@ -45,24 +45,13 @@ def test_extract_jgb_snapshot_normalizes_supported_schema(monkeypatch):
         ]
     )
 
-    class FakeSession:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return None
-
-        def get_reference_data(self, securities, fields):
-            assert securities == ["GJGB10 Index", "GJGB2 Index"]
-            assert fields == jgb_module.JGB_FIELDS
-            return snapshot_df
-
-    monkeypatch.setattr(
-        "lseg_toolkit.bloomberg.connection.BloombergSession", FakeSession
-    )
+    bloomberg_session.get_reference_data.return_value = snapshot_df
 
     result = jgb_module.extract_jgb_snapshot(["10Y", "2Y"])
 
+    bloomberg_session.get_reference_data.assert_called_once_with(
+        ["GJGB10 Index", "GJGB2 Index"], jgb_module.JGB_FIELDS
+    )
     assert list(result.columns) == [
         "tenor",
         "yield",
@@ -82,7 +71,7 @@ def test_extract_jgb_snapshot_normalizes_supported_schema(monkeypatch):
     assert set(result["source"]) == {"bloomberg"}
 
 
-def test_extract_jgb_historical_normalizes_supported_schema(monkeypatch):
+def test_extract_jgb_historical_normalizes_supported_schema(bloomberg_session):
     historical_df = pd.DataFrame(
         [
             {
@@ -100,23 +89,7 @@ def test_extract_jgb_historical_normalizes_supported_schema(monkeypatch):
         ]
     )
 
-    class FakeSession:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return None
-
-        def get_historical_data(self, securities, fields, start_date, end_date):
-            assert securities == ["GJGB10 Index", "GJGB2 Index"]
-            assert fields == ["PX_LAST"]
-            assert start_date == date(2026, 3, 1)
-            assert end_date == date(2026, 3, 24)
-            return historical_df
-
-    monkeypatch.setattr(
-        "lseg_toolkit.bloomberg.connection.BloombergSession", FakeSession
-    )
+    bloomberg_session.get_historical_data.return_value = historical_df
 
     result = jgb_module.extract_jgb_historical(
         start_date=date(2026, 3, 1),
@@ -124,6 +97,12 @@ def test_extract_jgb_historical_normalizes_supported_schema(monkeypatch):
         tenors=["10Y", "2Y"],
     )
 
+    bloomberg_session.get_historical_data.assert_called_once_with(
+        ["GJGB10 Index", "GJGB2 Index"],
+        ["PX_LAST"],
+        start_date=date(2026, 3, 1),
+        end_date=date(2026, 3, 24),
+    )
     assert list(result.columns) == [
         "date",
         "tenor",

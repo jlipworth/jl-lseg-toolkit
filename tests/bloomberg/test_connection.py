@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +15,61 @@ from lseg_toolkit.bloomberg.connection import (
 from lseg_toolkit.exceptions import ConfigurationError
 
 
+class Element:
+    def __init__(self, value):
+        self.value = value
+
+    def hasElement(self, key):
+        return key in self.value
+
+    def getElement(self, key):
+        return Element(self.value[key])
+
+    def getValue(self):
+        return self.value
+
+    def getElementAsString(self, key):
+        return self.value[key]
+
+    def getElementAsDatetime(self, key):
+        return self.value[key]
+
+    def numValues(self):
+        return len(self.value)
+
+    def getValueAsElement(self, index):
+        return Element(self.value[index])
+
+
+class Event(list):
+    def __init__(self, kind, *messages):
+        self.kind = kind
+        super().__init__(messages)
+
+    def eventType(self):
+        return self.kind
+
+
+def message(data, correlation=1, name="Response", *, key="securityData"):
+    msg = Element({key: data})
+    msg.correlationIds = lambda: [correlation]
+    msg.messageType = lambda: name
+    return msg
+
+
+def fake_session(*events):
+    api = MagicMock()
+    api.Event = SimpleNamespace(
+        RESPONSE=1, PARTIAL_RESPONSE=2, SESSION_STATUS=3, REQUEST_STATUS=4, TIMEOUT=5
+    )
+    with patch("lseg_toolkit.bloomberg.connection._import_blpapi", return_value=api):
+        session = BloombergSession()
+    session.connect()
+    session._session.sendRequest.return_value = 1
+    session._session.nextEvent.side_effect = events
+    return session
+
+
 def test_init_raises_configuration_error_when_blpapi_missing():
     with patch(
         "lseg_toolkit.bloomberg.connection.import_module",
@@ -25,64 +80,11 @@ def test_init_raises_configuration_error_when_blpapi_missing():
 
 
 def test_reference_data_normalizes_rows_without_live_session():
-    session = object.__new__(BloombergSession)
-    session._blpapi = SimpleNamespace(Event=SimpleNamespace(RESPONSE=1))
-    session._ref_data_service = SimpleNamespace(
-        createRequest=lambda name: SimpleNamespace(append=lambda *args, **kwargs: None)
-    )
-
-    class FakeFieldData:
-        def __init__(self, values):
-            self.values = values
-
-        def hasElement(self, name):
-            return name in self.values
-
-        def getElement(self, name):
-            return SimpleNamespace(getValue=lambda: self.values[name])
-
-    class FakeSecurity:
-        def __init__(self):
-            self.values = {"security": "GJGB10 Index"}
-            self.field_data = FakeFieldData({"PX_LAST": 2.19, "NAME": "JGB 10Y"})
-
-        def getElementAsString(self, name):
-            return self.values[name]
-
-        def hasElement(self, name):
-            return name == "fieldData"
-
-        def getElement(self, name):
-            if name == "fieldData":
-                return self.field_data
-            raise KeyError(name)
-
-    class FakeSecurityArray:
-        def numValues(self):
-            return 1
-
-        def getValueAsElement(self, index):
-            return FakeSecurity()
-
-    class FakeMessage:
-        def hasElement(self, name):
-            return name == "securityData"
-
-        def getElement(self, name):
-            return FakeSecurityArray()
-
-    class FakeEvent:
-        def __iter__(self):
-            return iter([FakeMessage()])
-
-        def eventType(self):
-            return 1
-
-    session._session = SimpleNamespace(
-        sendRequest=lambda request: None,
-        nextEvent=lambda timeout: FakeEvent(),
-    )
-
+    data = {
+        "security": "GJGB10 Index",
+        "fieldData": {"PX_LAST": 2.19, "NAME": "JGB 10Y"},
+    }
+    session = fake_session(Event(1, message([data])))
     df = session.get_reference_data(["GJGB10 Index"], ["PX_LAST", "NAME"])
 
     assert isinstance(df, pd.DataFrame)
@@ -92,66 +94,11 @@ def test_reference_data_normalizes_rows_without_live_session():
 
 
 def test_historical_data_normalizes_rows_without_live_session():
-    session = object.__new__(BloombergSession)
-    session._blpapi = SimpleNamespace(Event=SimpleNamespace(RESPONSE=1))
-
-    class FakeRequest:
-        def append(self, *args, **kwargs):
-            return None
-
-        def set(self, *args, **kwargs):
-            return None
-
-    session._ref_data_service = SimpleNamespace(
-        createRequest=lambda name: FakeRequest()
-    )
-
-    class FakeRowElement:
-        def hasElement(self, name):
-            return name in {"date", "PX_LAST"}
-
-        def getElementAsDatetime(self, name):
-            return SimpleNamespace(date=lambda: date(2026, 3, 24))
-
-        def getElement(self, name):
-            return SimpleNamespace(getValue=lambda: 2.19)
-
-    class FakeFieldData:
-        def numValues(self):
-            return 1
-
-        def getValueAsElement(self, index):
-            return FakeRowElement()
-
-    class FakeSecurityData:
-        def getElementAsString(self, name):
-            return "GJGB10 Index"
-
-        def hasElement(self, name):
-            return name == "fieldData"
-
-        def getElement(self, name):
-            return FakeFieldData()
-
-    class FakeMessage:
-        def hasElement(self, name):
-            return name == "securityData"
-
-        def getElement(self, name):
-            return FakeSecurityData()
-
-    class FakeEvent:
-        def __iter__(self):
-            return iter([FakeMessage()])
-
-        def eventType(self):
-            return 1
-
-    session._session = SimpleNamespace(
-        sendRequest=lambda request: None,
-        nextEvent=lambda timeout: FakeEvent(),
-    )
-
+    data = {
+        "security": "GJGB10 Index",
+        "fieldData": [{"date": datetime(2026, 3, 24), "PX_LAST": 2.19}],
+    }
+    session = fake_session(Event(1, message(data)))
     df = session.get_historical_data(
         ["GJGB10 Index"],
         ["PX_LAST"],
@@ -159,73 +106,28 @@ def test_historical_data_normalizes_rows_without_live_session():
         end_date=date(2026, 3, 24),
     )
 
+    assert df.loc[0, "date"] == date(2026, 3, 24)
     assert list(df.columns) == ["date", "security", "PX_LAST", "_security_error"]
     assert df.loc[0, "security"] == "GJGB10 Index"
     assert df.loc[0, "PX_LAST"] == 2.19
 
 
 def test_reference_data_raises_on_top_level_response_error():
-    session = object.__new__(BloombergSession)
-    session.host = "localhost"
-    session.port = 8194
-    session._blpapi = SimpleNamespace(Event=SimpleNamespace(RESPONSE=1))
-    session._ref_data_service = SimpleNamespace(
-        createRequest=lambda name: SimpleNamespace(append=lambda *args, **kwargs: None)
-    )
-
-    class FakeValue:
-        def __init__(self, value):
-            self.value = value
-
-        def getValue(self):
-            return self.value
-
-    class FakeResponseError:
-        def __init__(self):
-            self.values = {
-                "source": "rsfrdsvc2",
-                "code": -4002,
-                "category": "LIMIT",
-                "subcategory": "WORKFLOW_REVIEW_NEEDED",
-                "message": "Workflow review needed. [nid:19533]",
-            }
-
-        def hasElement(self, name):
-            return name in self.values
-
-        def getElement(self, name):
-            return FakeValue(self.values[name])
-
-    class FakeMessage:
-        def hasElement(self, name):
-            return name == "responseError"
-
-        def getElement(self, name):
-            if name == "responseError":
-                return FakeResponseError()
-            raise KeyError(name)
-
-    class FakeEvent:
-        def __iter__(self):
-            return iter([FakeMessage()])
-
-        def eventType(self):
-            return 1
-
-    session._session = SimpleNamespace(
-        sendRequest=lambda request: None,
-        nextEvent=lambda timeout: FakeEvent(),
-    )
-
+    error = {
+        "source": "rsfrdsvc2",
+        "code": -4002,
+        "category": "LIMIT",
+        "subcategory": "WORKFLOW_REVIEW_NEEDED",
+        "message": "Workflow review needed. [nid:19533]",
+    }
+    session = fake_session(Event(1, message(error, key="responseError")))
     with pytest.raises(BloombergError, match="WORKFLOW_REVIEW_NEEDED"):
         session.get_reference_data(["EURUSD Curncy"], ["PX_LAST"])
 
 
 def test_ensure_connected_raises_when_not_connected():
-    session = object.__new__(BloombergSession)
-    session._session = None
-    session._ref_data_service = None
-
+    session = fake_session()
+    session.disconnect()
     with pytest.raises(BloombergError):
         session._ensure_connected()
 
@@ -247,58 +149,6 @@ def test_format_bloomberg_error_appends_diagnostics():
     assert "Failed to start Bloomberg session." in message
     assert "Bloomberg Terminal" in message
     assert "nc -z localhost 8194" in message
-
-
-class Element:
-    def __init__(self, value):
-        self.value = value
-
-    def hasElement(self, key):
-        return key in self.value
-
-    def getElement(self, key):
-        return Element(self.value[key])
-
-    def getValue(self):
-        return self.value
-
-    def getElementAsString(self, key):
-        return self.value[key]
-
-    def numValues(self):
-        return len(self.value)
-
-    def getValueAsElement(self, index):
-        return Element(self.value[index])
-
-
-class Event(list):
-    def __init__(self, kind, *messages):
-        self.kind = kind
-        super().__init__(messages)
-
-    def eventType(self):
-        return self.kind
-
-
-def message(data, correlation=1, name="Response"):
-    msg = Element({"securityData": data})
-    msg.correlationIds = lambda: [correlation]
-    msg.messageType = lambda: name
-    return msg
-
-
-def fake_session(*events):
-    api = MagicMock()
-    api.Event = SimpleNamespace(
-        RESPONSE=1, PARTIAL_RESPONSE=2, SESSION_STATUS=3, REQUEST_STATUS=4, TIMEOUT=5
-    )
-    with patch("lseg_toolkit.bloomberg.connection._import_blpapi", return_value=api):
-        session = BloombergSession()
-    session.connect()
-    session._session.sendRequest.return_value = 1
-    session._session.nextEvent.side_effect = events
-    return session
 
 
 def test_unrelated_final_response_does_not_end_request():

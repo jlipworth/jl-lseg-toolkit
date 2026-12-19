@@ -39,10 +39,21 @@ def test_wrong_shape_app_config_is_ignored(tmp_path, value):
     assert _load_config_file(path) is None
 
 
+def test_bad_utf8_config_falls_back(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_bytes(b'{"app_key":"\xff"}')
+    assert _load_config_file(path) is None
+
+
 def test_app_key_is_trimmed(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"app_key": "  synthetic-key  "}))
     assert _load_config_file(path) == "synthetic-key"
+
+
+def _setup_inputs(monkeypatch, *answers):
+    responses = iter(("a" * 40, *answers))
+    monkeypatch.setattr("builtins.input", lambda _: next(responses))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
@@ -60,8 +71,7 @@ def test_setup_restricts_new_and_existing_credentials(
         path.chmod(0o644)
         path.parent.chmod(0o755)
     original_directory_mode = stat.S_IMODE(tmp_path.stat().st_mode)
-    responses = iter(["a" * 40, location, "y"])
-    monkeypatch.setattr("builtins.input", lambda _: next(responses))
+    _setup_inputs(monkeypatch, location, "y")
     previous_umask = os.umask(0o022)
     try:
         setup_app_key.main()
@@ -81,8 +91,7 @@ def test_setup_does_not_overwrite_symlink_target(tmp_path, monkeypatch):
     target = tmp_path / "target"
     target.write_text("unchanged")
     (tmp_path / ".lseg-config.json").symlink_to(target)
-    responses = iter(["a" * 40, "2", "y"])
-    monkeypatch.setattr("builtins.input", lambda _: next(responses))
+    _setup_inputs(monkeypatch, "2", "y")
     with pytest.raises(SystemExit) as error:
         setup_app_key.main()
     assert error.value.code == 1
@@ -96,8 +105,7 @@ def test_atomic_write_preserves_existing_credentials_on_failure(
     monkeypatch.chdir(tmp_path)
     path = tmp_path / ".lseg-config.json"
     path.write_text("original")
-    responses = iter(["a" * 40, "2", "y"])
-    monkeypatch.setattr("builtins.input", lambda _: next(responses))
+    _setup_inputs(monkeypatch, "2", "y")
 
     invoked = []
 
@@ -126,8 +134,7 @@ def test_setup_rejects_symlinked_global_directory(tmp_path, monkeypatch):
     target = tmp_path / "target"
     target.mkdir()
     (tmp_path / ".lseg").symlink_to(target, target_is_directory=True)
-    responses = iter(["a" * 40, "1"])
-    monkeypatch.setattr("builtins.input", lambda _: next(responses))
+    _setup_inputs(monkeypatch, "1")
     with pytest.raises(SystemExit) as error:
         setup_app_key.main()
     assert error.value.code == 1

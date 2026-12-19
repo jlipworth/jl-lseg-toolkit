@@ -1,7 +1,9 @@
 import argparse
+from unittest.mock import Mock
 
 import pytest
 
+from bloomberg_scripts._legacy import legacy_surface_message
 from lseg_toolkit.bloomberg.cli import create_parser, main, parse_date
 from lseg_toolkit.bloomberg.connection import BloombergError, format_bloomberg_error
 from lseg_toolkit.exceptions import ConfigurationError
@@ -30,39 +32,39 @@ def test_cli_supports_only_jgb_and_fx_atm_vol():
     assert set(choices.keys()) == {"jgb", "fx-atm-vol"}
 
 
-def test_main_reports_configuration_error(monkeypatch, capsys):
-    def raise_error(*args, **kwargs):
-        raise ConfigurationError(
-            "blpapi is not installed. Install Bloomberg support with `uv sync --group bloomberg`."
-        )
-
-    monkeypatch.setattr("lseg_toolkit.bloomberg.cli.extract_jgb_snapshot", raise_error)
-
-    exit_code = main(["jgb"])
-
-    captured = capsys.readouterr()
-    assert exit_code == 2
-    assert "Bloomberg configuration error:" in captured.err
-    assert "uv sync --group bloomberg" in captured.err
-
-
-def test_main_reports_runtime_error(monkeypatch, capsys):
-    def raise_error(*args, **kwargs):
-        raise BloombergError(
-            format_bloomberg_error("Failed to start Bloomberg session.")
-        )
-
+@pytest.mark.parametrize(
+    ("command", "extractor", "error", "exit_code", "category", "hint"),
+    [
+        (
+            "jgb",
+            "extract_jgb_snapshot",
+            ConfigurationError("Install with uv sync --group bloomberg"),
+            2,
+            "configuration",
+            "uv sync --group bloomberg",
+        ),
+        (
+            "fx-atm-vol",
+            "extract_fx_atm_vol_snapshot",
+            BloombergError(
+                format_bloomberg_error("Failed to start Bloomberg session.")
+            ),
+            1,
+            "runtime",
+            "nc -z localhost 8194",
+        ),
+    ],
+)
+def test_main_reports_error(
+    monkeypatch, capsys, command, extractor, error, exit_code, category, hint
+):
     monkeypatch.setattr(
-        "lseg_toolkit.bloomberg.cli.extract_fx_atm_vol_snapshot",
-        raise_error,
+        f"lseg_toolkit.bloomberg.cli.{extractor}", Mock(side_effect=error)
     )
-
-    exit_code = main(["fx-atm-vol"])
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert "Bloomberg runtime error:" in captured.err
-    assert "nc -z localhost 8194" in captured.err
+    assert main([command]) == exit_code
+    stderr = capsys.readouterr().err
+    assert f"Bloomberg {category} error:" in stderr
+    assert hint in stderr
 
 
 @pytest.mark.parametrize(
@@ -83,3 +85,15 @@ def test_cli_handles_partial_provider_failures(
     assert output.read_text().splitlines() == ["ticker", "A"]
     df.attrs.clear()
     assert main([command]) == 0
+
+
+def test_legacy_surface_message_points_to_supported_cli():
+    message = legacy_surface_message(
+        "bloomberg_scripts.jgb_yields",
+        replacement="bbg-extract jgb",
+        note="This path is retained for archaeology.",
+    )
+
+    assert "legacy/research Bloomberg path" in message
+    assert "bbg-extract jgb" in message
+    assert "docs/instruments/BLOOMBERG.md" in message
