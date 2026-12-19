@@ -1,6 +1,5 @@
 """Offline scheduler regressions for timezone and failed SQL transactions."""
 
-from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from unittest.mock import MagicMock
 
@@ -15,6 +14,8 @@ from lseg_toolkit.timeseries.scheduler.config import SchedulerConfig
 from lseg_toolkit.timeseries.scheduler.daemon import ExtractionDaemon
 from lseg_toolkit.timeseries.scheduler.jobs import ExtractionJob
 from lseg_toolkit.timeseries.scheduler.models import InstrumentSpec
+
+from .conftest import _job_row, make_mock_conn, tracking_transaction
 
 
 @pytest.mark.parametrize("month,expected_hour", [(1, 23), (7, 22)])
@@ -37,20 +38,12 @@ def test_environment_default_retention_matches_dataclass(monkeypatch):
     )
 
 
-def test_database_error_rolls_back_before_recording_instrument_failure(monkeypatch):
+def test_database_error_rolls_back_before_recording_instrument_failure(
+    fx_spec, monkeypatch
+):
     conn = MagicMock()
-    events = []
+    events = tracking_transaction(conn)
 
-    @contextmanager
-    def transaction():
-        events.append("begin")
-        try:
-            yield
-        except Exception:
-            events.append("rollback")
-            raise
-
-    conn.transaction = transaction
     monkeypatch.setattr(jobs, "get_instrument_state", lambda *_a: None)
 
     def fail_sql(*_args, **_kwargs):
@@ -65,10 +58,9 @@ def test_database_error_rolls_back_before_recording_instrument_failure(monkeypat
 
     monkeypatch.setattr(jobs, "upsert_instrument_state", record_state)
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
-    spec = InstrumentSpec("EURUSD", "EUR=", AssetClass.FX_SPOT, DataShape.QUOTE)
     result = job._extract_instrument(
         conn,
-        spec,
+        fx_spec,
         1,
         {"granularity": "daily", "lookback_days": 5, "max_chunk_days": 30},
     )
@@ -77,14 +69,13 @@ def test_database_error_rolls_back_before_recording_instrument_failure(monkeypat
 
 
 @pytest.mark.parametrize("chunk_days", [0, -1])
-def test_nonpositive_chunk_size_fails_without_fetching(chunk_days):
+def test_nonpositive_chunk_size_fails_without_fetching(fx_spec, chunk_days):
     client = MagicMock()
     job = ExtractionJob(1, client, SchedulerConfig())
-    spec = InstrumentSpec("EURUSD", "EUR=", AssetClass.FX_SPOT, DataShape.QUOTE)
     with pytest.raises(ValueError, match="max_chunk_days"):
         job._fetch_gap(
             MagicMock(),
-            spec,
+            fx_spec,
             1,
             date(2026, 1, 1),
             date(2026, 1, 2),
@@ -124,14 +115,19 @@ def test_default_ff_hourly_includes_sunday_not_saturday():
     assert trigger.get_next_fire_time(None, saturday).weekday() == 6
 
 
-def test_successful_empty_scheduler_chunks_record_coverage(monkeypatch):
+def test_successful_empty_scheduler_chunks_record_coverage(fx_spec, monkeypatch):
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
-    spec = InstrumentSpec("EURUSD", "EUR=", AssetClass.FX_SPOT, DataShape.QUOTE)
     monkeypatch.setattr(job, "_fetch_timeseries", lambda *_args: pd.DataFrame())
     coverage = MagicMock()
     monkeypatch.setattr(jobs, "save_fetch_coverage", coverage)
     job._fetch_gap(
-        MagicMock(), spec, 7, date(2026, 1, 1), date(2026, 1, 3), Granularity.HOURLY, 2
+        MagicMock(),
+        fx_spec,
+        7,
+        date(2026, 1, 1),
+        date(2026, 1, 3),
+        Granularity.HOURLY,
+        2,
     )
     assert [call.args[-2:] for call in coverage.call_args_list] == [
         (date(2026, 1, 1), date(2026, 1, 2)),
@@ -139,9 +135,8 @@ def test_successful_empty_scheduler_chunks_record_coverage(monkeypatch):
     ]
 
 
-def test_failed_scheduler_chunk_does_not_record_coverage(monkeypatch):
+def test_failed_scheduler_chunk_does_not_record_coverage(fx_spec, monkeypatch):
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
-    spec = InstrumentSpec("EURUSD", "EUR=", AssetClass.FX_SPOT, DataShape.QUOTE)
     monkeypatch.setattr(
         job, "_fetch_timeseries", MagicMock(side_effect=RuntimeError("provider failed"))
     )
@@ -150,7 +145,7 @@ def test_failed_scheduler_chunk_does_not_record_coverage(monkeypatch):
     with pytest.raises(RuntimeError, match="provider failed"):
         job._fetch_gap(
             MagicMock(),
-            spec,
+            fx_spec,
             7,
             date(2026, 1, 1),
             date(2026, 1, 3),
@@ -160,16 +155,15 @@ def test_failed_scheduler_chunk_does_not_record_coverage(monkeypatch):
     coverage.assert_not_called()
 
 
-def test_none_scheduler_response_is_a_failure_without_coverage(monkeypatch):
+def test_none_scheduler_response_is_a_failure_without_coverage(fx_spec, monkeypatch):
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
-    spec = InstrumentSpec("EURUSD", "EUR=", AssetClass.FX_SPOT, DataShape.QUOTE)
     monkeypatch.setattr(job, "_fetch_timeseries", lambda *_args: None)
     coverage = MagicMock()
     monkeypatch.setattr(jobs, "save_fetch_coverage", coverage)
     with pytest.raises(ValueError, match="No provider response"):
         job._fetch_gap(
             MagicMock(),
-            spec,
+            fx_spec,
             7,
             date(2026, 1, 5),
             date(2026, 1, 7),
@@ -179,12 +173,13 @@ def test_none_scheduler_response_is_a_failure_without_coverage(monkeypatch):
     coverage.assert_not_called()
 
 
-def test_incomplete_scheduler_coverage_does_not_advance_watermark(monkeypatch):
+def test_incomplete_scheduler_coverage_does_not_advance_watermark(
+    treasury_spec, monkeypatch
+):
     from lseg_toolkit.timeseries.cache import DateGap
 
     conn = MagicMock()
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
-    spec = InstrumentSpec("ZN", "TYc1", AssetClass.BOND_FUTURES, DataShape.OHLCV)
     monkeypatch.setattr(jobs, "get_instrument_state", lambda *_args: None)
     gap = DateGap(date(2026, 1, 5), date(2026, 1, 7))
     detector = MagicMock(return_value=[gap])
@@ -194,7 +189,7 @@ def test_incomplete_scheduler_coverage_does_not_advance_watermark(monkeypatch):
     monkeypatch.setattr(jobs, "upsert_instrument_state", state)
     result = job._extract_instrument(
         conn,
-        spec,
+        treasury_spec,
         7,
         {"granularity": "daily", "lookback_days": 5, "max_chunk_days": 30},
     )
@@ -203,20 +198,6 @@ def test_incomplete_scheduler_coverage_does_not_advance_watermark(monkeypatch):
     assert state.call_args.kwargs["success"] is False
     assert "last_date" not in state.call_args.kwargs
     assert detector.call_args.kwargs["refresh_mutable"] is False
-
-
-def _job_row(**overrides):
-    return {
-        "id": 1,
-        "name": "daily",
-        "enabled": True,
-        "schedule_cron": "0 18 * * mon-fri",
-        "instrument_group": "benchmark_fixings",
-        "granularity": "daily",
-        "lookback_days": 5,
-        "max_chunk_days": 30,
-        **overrides,
-    }
 
 
 @pytest.mark.parametrize(
@@ -250,7 +231,7 @@ def test_sdk_none_fails_without_coverage_or_watermark(monkeypatch, group, interv
     assert "last_date" not in state.call_args.kwargs
 
 
-def test_legacy_history_signature_still_works():
+def test_legacy_history_signature_still_works(fx_spec):
     client = MagicMock()
 
     def legacy_history(rics, start, end, interval):
@@ -264,9 +245,8 @@ def test_legacy_history_signature_still_works():
 
     client.get_history.side_effect = legacy_history
     job = ExtractionJob(1, client, SchedulerConfig())
-    spec = InstrumentSpec("EURUSD", "EUR=", AssetClass.FX_SPOT, DataShape.QUOTE)
     day = date(2026, 1, 1)
-    assert job._fetch_timeseries(spec, day, day, Granularity.DAILY).empty
+    assert job._fetch_timeseries(fx_spec, day, day, Granularity.DAILY).empty
     client.get_history.assert_called_once()
 
 
@@ -342,41 +322,40 @@ def test_backoff_and_failure_pause_do_not_touch_state(mocked_run):
     assert "2 skipped" in jobs.complete_run.call_args.kwargs["error_summary"]
 
 
-def test_utc_retry_and_capped_exponential_delay(monkeypatch):
+def test_utc_retry_and_capped_exponential_delay(fx_spec, monkeypatch, mock_db):
     from datetime import timedelta
 
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
+    conn, cur = mock_db
     monkeypatch.setattr(
         jobs, "get_instrument_state", lambda *_args: {"consecutive_failures": 2}
     )
     monkeypatch.setattr(
         jobs, "detect_gaps", MagicMock(side_effect=RuntimeError("offline"))
     )
-    spec = InstrumentSpec("EURUSD", "EUR=", AssetClass.FX_SPOT, DataShape.QUOTE)
     job = ExtractionJob(
         1, MagicMock(), SchedulerConfig(retry_base_delay=60, retry_max_delay=200)
     )
-    assert not job._extract_instrument(conn, spec, 7, _job_row()).success
+    assert not job._extract_instrument(conn, fx_spec, 7, _job_row()).success
     _, _, attempted, retry, _ = cur.execute.call_args.args[1]
     assert attempted.tzinfo is UTC and retry.tzinfo is UTC
     assert retry - attempted == timedelta(seconds=200)
 
 
 @pytest.mark.parametrize("interval", ["10min", "30min"])
-def test_intraday_retention_is_utc_and_reads_coverage_by_id(monkeypatch, interval):
+def test_intraday_retention_is_utc_and_reads_coverage_by_id(
+    fx_spec, monkeypatch, interval
+):
     from datetime import timedelta
 
     conn = MagicMock()
     job = ExtractionJob(1, MagicMock(), SchedulerConfig(intraday_retention_days=10))
-    spec = InstrumentSpec("EURUSD", "EUR=", AssetClass.FX_SPOT, DataShape.QUOTE)
     monkeypatch.setattr(jobs, "get_instrument_state", lambda *_args: None)
     monkeypatch.setattr(jobs, "upsert_instrument_state", MagicMock())
     coverage = MagicMock(return_value=[])
     monkeypatch.setattr(jobs, "load_fetch_coverage", coverage)
     monkeypatch.setattr(job, "_fetch_timeseries", lambda *_a: pd.DataFrame())
     result = job._extract_instrument(
-        conn, spec, 7, _job_row(granularity=interval, lookback_days=365)
+        conn, fx_spec, 7, _job_row(granularity=interval, lookback_days=365)
     )
     assert not result.success
     assert coverage.call_count == 2
@@ -438,9 +417,7 @@ def test_rejects_nonpositive_limits():
 def test_cleanup_skips_recent_or_owned_runs():
     from lseg_toolkit.timeseries.scheduler.state import interrupt_stale_runs
 
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
-    cur.rowcount = 2
+    conn, cur = make_mock_conn(rowcount=2)
     assert interrupt_stale_runs(conn) == 2
     sql = cur.execute.call_args.args[0]
     assert "started_at < NOW() - INTERVAL" in sql
@@ -536,11 +513,12 @@ def test_shutdown_during_probe_prevents_reconnect_and_waits_before_close():
     client.close.assert_called_once()
 
 
-def test_known_calendar_reloads_timestamps_by_id_before_watermark(monkeypatch):
+def test_known_calendar_reloads_timestamps_by_id_before_watermark(
+    treasury_spec, monkeypatch
+):
     from lseg_toolkit.timeseries import cache
 
     conn = MagicMock()
-    spec = InstrumentSpec("ZN", "TYc1", AssetClass.BOND_FUTURES, DataShape.OHLCV)
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
     expected = pd.date_range(end=datetime.now(UTC).date(), periods=3, tz="UTC")
     read = MagicMock(side_effect=[expected[:0], expected[:-1]])
@@ -552,7 +530,7 @@ def test_known_calendar_reloads_timestamps_by_id_before_watermark(monkeypatch):
     monkeypatch.setattr(
         cache, "get_instrument_id", MagicMock(side_effect=AssertionError)
     )
-    assert job._extract_instrument(conn, spec, 7, _job_row()).success
+    assert job._extract_instrument(conn, treasury_spec, 7, _job_row()).success
     assert read.call_count == 2
     for call in read.call_args_list:
         assert call.kwargs == {"instrument_id": 7, "data_shape": DataShape.OHLCV}
@@ -634,23 +612,13 @@ def test_daemon_reconnect_preserves_second_owner(monkeypatch):
     assert session._session_users == 0 and closed.call_count == 2
 
 
-def test_incomplete_calendar_rolls_back_writes_before_recording_failure(monkeypatch):
+def test_incomplete_calendar_rolls_back_writes_before_recording_failure(
+    treasury_spec, monkeypatch
+):
     conn = MagicMock()
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
-    spec = InstrumentSpec("ZN", "TYc1", AssetClass.BOND_FUTURES, DataShape.OHLCV)
     days = pd.date_range("2025-12-01", periods=2, tz="UTC")
-    events = []
-
-    @contextmanager
-    def transaction():
-        events.append("begin")
-        try:
-            yield
-        except Exception:
-            events.append("rollback")
-            raise
-        else:
-            events.append("commit")
+    events = tracking_transaction(conn)
 
     def history(*_args):
         assert events[-1] == "commit"
@@ -662,7 +630,6 @@ def test_incomplete_calendar_rolls_back_writes_before_recording_failure(monkeypa
         assert not kwargs["success"] and "last_date" not in kwargs
         events.append("record failure")
 
-    conn.transaction = transaction
     monkeypatch.setattr(
         job, "_extraction_window", lambda *_a: (days[0].date(), days[1].date())
     )
@@ -679,7 +646,7 @@ def test_incomplete_calendar_rolls_back_writes_before_recording_failure(monkeypa
         jobs, "save_fetch_coverage", lambda *_a: events.append("coverage")
     )
     monkeypatch.setattr(jobs, "upsert_instrument_state", state)
-    result = job._extract_instrument(conn, spec, 7, _job_row())
+    result = job._extract_instrument(conn, treasury_spec, 7, _job_row())
     assert not result.success and "incomplete" in result.error
     assert events == [
         "begin",

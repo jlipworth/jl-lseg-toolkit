@@ -27,36 +27,12 @@ from lseg_toolkit.timeseries.storage import (
     save_instrument,
     save_timeseries,
 )
-from lseg_toolkit.timeseries.storage.connection import close_pool
 from lseg_toolkit.timeseries.storage.fetch_coverage import (
     load_fetch_coverage,
     save_fetch_coverage,
 )
-from lseg_toolkit.timeseries.storage.pg_schema import SCHEMA_SQL
 
 pytestmark = pytest.mark.integration
-
-
-@pytest.fixture
-def postgres_dsn():
-    from testcontainers.postgres import PostgresContainer
-
-    with PostgresContainer(
-        "postgres:16-alpine",
-        username="storage_test",
-        password="storage_test",
-        dbname="storage_test",
-        driver=None,
-    ) as postgres:
-        dsn = postgres.get_connection_url()
-        with psycopg.connect(dsn) as conn:
-            conn.execute(
-                SCHEMA_SQL.replace(
-                    "CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;", ""
-                )
-            )
-        yield dsn
-        close_pool()
 
 
 @pytest.mark.parametrize(

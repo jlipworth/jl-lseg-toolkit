@@ -532,106 +532,26 @@ class TestEndToEndIntegration:
         assert len(stored) == result.total_rows
         assert_intraday_frame(stored, ["bid", "ask", "mid"])
 
-    def test_full_ois_pipeline_round_trip(self, tmp_path, short_date_range):
-        """Daily USD OIS pipeline should persist and reload rate-shaped data."""
-        from lseg_toolkit.timeseries.config import TimeSeriesConfig
-        from lseg_toolkit.timeseries.pipeline import TimeSeriesExtractionPipeline
-
-        require_storage()
-
-        config = TimeSeriesConfig(
-            symbols=["1M"],
-            asset_class=AssetClass.OIS,
-            start_date=short_date_range["start"],
-            end_date=short_date_range["end"],
-            granularity=Granularity.DAILY,
-            parquet_dir=str(tmp_path / "parquet"),
-            export_parquet=False,
-        )
-
-        clear_stored_range(
-            "USD1MOIS",
-            short_date_range["start"],
-            short_date_range["end"],
-            Granularity.DAILY,
-        )
-
-        pipeline = TimeSeriesExtractionPipeline(config, verbose=False)
-        result = pipeline.run()
-
-        assert result.success_count == 1
-        assert result.total_rows > 0
-
-        instrument, stored = load_stored_frame(
-            "USD1MOIS",
-            short_date_range["start"],
-            short_date_range["end"],
-            Granularity.DAILY,
-        )
-
-        assert instrument is not None
-        assert instrument["data_shape"] == "rate"
-        assert not stored.empty
-        assert len(stored) == result.total_rows
-        assert "rate" in stored.columns
-        assert stored["rate"].notna().all()
-
-    def test_full_treasury_yield_pipeline_round_trip(self, tmp_path, short_date_range):
-        """Daily US Treasury yield pipeline should persist and reload bond-shaped data."""
-        from lseg_toolkit.timeseries.config import TimeSeriesConfig
-        from lseg_toolkit.timeseries.pipeline import TimeSeriesExtractionPipeline
-
-        require_storage()
-
-        config = TimeSeriesConfig(
-            symbols=["10Y"],
-            asset_class=AssetClass.GOVT_YIELD,
-            start_date=short_date_range["start"],
-            end_date=short_date_range["end"],
-            granularity=Granularity.DAILY,
-            parquet_dir=str(tmp_path / "parquet"),
-            export_parquet=False,
-        )
-
-        clear_stored_range(
-            "US10YT",
-            short_date_range["start"],
-            short_date_range["end"],
-            Granularity.DAILY,
-        )
-
-        pipeline = TimeSeriesExtractionPipeline(config, verbose=False)
-        result = pipeline.run()
-
-        assert result.success_count == 1
-        assert result.total_rows > 0
-
-        instrument, stored = load_stored_frame(
-            "US10YT",
-            short_date_range["start"],
-            short_date_range["end"],
-            Granularity.DAILY,
-        )
-
-        assert instrument is not None
-        assert instrument["data_shape"] == "bond"
-        assert not stored.empty
-        assert len(stored) == result.total_rows
-        assert "yield" in stored.columns
-        assert stored["yield"].notna().all()
-
-    def test_full_explicit_sovereign_yield_pipeline_round_trip(
-        self, tmp_path, short_date_range
+    @pytest.mark.parametrize(
+        "asset,symbol,stored_symbol,shape,columns",
+        [
+            (AssetClass.OIS, "1M", "USD1MOIS", "rate", ("rate",)),
+            (AssetClass.GOVT_YIELD, "10Y", "US10YT", "bond", ("yield",)),
+            (AssetClass.GOVT_YIELD, "DE10Y", "DE10YT", "bond", ("yield",)),
+            (AssetClass.FRA, "1X4", "USD1X4F", "rate", ("bid", "ask")),
+        ],
+    )
+    def test_daily_pipeline_round_trip(
+        self, tmp_path, short_date_range, asset, symbol, stored_symbol, shape, columns
     ):
-        """Explicit non-US sovereign symbols should round-trip through bond storage."""
         from lseg_toolkit.timeseries.config import TimeSeriesConfig
         from lseg_toolkit.timeseries.pipeline import TimeSeriesExtractionPipeline
 
         require_storage()
 
         config = TimeSeriesConfig(
-            symbols=["DE10Y"],
-            asset_class=AssetClass.GOVT_YIELD,
+            symbols=[symbol],
+            asset_class=asset,
             start_date=short_date_range["start"],
             end_date=short_date_range["end"],
             granularity=Granularity.DAILY,
@@ -640,7 +560,7 @@ class TestEndToEndIntegration:
         )
 
         clear_stored_range(
-            "DE10YT",
+            stored_symbol,
             short_date_range["start"],
             short_date_range["end"],
             Granularity.DAILY,
@@ -653,64 +573,20 @@ class TestEndToEndIntegration:
         assert result.total_rows > 0
 
         instrument, stored = load_stored_frame(
-            "DE10YT",
+            stored_symbol,
             short_date_range["start"],
             short_date_range["end"],
             Granularity.DAILY,
         )
 
         assert instrument is not None
-        assert instrument["data_shape"] == "bond"
+        assert instrument["data_shape"] == shape
         assert not stored.empty
         assert len(stored) == result.total_rows
-        assert "yield" in stored.columns
-        assert stored["yield"].notna().all()
-
-    def test_full_fra_pipeline_round_trip(self, tmp_path, short_date_range):
-        """Daily FRA pipeline should persist and reload rate-shaped data."""
-        from lseg_toolkit.timeseries.config import TimeSeriesConfig
-        from lseg_toolkit.timeseries.pipeline import TimeSeriesExtractionPipeline
-
-        require_storage()
-
-        config = TimeSeriesConfig(
-            symbols=["1X4"],
-            asset_class=AssetClass.FRA,
-            start_date=short_date_range["start"],
-            end_date=short_date_range["end"],
-            granularity=Granularity.DAILY,
-            parquet_dir=str(tmp_path / "parquet"),
-            export_parquet=False,
-        )
-
-        clear_stored_range(
-            "USD1X4F",
-            short_date_range["start"],
-            short_date_range["end"],
-            Granularity.DAILY,
-        )
-
-        pipeline = TimeSeriesExtractionPipeline(config, verbose=False)
-        result = pipeline.run()
-
-        assert result.success_count == 1
-        assert result.total_rows > 0
-
-        instrument, stored = load_stored_frame(
-            "USD1X4F",
-            short_date_range["start"],
-            short_date_range["end"],
-            Granularity.DAILY,
-        )
-
-        assert instrument is not None
-        assert instrument["data_shape"] == "rate"
-        assert not stored.empty
-        assert len(stored) == result.total_rows
-        assert "bid" in stored.columns
-        assert "ask" in stored.columns
-        assert stored["bid"].notna().any()
-        assert stored["ask"].notna().any()
+        for column in columns:
+            assert column in stored.columns
+            present = stored[column].notna()
+            assert present.any() if asset == AssetClass.FRA else present.all()
 
     def test_full_intraday_fed_funds_pipeline_round_trip(
         self, tmp_path, intraday_date_range
@@ -762,7 +638,3 @@ class TestEndToEndIntegration:
         )
         assert stored["session_date"].notna().all()
         assert stored["source_contract"].str.startswith("FF").all()
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v", "-m", "integration"])

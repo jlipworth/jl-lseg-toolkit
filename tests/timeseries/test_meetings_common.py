@@ -17,6 +17,8 @@ from lseg_toolkit.timeseries import boc, boe, ecb, fomc
 from lseg_toolkit.timeseries._meetings import history, storage
 from lseg_toolkit.timeseries._meetings.models import BaseMeeting, RateDecision
 
+from .conftest import make_mock_conn
+
 DAY = date(2026, 1, 1)
 BANKS = [
     (boc, boc.BoCMeeting, "boc_calendar", "fetch_target_rate_history"),
@@ -49,6 +51,38 @@ def test_bank_exports_and_defaults(bank, model, source, provider):
     assert len(model.model_fields) == 15
     assert meeting.source == source
     assert meeting.has_presser == (bank is ecb)
+
+
+@pytest.mark.parametrize("bank,model,source,provider", BANKS)
+def test_calendar_only_fallback_when_history_unavailable(
+    bank, model, source, provider, monkeypatch
+):
+    name = bank.__name__.split(".")[-1]
+    error = (
+        httpx.ConnectError("Rate service unavailable")
+        if bank in (boc, boe)
+        else ValueError("FRED_API_KEY environment variable not set")
+    )
+    monkeypatch.setattr(bank.fetcher, provider, MagicMock(side_effect=error))
+    day = {
+        boc: date(2026, 4, 16),
+        boe: date(2026, 3, 20),
+        ecb: date(2026, 3, 11),
+        fomc: date(2025, 1, 29),
+    }[bank]
+    if bank is fomc:
+        monkeypatch.setattr(
+            bank.fetcher, "fetch_fomc_dates_from_fedtools", lambda: [day]
+        )
+        future = []
+    else:
+        future = [model(meeting_date=day, source=source)]
+    monkeypatch.setattr(bank.fetcher, f"fetch_future_{name}_meetings", lambda: future)
+    (meeting,) = getattr(bank, f"fetch_{name}_meetings")(
+        allow_missing_rate_history=True
+    )
+    assert meeting.meeting_date == day
+    assert meeting.rate_upper is meeting.rate_lower is None
 
 
 @pytest.mark.parametrize("bank,provider", [(b, p) for b, _, _, p in BANKS])
@@ -138,9 +172,8 @@ def test_upsert_partial_then_explicit_zeroes(bank, model, source):
 
 
 @pytest.mark.parametrize("bank,model,source", [row[:3] for row in BANKS])
-def test_bulk_uses_one_cursor_and_transaction(bank, model, source):
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
+def test_bulk_uses_one_cursor_and_transaction(bank, model, source, mock_db):
+    conn, cur = mock_db
     name = bank.__name__.split(".")[-1]
     upsert = getattr(bank, f"upsert_{name}_meetings")
     assert upsert(conn, []) == 0
@@ -162,9 +195,7 @@ def test_bulk_uses_one_cursor_and_transaction(bank, model, source):
 
 
 def test_single_upsert_and_filtered_query():
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
-    cur.fetchone.return_value = {"id": 42}
+    conn, cur = make_mock_conn(fetchone={"id": 42})
     assert fomc.upsert_fomc_meeting(conn, fomc.FOMCMeeting(meeting_date=DAY)) == 42
     conn.cursor.assert_called_once_with(row_factory=dict_row)
     assert "RETURNING id" in cur.execute.call_args.args[0].as_string()
@@ -180,14 +211,25 @@ def test_single_upsert_and_filtered_query():
         storage.get_count(conn, "other_table")
 
 
-@pytest.mark.parametrize(
-    "build",
-    [
-        boc.fetcher.build_boc_meetings_from_dates,
-        boe.fetcher.build_boe_meetings_from_dates,
-        ecb.fetcher.build_ecb_meetings_from_dates,
-    ],
-)
+BUILDERS = [
+    boc.fetcher.build_boc_meetings_from_dates,
+    boe.fetcher.build_boe_meetings_from_dates,
+    ecb.fetcher.build_ecb_meetings_from_dates,
+]
+
+
+@pytest.mark.parametrize("build", BUILDERS)
+def test_build_assigns_cut_then_hold(build):
+    dates = [date(2026, 1, 30), date(2026, 3, 13), date(2026, 4, 24)]
+    rates = dict(zip(dates, [4.0, 3.75, 3.75], strict=True))
+    first, cut, hold = build(dates, rates)
+    assert first.decision is None
+    assert cut.decision == RateDecision.CUT
+    assert cut.rate_change_bps == -25
+    assert hold.decision == RateDecision.HOLD
+
+
+@pytest.mark.parametrize("build", BUILDERS)
 def test_alignment_bounded_by_delay_and_next_meeting(build):
     a, b, c, d, e = [DAY + timedelta(days=i) for i in (0, 10, 12, 30, 50)]
     rates = {e + timedelta(days=8): 6.0, d: 4.25, c: 4.0, a + timedelta(days=2): 3.5}

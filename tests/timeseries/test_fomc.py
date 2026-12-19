@@ -176,30 +176,6 @@ class TestFetchFOMCMeetings:
         assert meetings[0].rate_upper == 4.50
         assert meetings[1].source == "fed_calendar"
 
-    @patch("lseg_toolkit.timeseries.fomc.fetcher.fetch_future_fomc_meetings")
-    @patch("lseg_toolkit.timeseries.fomc.fetcher.fetch_fomc_dates_from_fedtools")
-    @patch("lseg_toolkit.timeseries.fomc.fetcher.fetch_fed_funds_rate_history")
-    def test_fetch_fomc_meetings_can_fallback_when_fred_key_missing(
-        self,
-        mock_rate_history,
-        mock_fedtools,
-        mock_future,
-    ):
-        from lseg_toolkit.timeseries.fomc.fetcher import fetch_fomc_meetings
-
-        mock_fedtools.return_value = [date(2025, 1, 29)]
-        mock_rate_history.side_effect = ValueError(
-            "FRED_API_KEY environment variable not set"
-        )
-        mock_future.return_value = []
-
-        meetings = fetch_fomc_meetings(allow_missing_rate_history=True)
-
-        assert len(meetings) == 1
-        assert meetings[0].meeting_date == date(2025, 1, 29)
-        assert meetings[0].rate_upper is None
-        assert meetings[0].rate_lower is None
-
 
 def test_spaced_headings_december_rollover_and_reversed_dates():
     from lseg_toolkit.timeseries.fomc import parse_future_fomc_meetings

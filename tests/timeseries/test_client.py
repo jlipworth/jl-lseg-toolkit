@@ -322,10 +322,6 @@ class TestSingleton:
         reset_client()  # Cleanup
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def test_concurrent_requests_initialize_session_once():
     from concurrent.futures import ThreadPoolExecutor
 

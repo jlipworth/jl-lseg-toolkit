@@ -4,6 +4,7 @@ Uses mocked psycopg connections to test storage operations without
 requiring a live database.
 """
 
+import io
 from datetime import date
 from unittest.mock import MagicMock, patch
 
@@ -11,6 +12,15 @@ import pandas as pd
 import pytest
 
 from lseg_toolkit.timeseries.enums import AssetClass, DataShape, Granularity
+from lseg_toolkit.timeseries.storage.fetch_coverage import (
+    load_fetch_coverage,
+    save_fetch_coverage,
+)
+from lseg_toolkit.timeseries.storage.progress import get_extraction_progress
+from lseg_toolkit.timeseries.storage.resolver import SymbolResolver
+from lseg_toolkit.timeseries.storage.writer import _copy_with_upsert
+
+from .conftest import make_mock_conn
 
 
 class TestGetConnection:
@@ -21,11 +31,9 @@ class TestGetConnection:
         """Connection should use pool by default."""
         from lseg_toolkit.timeseries.storage import get_connection
 
-        mock_pool = MagicMock()
-        mock_conn = MagicMock()
-        mock_pool.connection.return_value.__enter__ = MagicMock(return_value=mock_conn)
-        mock_pool.connection.return_value.__exit__ = MagicMock(return_value=False)
-        mock_get_pool.return_value = mock_pool
+        mock_conn = (
+            mock_get_pool.return_value.connection.return_value.__enter__.return_value
+        )
 
         with get_connection() as conn:
             assert conn == mock_conn
@@ -47,11 +55,9 @@ class TestGetConnection:
         """db_path parameter should emit deprecation warning."""
         from lseg_toolkit.timeseries.storage import get_connection
 
-        mock_pool = MagicMock()
-        mock_conn = MagicMock()
-        mock_pool.connection.return_value.__enter__ = MagicMock(return_value=mock_conn)
-        mock_pool.connection.return_value.__exit__ = MagicMock(return_value=False)
-        mock_get_pool.return_value = mock_pool
+        mock_conn = (
+            mock_get_pool.return_value.connection.return_value.__enter__.return_value
+        )
 
         with (
             pytest.warns(DeprecationWarning, match="db_path.*deprecated"),
@@ -69,9 +75,7 @@ class TestInitDb:
         """init_db should call init_schema with connection."""
         from lseg_toolkit.timeseries.storage import init_db
 
-        mock_conn = MagicMock()
-        mock_get_conn.return_value.__enter__ = MagicMock(return_value=mock_conn)
-        mock_get_conn.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn = mock_get_conn.return_value.__enter__.return_value
 
         init_db()
 
@@ -105,11 +109,11 @@ class TestSchemaSQL:
             SCHEMA_SQL,
         )
 
-        assert SCHEMA_SQL.count("CREATE TABLE IF NOT EXISTS ") == 32
-        assert SCHEMA_SQL.count("CREATE INDEX IF NOT EXISTS ") == 27
-        assert HYPERTABLE_SQL.count("create_hypertable(") == 6
-        assert HYPERTABLE_SQL.count("add_dimension(") == 5
-        assert COMPRESSION_SQL.count("add_compression_policy(") == 6
+        assert (
+            "idx_basis_contract_ts ON timeseries_basis(futures_contract_id, ts DESC)"
+            in SCHEMA_SQL
+        )
+        assert "idx_basis_cusip ON timeseries_basis(bond_cusip)" in SCHEMA_SQL
         ddl = " ".join(HYPERTABLE_SQL.split())
         compression = " ".join(COMPRESSION_SQL.split())
         for shape in ("ohlcv", "quote", "rate", "bond", "fixing", "basis"):
@@ -126,6 +130,9 @@ class TestSchemaSQL:
             segment = "instrument_id" if fixing else "instrument_id, granularity"
             if shape == "basis":
                 segment = "futures_contract_id, bond_cusip"
+            assert ddl.count(f"create_hypertable( '{table}',") == 1
+            assert ddl.count(f"add_dimension( '{table}',") == int(not fixing)
+            assert compression.count(f"add_compression_policy('{table}',") == 1
             if not fixing:
                 dimension = segment.split(",")[0]
                 assert f"add_dimension( '{table}', by_hash('{dimension}', 4)" in ddl
@@ -147,11 +154,7 @@ class TestMaintenance:
         """FF historical backfill should update NULL session_date rows."""
         from lseg_toolkit.timeseries.storage import backfill_ff_continuous_session_dates
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_cursor.rowcount = 123
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, mock_cursor = make_mock_conn(rowcount=123)
 
         updated = backfill_ff_continuous_session_dates(mock_conn)
 
@@ -169,11 +172,7 @@ class TestSaveInstrument:
         """Test saving a new instrument."""
         from lseg_toolkit.timeseries.storage import save_instrument
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = {"id": 1}
+        mock_conn, mock_cursor = make_mock_conn(fetchone={"id": 1})
 
         inst_id = save_instrument(
             mock_conn,
@@ -190,11 +189,7 @@ class TestSaveInstrument:
         """Test saving instrument with futures details."""
         from lseg_toolkit.timeseries.storage import save_instrument
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = {"id": 1}
+        mock_conn, _ = make_mock_conn(fetchone={"id": 1})
 
         inst_id = save_instrument(
             mock_conn,
@@ -212,14 +207,11 @@ class TestSaveInstrument:
 class TestGetInstrument:
     """Tests for instrument retrieval."""
 
-    def test_get_instrument_found(self):
+    def test_get_instrument_found(self, mock_db):
         """Test retrieving an existing instrument."""
         from lseg_toolkit.timeseries.storage import get_instrument
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, mock_cursor = mock_db
         mock_cursor.fetchone.return_value = {
             "id": 1,
             "symbol": "ZN",
@@ -234,15 +226,11 @@ class TestGetInstrument:
         assert inst["symbol"] == "ZN"
         assert inst["asset_class"] == "bond_futures"
 
-    def test_get_instrument_not_found(self):
+    def test_get_instrument_not_found(self, mock_db):
         """Test retrieving non-existent instrument."""
         from lseg_toolkit.timeseries.storage import get_instrument
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = None
+        mock_conn, _ = mock_db
 
         inst = get_instrument(mock_conn, "NOTFOUND")
 
@@ -256,25 +244,17 @@ class TestGetInstrumentId:
         """Test getting ID for existing instrument."""
         from lseg_toolkit.timeseries.storage import get_instrument_id
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = {"id": 42}
+        mock_conn, _ = make_mock_conn(fetchone={"id": 42})
 
         inst_id = get_instrument_id(mock_conn, "ZN")
 
         assert inst_id == 42
 
-    def test_get_instrument_id_not_found(self):
+    def test_get_instrument_id_not_found(self, mock_db):
         """Test getting ID for non-existent instrument."""
         from lseg_toolkit.timeseries.storage import get_instrument_id
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = None
+        mock_conn, _ = mock_db
 
         inst_id = get_instrument_id(mock_conn, "NOTFOUND")
 
@@ -284,14 +264,11 @@ class TestGetInstrumentId:
 class TestGetInstruments:
     """Tests for instrument listing."""
 
-    def test_get_instruments_all(self):
+    def test_get_instruments_all(self, mock_db):
         """Test retrieving all instruments."""
         from lseg_toolkit.timeseries.storage import get_instruments
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, mock_cursor = mock_db
         mock_cursor.fetchall.return_value = [
             {"id": 1, "symbol": "EURUSD", "asset_class": "fx_spot"},
             {"id": 2, "symbol": "ZN", "asset_class": "bond_futures"},
@@ -302,14 +279,11 @@ class TestGetInstruments:
         assert len(instruments) == 2
         assert instruments[0]["symbol"] == "EURUSD"
 
-    def test_get_instruments_by_asset_class(self):
+    def test_get_instruments_by_asset_class(self, mock_db):
         """Test filtering instruments by asset class."""
         from lseg_toolkit.timeseries.storage import get_instruments
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, mock_cursor = mock_db
         mock_cursor.fetchall.return_value = [
             {"id": 1, "symbol": "EURUSD", "asset_class": "fx_spot"},
             {"id": 2, "symbol": "GBPUSD", "asset_class": "fx_spot"},
@@ -324,14 +298,11 @@ class TestGetInstruments:
 class TestSaveTimeseries:
     """Tests for timeseries save operations."""
 
-    def test_save_timeseries_daily(self):
+    def test_save_timeseries_daily(self, mock_db):
         """Test saving daily time series."""
         from lseg_toolkit.timeseries.storage import save_timeseries
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, _ = mock_db
 
         dates = pd.date_range("2024-01-01", periods=5, freq="D")
         df = pd.DataFrame(
@@ -350,14 +321,11 @@ class TestSaveTimeseries:
 
         assert rows == 5
 
-    def test_save_timeseries_with_volume(self):
+    def test_save_timeseries_with_volume(self, mock_db):
         """Test saving time series with volume."""
         from lseg_toolkit.timeseries.storage import save_timeseries
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, _ = mock_db
 
         dates = pd.date_range("2024-01-01", periods=3, freq="D")
         df = pd.DataFrame(
@@ -414,40 +382,32 @@ class TestSaveTimeseries:
 class TestLoadTimeseries:
     """Tests for timeseries retrieval."""
 
-    def test_load_timeseries_basic(self):
+    def test_load_timeseries_basic(self, mock_db):
         """Test loading time series data."""
         from lseg_toolkit.timeseries.storage import load_timeseries
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, mock_cursor = mock_db
 
-        # Mock instrument lookup
-        mock_cursor.fetchone.side_effect = [
-            {"id": 1, "data_shape": "ohlcv"},  # get_instrument_by_ric result
-        ]
-
-        # Mock timeseries data - returns list of dicts
+        mock_cursor.fetchone.return_value = {"id": 1, "data_shape": "ohlcv"}
         mock_cursor.fetchall.return_value = [
             {"ts": pd.Timestamp("2024-01-01"), "close": 100.0},
             {"ts": pd.Timestamp("2024-01-02"), "close": 101.0},
         ]
-
-        load_timeseries(mock_conn, "ZN")
-
-        # Check cursor was called
+        actual = load_timeseries(mock_conn, "ZN")
+        expected = pd.DataFrame(
+            {"close": [100.0, 101.0]},
+            index=pd.DatetimeIndex(
+                ["2024-01-01", "2024-01-02"], tz="UTC", name="timestamp"
+            ),
+        )
+        pd.testing.assert_frame_equal(actual, expected)
         mock_cursor.execute.assert_called()
 
-    def test_load_timeseries_not_found(self):
+    def test_load_timeseries_not_found(self, mock_db):
         """Test loading non-existent instrument."""
         from lseg_toolkit.timeseries.storage import load_timeseries
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = None  # Instrument not found
+        mock_conn, _ = mock_db
 
         df = load_timeseries(mock_conn, "NOTFOUND")
 
@@ -457,14 +417,11 @@ class TestLoadTimeseries:
 class TestGetDataRange:
     """Tests for data range queries."""
 
-    def test_get_data_range_with_data(self):
+    def test_get_data_range_with_data(self, mock_db):
         """Test getting date range for instrument with data."""
         from lseg_toolkit.timeseries.storage import get_data_range
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, mock_cursor = mock_db
 
         mock_cursor.fetchone.side_effect = [
             {"id": 1, "data_shape": "ohlcv"},  # get_instrument_by_ric
@@ -476,14 +433,11 @@ class TestGetDataRange:
         assert min_date == date(2024, 1, 1)
         assert max_date == date(2024, 1, 31)
 
-    def test_get_data_range_no_data(self):
+    def test_get_data_range_no_data(self, mock_db):
         """Test getting range for instrument with no data."""
         from lseg_toolkit.timeseries.storage import get_data_range
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, mock_cursor = mock_db
 
         mock_cursor.fetchone.side_effect = [
             {"id": 1, "data_shape": "ohlcv"},  # get_instrument_by_ric
@@ -499,14 +453,11 @@ class TestGetDataRange:
 class TestRollEvents:
     """Tests for roll event operations."""
 
-    def test_save_roll_event(self):
+    def test_save_roll_event(self, mock_db):
         """Test saving a roll event."""
         from lseg_toolkit.timeseries.storage import save_roll_event
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, mock_cursor = mock_db
         mock_cursor.fetchone.side_effect = [
             {"id": 1},  # get_instrument_id
             {"id": 1},  # insert result
@@ -525,14 +476,11 @@ class TestRollEvents:
 
         assert roll_id == 1
 
-    def test_get_roll_events(self):
+    def test_get_roll_events(self, mock_db):
         """Test retrieving roll events."""
         from lseg_toolkit.timeseries.storage import get_roll_events
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, mock_cursor = mock_db
 
         mock_cursor.fetchone.return_value = {"id": 1}  # get_instrument_id
         mock_cursor.fetchall.return_value = [
@@ -553,14 +501,11 @@ class TestRollEvents:
         assert len(events) == 2
         assert events[0]["from_contract"] == "TYH24"
 
-    def test_get_roll_events_empty(self):
+    def test_get_roll_events_empty(self, mock_db):
         """Test getting roll events when none exist."""
         from lseg_toolkit.timeseries.storage import get_roll_events
 
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        mock_conn, mock_cursor = mock_db
 
         mock_cursor.fetchone.return_value = {"id": 1}  # get_instrument_id
         mock_cursor.fetchall.return_value = []
@@ -570,47 +515,20 @@ class TestRollEvents:
         assert events == []
 
 
-class TestDataShape:
-    """Tests for data shape utilities."""
+@pytest.mark.parametrize(
+    "asset, expected",
+    [
+        (AssetClass.BOND_FUTURES, DataShape.OHLCV),
+        (AssetClass.FX_SPOT, DataShape.QUOTE),
+        (AssetClass.OIS, DataShape.RATE),
+        (AssetClass.GOVT_YIELD, DataShape.BOND),
+        (AssetClass.FIXING, DataShape.FIXING),
+    ],
+)
+def test_get_data_shape(asset, expected):
+    from lseg_toolkit.timeseries.storage import get_data_shape
 
-    def test_get_data_shape_futures(self):
-        """Test data shape for futures."""
-        from lseg_toolkit.timeseries.storage import get_data_shape
-
-        shape = get_data_shape(AssetClass.BOND_FUTURES)
-        assert shape == DataShape.OHLCV
-
-    def test_get_data_shape_fx(self):
-        """Test data shape for FX spot."""
-        from lseg_toolkit.timeseries.storage import get_data_shape
-
-        shape = get_data_shape(AssetClass.FX_SPOT)
-        assert shape == DataShape.QUOTE
-
-    def test_get_data_shape_ois(self):
-        """Test data shape for OIS."""
-        from lseg_toolkit.timeseries.storage import get_data_shape
-
-        shape = get_data_shape(AssetClass.OIS)
-        assert shape == DataShape.RATE
-
-    def test_get_data_shape_govt_yield(self):
-        """Test data shape for government yields."""
-        from lseg_toolkit.timeseries.storage import get_data_shape
-
-        shape = get_data_shape(AssetClass.GOVT_YIELD)
-        assert shape == DataShape.BOND
-
-    def test_get_data_shape_fixing(self):
-        """Test data shape for fixings."""
-        from lseg_toolkit.timeseries.storage import get_data_shape
-
-        shape = get_data_shape(AssetClass.FIXING)
-        assert shape == DataShape.FIXING
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    assert get_data_shape(asset) == expected
 
 
 @pytest.mark.parametrize(
@@ -644,13 +562,12 @@ def test_mutated_config_recreates_pool(monkeypatch, field, value):
     assert factory.call_args.kwargs["max_size"] == config.pool_max_size
 
 
-def test_optional_compression_failure_rolled_back_before_views():
+def test_optional_compression_failure_rolled_back_before_views(mock_db):
     import psycopg
 
     from lseg_toolkit.timeseries.storage import pg_schema
 
-    conn = MagicMock()
-    cursor = conn.cursor.return_value.__enter__.return_value
+    conn, cursor = mock_db
     savepoint = conn.transaction.return_value
 
     def execute(statement):
@@ -667,11 +584,10 @@ def test_optional_compression_failure_rolled_back_before_views():
     assert "idx_instruments_symbol" not in pg_schema.SCHEMA_SQL
 
 
-def test_continuous_registration_supplies_required_underlying():
+def test_continuous_registration_supplies_required_underlying(mock_db):
     from lseg_toolkit.timeseries.storage import save_instrument
 
-    conn = MagicMock()
-    cursor = conn.cursor.return_value.__enter__.return_value
+    conn, cursor = mock_db
     cursor.fetchone.side_effect = [{"id": 17}, None]
     assert (
         save_instrument(
@@ -695,9 +611,7 @@ def test_batch_roll_events_use_model_and_skip_duplicate_events():
     from lseg_toolkit.timeseries.models import RollEvent
     from lseg_toolkit.timeseries.storage import save_roll_events
 
-    conn = MagicMock()
-    cursor = conn.cursor.return_value.__enter__.return_value
-    cursor.fetchone.return_value = {"id": 12}
+    conn, cursor = make_mock_conn(fetchone={"id": 12})
     event = RollEvent(date(2025, 1, 1), "FFG5", "FFH5", 0, 1, "expiry")
     assert save_roll_events(conn, "FF", [event, event]) == 1
     cursor.executemany.assert_called_once()
@@ -714,9 +628,7 @@ def test_reader_utc_bounds_and_timestamp_only_projection():
 
     from lseg_toolkit.timeseries.storage import load_timestamps
 
-    conn = MagicMock()
-    cursor = conn.cursor.return_value.__enter__.return_value
-    cursor.fetchall.return_value = [{"ts": datetime(2025, 1, 3, tzinfo=UTC)}]
+    conn, cursor = make_mock_conn(fetchall=[{"ts": datetime(2025, 1, 3, tzinfo=UTC)}])
     day = date(2025, 1, 3)
     keys = load_timestamps(
         conn, "CLc1", day, day, Granularity.HOURLY, DataShape.OHLCV, instrument_id=42
@@ -751,13 +663,11 @@ def test_non_daily_fixing_rejected_by_all_storage_routes():
     conn.cursor.assert_not_called()
 
 
-def test_save_instrument_rejects_incompatible_identity_before_details():
+def test_save_instrument_rejects_incompatible_identity_before_details(mock_db):
     from lseg_toolkit.exceptions import StorageError
     from lseg_toolkit.timeseries.storage import save_instrument
 
-    conn = MagicMock()
-    cursor = conn.cursor.return_value.__enter__.return_value
-    cursor.fetchone.return_value = None
+    conn, cursor = mock_db
     with pytest.raises(StorageError, match="Conflicting instrument identity for ES"):
         save_instrument(
             conn, "ES", "E-mini", AssetClass.INDEX_FUTURES, "ESc1", underlying="ES"
@@ -775,9 +685,7 @@ def test_corrected_roll_updates_prices_without_owning_transaction(batch):
     from lseg_toolkit.timeseries.models import RollEvent
     from lseg_toolkit.timeseries.storage import save_roll_event, save_roll_events
 
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
-    cur.fetchone.return_value = {"id": 42}
+    conn, cur = make_mock_conn(fetchone={"id": 42})
     key = (date(2025, 3, 3), "TYH25", "TYM25")
     for old, new in [(100.0, 101.0), (102.0, 105.0)]:
         if batch:
@@ -801,3 +709,189 @@ def test_corrected_roll_updates_prices_without_owning_transaction(batch):
     conn.transaction.assert_not_called()
     conn.commit.assert_not_called()
     conn.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize("columns", [["id", "value"], ["id"]])
+def test_upsert_uses_transaction_scoped_temporary_staging(columns, mock_db):
+    conn, cursor = mock_db
+    assert (
+        _copy_with_upsert(
+            conn, "timeseries_rate", columns, io.StringIO("1\t2\n"), ["id"]
+        )
+        == 1
+    )
+    statements = [call.args[0].as_string() for call in cursor.execute.call_args_list]
+    assert statements[0] == 'DROP TABLE IF EXISTS "pg_temp"."_staging_timeseries_rate"'
+    assert 'CREATE TEMP TABLE "pg_temp"."_staging_timeseries_rate"' in statements[1]
+    assert "ON COMMIT DROP" in statements[1]
+    assert "UNLOGGED" not in statements[1]
+    assert 'FROM "pg_temp"."_staging_timeseries_rate"' in statements[2]
+    copy_sql = cursor.copy.call_args.args[0].as_string()
+    assert 'COPY "pg_temp"."_staging_timeseries_rate"' in copy_sql
+    conn.transaction.assert_called_once_with()
+
+
+def test_repeated_batches_refresh_only_their_session_staging(mock_db):
+    conn, cursor = mock_db
+    for _ in range(2):
+        _copy_with_upsert(conn, "timeseries_rate", ["id"], io.StringIO("1\n"), ["id"])
+    statements = [call.args[0].as_string() for call in cursor.execute.call_args_list]
+    assert statements[0] == statements[3]
+    assert '"pg_temp"' in statements[3]
+
+
+def test_empty_upsert_does_not_create_staging():
+    conn = MagicMock()
+    assert (
+        _copy_with_upsert(conn, "timeseries_rate", ["id"], io.StringIO(), ["id"]) == 0
+    )
+    conn.cursor.assert_not_called()
+    conn.transaction.assert_not_called()
+
+
+def test_copy_escape_and_nulls():
+    import numpy as np
+    import pandas as pd
+
+    from lseg_toolkit.timeseries.storage.writer import _format_copy_value
+
+    for value in (None, np.nan, np.float32("nan"), pd.NA, pd.NaT):
+        assert _format_copy_value(value) == r"\N"
+    assert _format_copy_value(r"\N") == r"\\N"
+    assert _format_copy_value("a\\b\tc\nd\re") == r"a\\b\tc\nd\re"
+
+
+def test_duplicate_key_across_chunks_and_insert_only(monkeypatch):
+    import pandas as pd
+
+    from lseg_toolkit.timeseries.enums import DataShape
+    from lseg_toolkit.timeseries.storage import save_timeseries
+
+    monkeypatch.setenv("TSDB_BATCH_SIZE", "1")
+    conn, cursor = make_mock_conn(rowcount=1)
+    df = pd.DataFrame(
+        {
+            "rate": [1, 2, 3],
+            "side": ["stale", pd.NA, r"\N"],
+            "reference_rate": ["old", "a\tb", "d\ne"],
+        },
+        index=pd.to_datetime(
+            [
+                "2025-01-01 00:00:00.000000001",
+                "2025-01-02 00:00:00.000000000",
+                "2025-01-01 00:00:00.000000999",
+            ]
+        ),
+    )
+    assert save_timeseries(conn, 42, df, data_shape=DataShape.RATE, upsert=False) == 1
+    cursor.copy.assert_called_once()
+    writes = cursor.copy.return_value.__enter__.return_value.write.call_args_list
+    assert len(writes) == 2
+    assert writes[0].args[0].endswith("a\\tb\t\\N\n")
+    assert writes[1].args[0].endswith("d\\ne\t\\\\N\n")
+    statement = cursor.execute.call_args.args[0].as_string()
+    assert (
+        '"pg_temp"' in statement
+        and "ON CONFLICT" in statement
+        and "DO NOTHING" in statement
+    )
+
+
+def test_fixing_dedup_uses_utc_date(mock_db):
+    import pandas as pd
+
+    from lseg_toolkit.timeseries.enums import DataShape
+    from lseg_toolkit.timeseries.storage import save_timeseries
+
+    conn, cursor = mock_db
+    df = pd.DataFrame(
+        {"value": [4, 5]},
+        index=pd.to_datetime(["2025-12-31 23:00", "2026-01-01 01:00"]).tz_localize(
+            "US/Eastern"
+        ),
+    )
+    assert save_timeseries(conn, 42, df, data_shape=DataShape.FIXING) == 1
+    assert (
+        cursor.copy.return_value.__enter__.return_value.write.call_args.args[0]
+        == "42\t2026-01-01\t5\t\\N\n"
+    )
+
+
+def test_read_coverage_parameterizes_identity_granularity_and_bounds():
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = [
+        {"start_date": date(2026, 1, 1), "end_date": date(2026, 1, 3)},
+        {"start_date": date(2026, 1, 8), "end_date": date(2026, 1, 10)},
+    ]
+    result = load_fetch_coverage(
+        conn, 42, Granularity.HOURLY, date(2026, 1, 1), date(2026, 1, 10)
+    )
+    assert result == [
+        (date(2026, 1, 1), date(2026, 1, 3)),
+        (date(2026, 1, 8), date(2026, 1, 10)),
+    ]
+    assert conn.execute.call_args.args[1] == (
+        42,
+        "hourly",
+        date(2026, 1, 10),
+        date(2026, 1, 1),
+    )
+
+
+def test_record_coverage_does_not_commit_before_data():
+    conn = MagicMock()
+    save_fetch_coverage(conn, 42, Granularity.DAILY, date(2026, 1, 3), date(2026, 1, 4))
+    assert conn.execute.call_args.args[1] == (
+        42,
+        "daily",
+        date(2026, 1, 3),
+        date(2026, 1, 4),
+    )
+    conn.commit.assert_not_called()
+
+
+def test_current_and_future_dates_never_persist_as_complete():
+    from datetime import UTC, datetime, timedelta
+
+    today = datetime.now(UTC).date()
+    conn = MagicMock()
+    save_fetch_coverage(conn, 42, Granularity.HOURLY, today, today + timedelta(days=5))
+    conn.execute.assert_not_called()
+    save_fetch_coverage(conn, 42, Granularity.HOURLY, today - timedelta(days=1), today)
+    assert conn.execute.call_args.args[1][-1] == today - timedelta(days=1)
+
+
+def test_symbol_preload_reads_dict_rows():
+    conn, _ = make_mock_conn(fetchall=[{"symbol": "ZN", "id": 42}])
+    resolver = SymbolResolver(conn)
+    assert resolver.preload() == 1
+    assert resolver._cache == {"ZN": 42}
+
+
+def test_progress_returns_values_not_column_names():
+    record = {"id": 7, "instrument": "ZN", "status": "completed"}
+    conn, _ = make_mock_conn(fetchall=[record])
+    assert get_extraction_progress(conn) == [record]
+
+
+def test_resolve_many_prioritizes_exact_symbol_and_batches_cache_misses():
+    conn, cursor = make_mock_conn(
+        fetchall=[
+            {"symbol": "ZN", "lseg_ric": "TYc1", "id": 1},
+            {"symbol": "TYc1", "lseg_ric": "TYc1", "id": 2},
+            {"symbol": "FX", "lseg_ric": "EUR=", "id": 3},
+        ]
+    )
+    resolver = SymbolResolver(conn)
+    assert resolver.preload([]) == 0
+    conn.cursor.assert_not_called()
+    assert resolver.resolve_many(["ZN", "TYc1", "EUR=", "EUR="]) == {
+        "ZN": 1,
+        "TYc1": 2,
+        "EUR=": 3,
+    }
+    assert resolver.resolve_many(["TYc1"]) == {"TYc1": 2}
+    cursor.execute.assert_called_once()
+    sql, params = cursor.execute.call_args.args
+    assert sql.count("ANY(%s)") == 2
+    assert params[0] == params[1] == ["ZN", "TYc1", "EUR="]

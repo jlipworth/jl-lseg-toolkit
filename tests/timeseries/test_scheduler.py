@@ -9,7 +9,7 @@ Tests cover:
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 from uuid import uuid4
 
 import pandas as pd
@@ -17,7 +17,10 @@ import pytest
 
 from lseg_toolkit.timeseries.enums import AssetClass, DataShape, Granularity
 from lseg_toolkit.timeseries.scheduler.config import SchedulerConfig
-from lseg_toolkit.timeseries.scheduler.default_jobs import ensure_ff_strip_jobs
+from lseg_toolkit.timeseries.scheduler.default_jobs import (
+    ensure_ff_strip_jobs,
+    ensure_rate_decision_jobs,
+)
 from lseg_toolkit.timeseries.scheduler.jobs import ExtractionJob
 from lseg_toolkit.timeseries.scheduler.models import InstrumentSpec, JobRunResult
 from lseg_toolkit.timeseries.scheduler.universes import (
@@ -29,72 +32,18 @@ from lseg_toolkit.timeseries.scheduler.universes import (
 class TestUniverseBuilding:
     """Tests for instrument universe building."""
 
-    def test_get_available_groups_not_empty(self):
-        """Available groups list should not be empty."""
+    def test_available_groups_match_enum_order(self):
+        """Expose every instrument group in enum order."""
         from lseg_toolkit.timeseries.scheduler.models import InstrumentGroup
 
         groups = get_available_groups()
         assert [group.value for group in InstrumentGroup] == groups
         assert InstrumentGroup.STIR_FF == "stir_ff"
-        assert len(groups) > 0
-        assert "benchmark_fixings" in groups
-        assert "fx_spot" in groups
-        assert "treasury_futures" in groups
-        assert "stir_ff" in groups
-
-    def test_build_universe_benchmark_fixings(self):
-        """Build benchmark fixings universe."""
-        instruments = build_universe("benchmark_fixings")
-
-        assert len(instruments) == 4
-        assert all(isinstance(i, InstrumentSpec) for i in instruments)
-
-        # Check SOFR is included
-        sofr = next((i for i in instruments if i.symbol == "SOFR"), None)
-        assert sofr is not None
-        assert sofr.ric == "USDSOFR="
-        assert sofr.asset_class == AssetClass.FIXING
-        assert sofr.data_shape == DataShape.FIXING
-
-    def test_build_universe_fx_spot(self):
-        """Build FX spot universe."""
-        instruments = build_universe("fx_spot")
-
-        assert len(instruments) == 11
-        assert all(i.data_shape == DataShape.QUOTE for i in instruments)
-
-        # Check EURUSD
-        eurusd = next((i for i in instruments if i.symbol == "EURUSD"), None)
-        assert eurusd is not None
-        assert eurusd.ric == "EUR="
-        assert eurusd.asset_class == AssetClass.FX_SPOT
-
-    def test_build_universe_treasury_futures(self):
-        """Build treasury futures universe."""
-        instruments = build_universe("treasury_futures")
-
-        assert len(instruments) == 8
-        assert all(i.data_shape == DataShape.OHLCV for i in instruments)
-        assert all(i.asset_class == AssetClass.BOND_FUTURES for i in instruments)
-
-        # Check ZN (10-year)
-        zn = next((i for i in instruments if i.symbol == "ZN"), None)
-        assert zn is not None
-        assert zn.ric == "TYc1"
 
     def test_build_universe_unknown_group_raises(self):
         """Unknown group should raise ValueError."""
         with pytest.raises(ValueError, match="Unknown instrument group"):
             build_universe("nonexistent_group")
-
-    def test_all_groups_build_successfully(self):
-        """All registered groups should build without error."""
-        for group in get_available_groups():
-            instruments = build_universe(group)
-            assert len(instruments) > 0, f"Group {group} returned empty universe"
-            assert all(isinstance(i, InstrumentSpec) for i in instruments), (
-                f"Group {group} returned non-InstrumentSpec"
-            )
 
 
 class TestSchedulerConfig:
@@ -195,38 +144,6 @@ class TestJobCRUD:
     Docker available. Ambient production database credentials are never read.
     """
 
-    @pytest.fixture
-    def db_conn(self):
-        import psycopg
-        from psycopg.rows import dict_row
-        from testcontainers.postgres import PostgresContainer
-
-        from lseg_toolkit.timeseries.storage.pg_schema import SCHEMA_SQL
-
-        # Explicit values prevent testcontainers inheriting POSTGRES_* secrets.
-        # Per-test container teardown removes even explicitly committed rows.
-        with (
-            PostgresContainer(
-                "postgres:16-alpine",
-                username="scheduler_test",
-                password="scheduler_test",
-                dbname="scheduler_test",
-                driver=None,
-            ) as postgres,
-            psycopg.connect(
-                postgres.get_connection_url(), row_factory=dict_row
-            ) as conn,
-        ):
-            # CRUD uses ordinary PostgreSQL tables, not hypertables. Reuse
-            # production table DDL without installing the Timescale extension.
-            conn.execute(
-                SCHEMA_SQL.replace(
-                    "CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;", ""
-                )
-            )
-            conn.commit()
-            yield conn
-
     def test_create_job(self, db_conn):
         """Test creating a new job."""
         from lseg_toolkit.timeseries.scheduler.state import create_job, get_job_by_name
@@ -289,43 +206,14 @@ class TestJobCRUD:
 class TestExtractionMocked:
     """Tests for extraction with mocked LSEG client."""
 
-    @pytest.fixture
-    def mock_client(self):
-        """Create mock LSEG client."""
-        client = MagicMock()
-
-        # Mock get_history to return sample data
-        def mock_get_history(rics, start, end, interval):
-            assert rics and interval == "daily"
-            dates = pd.date_range(start=start, end=end, freq="B")
-            data = {
-                "Date": dates,
-                "FIXING": [4.5 + i * 0.01 for i in range(len(dates))],
-            }
-            df = pd.DataFrame(data)
-            df.set_index("Date", inplace=True)
-            return df
-
-        client.get_history.side_effect = mock_get_history
-        return client
-
-    def test_mock_client_returns_data(self, mock_client):
-        """Mock client should return DataFrame."""
-        df = mock_client.get_history(
-            rics="USDSOFR=",
-            start="2024-01-01",
-            end="2024-01-31",
-            interval="daily",
-        )
-
-        assert df is not None
-        assert not df.empty
-        assert "FIXING" in df.columns
-
+    @pytest.mark.parametrize(
+        "rank,symbol,contract",
+        [(1, "FF_CONTINUOUS", "FFJ26"), (2, "FF_CONTINUOUS_2", "FFK26")],
+    )
     @patch("lseg_toolkit.timeseries.scheduler.jobs.save_timeseries")
     @patch("lseg_toolkit.timeseries.fed_funds.fetch_fed_funds_hourly")
     def test_ff_continuous_hourly_uses_special_fetcher(
-        self, mock_fetch_hourly, mock_save_timeseries
+        self, mock_fetch_hourly, mock_save_timeseries, rank, symbol, contract
     ):
         """FF_CONTINUOUS hourly scheduler path should use Fed Funds fetcher."""
         dates = pd.date_range("2026-03-01 22:00", periods=2, freq="h")
@@ -334,7 +222,7 @@ class TestExtractionMocked:
                 "mid": [96.37, 96.36],
                 "close": [96.37, 96.36],
                 "session_date": [pd.Timestamp("2026-03-02").date()] * 2,
-                "source_contract": ["FFJ26", "FFJ26"],
+                "source_contract": [contract] * 2,
             },
             index=dates,
         )
@@ -342,11 +230,11 @@ class TestExtractionMocked:
 
         job = ExtractionJob(job_id=1, client=MagicMock(), config=SchedulerConfig())
         spec = InstrumentSpec(
-            symbol="FF_CONTINUOUS",
-            ric="FFc1",
+            symbol=symbol,
+            ric=f"FFc{rank}",
             asset_class=AssetClass.STIR_FUTURES,
             data_shape=DataShape.OHLCV,
-            name="30-Day Fed Funds Continuous",
+            name="30-Day Fed Funds Continuous" + (" Rank 2" if rank == 2 else ""),
         )
 
         rows = job._fetch_gap(
@@ -361,67 +249,8 @@ class TestExtractionMocked:
 
         assert rows == 2
         mock_fetch_hourly.assert_called_once()
-        assert mock_fetch_hourly.call_args.kwargs["rank"] == 1
+        assert mock_fetch_hourly.call_args.kwargs["rank"] == rank
         mock_save_timeseries.assert_called_once()
-
-    @patch("lseg_toolkit.timeseries.scheduler.jobs.save_timeseries")
-    @patch("lseg_toolkit.timeseries.fed_funds.fetch_fed_funds_hourly")
-    def test_ff_continuous_rank_two_hourly_uses_special_fetcher(
-        self, mock_fetch_hourly, mock_save_timeseries
-    ):
-        """FF_CONTINUOUS_2 should route to the FF rank-2 fetcher."""
-        dates = pd.date_range("2026-03-01 22:00", periods=2, freq="h")
-        mock_fetch_hourly.return_value = pd.DataFrame(
-            {
-                "mid": [96.37, 96.36],
-                "close": [96.37, 96.36],
-                "session_date": [pd.Timestamp("2026-03-02").date()] * 2,
-                "source_contract": ["FFK26", "FFK26"],
-            },
-            index=dates,
-        )
-        mock_save_timeseries.return_value = 2
-
-        job = ExtractionJob(job_id=1, client=MagicMock(), config=SchedulerConfig())
-        spec = InstrumentSpec(
-            symbol="FF_CONTINUOUS_2",
-            ric="FFc2",
-            asset_class=AssetClass.STIR_FUTURES,
-            data_shape=DataShape.OHLCV,
-            name="30-Day Fed Funds Continuous Rank 2",
-        )
-
-        rows = job._fetch_gap(
-            conn=MagicMock(),
-            spec=spec,
-            instrument_id=123,
-            start_date=pd.Timestamp("2026-03-01").date(),
-            end_date=pd.Timestamp("2026-03-03").date(),
-            granularity=Granularity.HOURLY,
-            max_chunk_days=30,
-        )
-
-        assert rows == 2
-        mock_fetch_hourly.assert_called_once()
-        assert mock_fetch_hourly.call_args.kwargs["rank"] == 2
-        mock_save_timeseries.assert_called_once()
-
-    def test_stir_universe_includes_ff_continuous(self):
-        """STIR universe should include the canonical FF continuous symbol."""
-        instruments = build_universe("stir_futures")
-        ff = next((i for i in instruments if i.symbol == "FF_CONTINUOUS"), None)
-        assert ff is not None
-        assert ff.ric == "FFc1"
-        assert ff.asset_class == AssetClass.STIR_FUTURES
-
-    def test_stir_ff_universe_only_contains_ff_continuous(self):
-        """FF-only universe should contain the full 12-rank FF strip."""
-        instruments = build_universe("stir_ff")
-        assert len(instruments) == 12
-        assert instruments[0].symbol == "FF_CONTINUOUS"
-        assert instruments[0].ric == "FFc1"
-        assert instruments[-1].symbol == "FF_CONTINUOUS_12"
-        assert instruments[-1].ric == "FFc12"
 
 
 class TestJobRunResult:
@@ -502,14 +331,26 @@ class TestDisposableDatabaseSafety:
     def test_fixture_ignores_ambient_database_and_cleans_up(
         self, container_class, connect, from_env, monkeypatch
     ):
+        from psycopg.rows import dict_row
+
+        from lseg_toolkit.timeseries.storage import connection
+
+        from .conftest import db_conn, postgres_dsn
+
         monkeypatch.setenv("PGHOST", "production.invalid")
         monkeypatch.setenv("POSTGRES_PASSWORD", "must-not-be-used")
         from_env.side_effect = AssertionError("Must not load production database")
         container = container_class.return_value.__enter__.return_value
         container.get_connection_url.return_value = "postgresql://disposable-test"
-        conn = connect.return_value.__enter__.return_value
-        fixture = TestJobCRUD.db_conn.__wrapped__(None)
-        assert next(fixture) is conn
+        schema_context, crud_context = MagicMock(), MagicMock()
+        connect.side_effect = [schema_context, crud_context]
+        schema_conn = schema_context.__enter__.return_value
+        pool = MagicMock()
+        monkeypatch.setattr(connection, "_pool", pool)
+        monkeypatch.setattr(connection, "_pool_config", None)
+        dsn_fixture = postgres_dsn.__wrapped__()
+        fixture = db_conn.__wrapped__(next(dsn_fixture))
+        assert next(fixture) is crud_context.__enter__.return_value
         container_class.assert_called_once_with(
             "postgres:16-alpine",
             username="scheduler_test",
@@ -517,17 +358,72 @@ class TestDisposableDatabaseSafety:
             dbname="scheduler_test",
             driver=None,
         )
-        assert connect.call_args.args == ("postgresql://disposable-test",)
+        assert connect.call_args_list == [
+            call("postgresql://disposable-test"),
+            call("postgresql://disposable-test", row_factory=dict_row),
+        ]
         from_env.assert_not_called()
         assert (
             "CREATE TABLE IF NOT EXISTS scheduler_jobs"
-            in conn.execute.call_args.args[0]
+            in schema_conn.execute.call_args.args[0]
         )
-        assert "CREATE EXTENSION" not in conn.execute.call_args.args[0]
+        assert "CREATE EXTENSION" not in schema_conn.execute.call_args.args[0]
         with pytest.raises(StopIteration):
             next(fixture)
+        with pytest.raises(StopIteration):
+            next(dsn_fixture)
         container_class.return_value.__exit__.assert_called_once()
-        connect.return_value.__exit__.assert_called_once()
+        schema_context.__exit__.assert_called_once()
+        crud_context.__exit__.assert_called_once()
+        pool.close.assert_called_once()
+
+
+def test_ensure_rate_decision_jobs_is_idempotent(monkeypatch):
+    from lseg_toolkit.timeseries.scheduler import default_jobs
+
+    def fake_get_job_by_name(_conn, name):
+        return {"id": 1, "name": name}
+
+    def fake_create_job(*_args, **_kwargs):
+        raise AssertionError("create_job must not be called when job exists")
+
+    monkeypatch.setattr(default_jobs, "get_job_by_name", fake_get_job_by_name)
+    monkeypatch.setattr(default_jobs, "create_job", fake_create_job)
+
+    results = ensure_rate_decision_jobs(MagicMock(), skip_eur_ois=False)
+    assert all(action == "exists" for action in results.values())
+
+
+def test_skip_eur_ois_branch(monkeypatch):
+    from lseg_toolkit.timeseries.scheduler import default_jobs
+
+    monkeypatch.setattr(default_jobs, "get_job_by_name", MagicMock(return_value=None))
+    monkeypatch.setattr(default_jobs, "create_job", MagicMock(return_value=1))
+
+    results = ensure_rate_decision_jobs(MagicMock(), skip_eur_ois=True)
+    assert results["ois_eur_daily"] == "skipped"
+    assert results["ois_usd_daily"] == "created"
+
+
+def test_auto_skip_when_eur_tenors_missing(monkeypatch):
+    from lseg_toolkit.timeseries.scheduler import default_jobs
+
+    monkeypatch.setattr(default_jobs, "_eur_ois_unwired", lambda: True)
+    monkeypatch.setattr(default_jobs, "get_job_by_name", MagicMock(return_value=None))
+    monkeypatch.setattr(default_jobs, "create_job", MagicMock(return_value=1))
+
+    results = ensure_rate_decision_jobs(MagicMock())
+    assert results["ois_eur_daily"] == "skipped"
+
+
+def test_eur_ois_now_wired():
+    """Regression guard: EUR_OIS_TENORS should be populated after 2026-04-25 wiring."""
+    from lseg_toolkit.timeseries.constants import EUR_OIS_TENORS, get_eur_ois_ric
+    from lseg_toolkit.timeseries.scheduler.default_jobs import _eur_ois_unwired
+
+    assert EUR_OIS_TENORS, "EUR_OIS_TENORS should not be empty"
+    assert get_eur_ois_ric("3M") == "EUREST3M="
+    assert _eur_ois_unwired() is False
 
 
 def test_universe_symbols_are_consistent_across_all_groups():
@@ -609,7 +505,9 @@ def test_ordered_universe_snapshots():
     }
     assert get_available_groups() == list(expected)
     for group, (count, fingerprint) in expected.items():
-        rows = [astuple(spec) for spec in build_universe(group)]
+        specs = build_universe(group)
+        assert all(isinstance(spec, InstrumentSpec) for spec in specs), group
+        rows = [astuple(spec) for spec in specs]
         assert len(rows) == count, group
         payload = json.dumps(rows).encode()
         assert hashlib.blake2b(payload, digest_size=16).hexdigest() == fingerprint, (

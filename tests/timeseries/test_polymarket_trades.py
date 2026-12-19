@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import httpx
+import pytest
 
 from lseg_toolkit.timeseries.prediction_markets.polymarket.trades import (
     aggregate_daily_candles,
@@ -119,12 +120,9 @@ class TestConditionTradeFetch:
             response=response,
         )
 
-        try:
+        with pytest.raises(httpx.HTTPStatusError) as error:
             get_condition_trades(client, condition_id="cond-1", limit=1)
-        except httpx.HTTPStatusError as exc:
-            assert exc.response.status_code == 400
-        else:
-            raise AssertionError("Expected HTTPStatusError on initial page")
+        assert error.value.response.status_code == 400
 
     def test_get_last_trade_times_by_token_tolerates_deep_offset_400(self):
         client = MagicMock()

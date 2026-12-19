@@ -24,6 +24,8 @@ from lseg_toolkit.timeseries.bond_basis.extractor import (
     TREASURY_FUTURES,
 )
 
+from .conftest import make_mock_conn
+
 
 class TestConstants:
     """Test that constants are correctly derived from shared constants."""
@@ -65,35 +67,20 @@ class TestConstants:
 class TestFirstDeliveryDate:
     """Test first delivery date calculation."""
 
-    def test_get_first_delivery_march(self):
-        """March contract (H) should have March 1st delivery."""
-        delivery_date = get_first_delivery_date("H", 2024)
-
-        assert delivery_date == date(2024, 3, 1)
-
-    def test_get_first_delivery_june(self):
-        """June contract (M) should have June 1st delivery."""
-        delivery_date = get_first_delivery_date("M", 2024)
-
-        assert delivery_date == date(2024, 6, 1)
-
-    def test_get_first_delivery_september(self):
-        """September contract (U) should have September 1st delivery."""
-        delivery_date = get_first_delivery_date("U", 2024)
-
-        assert delivery_date == date(2024, 9, 1)
-
-    def test_get_first_delivery_december(self):
-        """December contract (Z) should have December 1st delivery."""
-        delivery_date = get_first_delivery_date("Z", 2024)
-
-        assert delivery_date == date(2024, 12, 1)
-
-    def test_get_first_delivery_different_years(self):
-        """Should work for different years."""
-        assert get_first_delivery_date("H", 2023) == date(2023, 3, 1)
-        assert get_first_delivery_date("H", 2025) == date(2025, 3, 1)
-        assert get_first_delivery_date("Z", 2026) == date(2026, 12, 1)
+    @pytest.mark.parametrize(
+        "code, year, month",
+        [
+            ("H", 2023, 3),
+            ("H", 2024, 3),
+            ("M", 2024, 6),
+            ("U", 2024, 9),
+            ("Z", 2024, 12),
+            ("H", 2025, 3),
+            ("Z", 2026, 12),
+        ],
+    )
+    def test_first_delivery(self, code, year, month):
+        assert get_first_delivery_date(code, year) == date(year, month, 1)
 
     def test_get_first_delivery_invalid_month_code_raises(self):
         """Invalid month code should raise ValueError."""
@@ -120,6 +107,7 @@ class TestGenerateContractList:
         assert contracts[1] == ("M", 2024, date(2024, 6, 1))
         assert contracts[2] == ("U", 2024, date(2024, 9, 1))
         assert contracts[3] == ("Z", 2024, date(2024, 12, 1))
+        assert all(isinstance(delivery, date) for _, _, delivery in contracts)
 
     def test_generate_two_years(self):
         """Should generate 8 contracts across 2 years."""
@@ -130,15 +118,6 @@ class TestGenerateContractList:
         assert contracts[3] == ("Z", 2023, date(2023, 12, 1))
         assert contracts[4] == ("H", 2024, date(2024, 3, 1))
         assert contracts[7] == ("Z", 2024, date(2024, 12, 1))
-
-    def test_generate_contract_list_structure(self):
-        """Contract list should have (month_code, year, date) tuples."""
-        contracts = generate_contract_list(2024, 2024)
-
-        for month_code, year, delivery_date in contracts:
-            assert month_code in ["H", "M", "U", "Z"]
-            assert year == 2024
-            assert isinstance(delivery_date, date)
 
     def test_generate_contract_list_chronological(self):
         """Contracts should be in chronological order."""
@@ -152,6 +131,11 @@ class TestGenerateContractList:
         contracts = generate_contract_list(2020, 2024)
 
         assert len(contracts) == 20  # 5 years * 4 quarters
+
+    def test_generate_contract_list_reverse_years_empty(self):
+        """Reversed years should generate empty list."""
+        contracts = generate_contract_list(2024, 2023)
+        assert len(contracts) == 0
 
 
 class TestExtractionResult:
@@ -197,10 +181,16 @@ def mock_client():
     return MagicMock()
 
 
+@pytest.fixture
+def extractor(mock_db, mock_client):
+    conn, _ = mock_db
+    return BondBasisExtractor(conn, client=mock_client)
+
+
 class TestContinuousFuturesHistory:
     """Test continuous futures history fetching."""
 
-    def test_get_continuous_futures_basic(self, mock_client):
+    def test_get_continuous_futures_basic(self, mock_client, extractor):
         """Should fetch continuous front contract (c1)."""
         mock_df = pd.DataFrame(
             {
@@ -211,9 +201,6 @@ class TestContinuousFuturesHistory:
             }
         )
         mock_client.get_history.return_value = mock_df
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
 
         result = extractor.get_continuous_futures_history(
             "TY",
@@ -226,32 +213,15 @@ class TestContinuousFuturesHistory:
         call_args = mock_client.get_history.call_args
         assert call_args.args[0] == "TYc1"
 
-    def test_get_continuous_futures_fields(self, mock_client):
-        """Should request standard futures fields."""
-        mock_client.get_history.return_value = pd.DataFrame({"SETTLE": [110.5]})
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
-        extractor.get_continuous_futures_history(
-            "TY",
-            start_date=date(2024, 1, 1),
-            end_date=date(2024, 1, 31),
-        )
-
-        call_args = mock_client.get_history.call_args.kwargs
-        fields = call_args["fields"]
+        fields = call_args.kwargs["fields"]
         assert "SETTLE" in fields
         assert "OPEN_PRC" in fields
         assert "HIGH_1" in fields
         assert "OPINT_1" in fields
 
-    def test_get_continuous_futures_none_returns_empty(self, mock_client):
+    def test_get_continuous_futures_none_returns_empty(self, mock_client, extractor):
         """None response should return empty DataFrame."""
         mock_client.get_history.return_value = None
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
 
         result = extractor.get_continuous_futures_history(
             "TY",
@@ -265,63 +235,23 @@ class TestContinuousFuturesHistory:
 class TestDiscreteContractHistory:
     """Test discrete contract history fetching."""
 
-    def test_get_discrete_contract_current_year(self, mock_client):
-        """Current year contracts should use plain format (no caret)."""
+    @pytest.mark.parametrize(
+        "year,expected", [(2024, "TYH24"), (2018, "TYH18^1"), (2022, "TYH22^2")]
+    )
+    def test_discrete_contract_decade_suffix(
+        self, mock_client, extractor, year, expected
+    ):
         mock_client.get_history.return_value = pd.DataFrame({"SETTLE": [110.5]})
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
         with patch("lseg_toolkit.timeseries.bond_basis.extractor.date") as mock_date:
             mock_date.today.return_value = date(2024, 1, 15)
-
             extractor.get_discrete_contract_history(
                 root="TY",
                 month_code="H",
-                year=2024,
-                start_date=date(2024, 1, 1),
-                end_date=date(2024, 3, 31),
+                year=year,
+                start_date=date(year, 1, 1),
+                end_date=date(year, 3, 31),
             )
-
-            # Should request TYH24 (no caret)
-            call_args = mock_client.get_history.call_args
-            assert call_args.args[0] == "TYH24"
-
-    def test_get_discrete_contract_2010s_decade(self, mock_client):
-        """2010s contracts should use ^1 suffix."""
-        mock_client.get_history.return_value = pd.DataFrame({"SETTLE": [110.5]})
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
-        extractor.get_discrete_contract_history(
-            root="TY",
-            month_code="H",
-            year=2018,
-            start_date=date(2018, 1, 1),
-            end_date=date(2018, 3, 31),
-        )
-
-        call_args = mock_client.get_history.call_args
-        assert call_args.args[0] == "TYH18^1"
-
-    def test_get_discrete_contract_2020s_expired(self, mock_client):
-        """Expired 2020s contracts should use ^2 suffix."""
-        mock_client.get_history.return_value = pd.DataFrame({"SETTLE": [110.5]})
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
-        extractor.get_discrete_contract_history(
-            root="TY",
-            month_code="H",
-            year=2022,
-            start_date=date(2022, 1, 1),
-            end_date=date(2022, 3, 31),
-        )
-
-        call_args = mock_client.get_history.call_args
-        assert call_args.args[0] == "TYH22^2"
+        assert mock_client.get_history.call_args.args[0] == expected
 
     def test_archived_ric_after_delivery_month(self, mock_client):
         extractor = BondBasisExtractor(client=mock_client)
@@ -337,7 +267,7 @@ class TestDiscreteContractHistory:
 class TestDeliverableBasket:
     """Test deliverable basket fetching."""
 
-    def test_get_deliverable_basket_basic(self, mock_client):
+    def test_get_deliverable_basket_basic(self, mock_client, extractor):
         """Should fetch current deliverable basket."""
         mock_df = pd.DataFrame(
             {
@@ -350,9 +280,6 @@ class TestDeliverableBasket:
         )
         mock_client.get_data.return_value = mock_df
 
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
         basket = extractor.get_current_deliverable_basket("TY")
 
         assert len(basket) == 2
@@ -360,22 +287,17 @@ class TestDeliverableBasket:
         assert basket[0]["coupon_rate"] == 2.5
         mock_client.get_data.assert_called_once()
 
-    def test_get_deliverable_basket_unknown_root(self, mock_client):
+    def test_get_deliverable_basket_unknown_root(self, mock_client, extractor):
         """Unknown futures root should return empty list."""
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
 
         basket = extractor.get_current_deliverable_basket("INVALID")
 
         assert basket == []
         mock_client.get_data.assert_not_called()
 
-    def test_get_deliverable_basket_no_data(self, mock_client):
+    def test_get_deliverable_basket_no_data(self, mock_client, extractor):
         """No data should return empty list."""
         mock_client.get_data.return_value = None
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
 
         basket = extractor.get_current_deliverable_basket("TY")
 
@@ -385,61 +307,20 @@ class TestDeliverableBasket:
 class TestBondPriceHistory:
     """Test bond price history fetching."""
 
-    def test_get_bond_price_history_cusip(self, mock_client):
-        """Should accept CUSIP and convert to RIC."""
-        mock_df = pd.DataFrame(
-            {
-                "BID": [100.5],
-                "ASK": [100.6],
-                "MID_YLD_1": [2.5],
-            }
-        )
-        mock_client.get_history.return_value = mock_df
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
+    @pytest.mark.parametrize("identifier", ["91282CFV8", "91282CFV8="])
+    def test_bond_price_ric_and_fields(self, mock_client, extractor, identifier):
+        """Append a single equals sign to the CUSIP, preserving existing RICs."""
+        prices = {"BID": [100.5]}
+        if not identifier.endswith("="):
+            prices.update(ASK=[100.6], MID_YLD_1=[2.5])
+        mock_client.get_history.return_value = pd.DataFrame(prices)
         result = extractor.get_bond_price_history(
-            "91282CFV8",
-            start_date=date(2024, 1, 1),
-            end_date=date(2024, 1, 31),
+            identifier, start_date=date(2024, 1, 1), end_date=date(2024, 1, 31)
         )
-
         assert not result.empty
         call_args = mock_client.get_history.call_args
         assert call_args.args[0] == "91282CFV8="
-
-    def test_get_bond_price_history_ric(self, mock_client):
-        """Should accept RIC format as-is."""
-        mock_client.get_history.return_value = pd.DataFrame({"BID": [100.5]})
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
-        extractor.get_bond_price_history(
-            "91282CFV8=",
-            start_date=date(2024, 1, 1),
-            end_date=date(2024, 1, 31),
-        )
-
-        call_args = mock_client.get_history.call_args
-        assert call_args.args[0] == "91282CFV8="
-
-    def test_get_bond_price_history_fields(self, mock_client):
-        """Should request bond-specific fields."""
-        mock_client.get_history.return_value = pd.DataFrame({"BID": [100.5]})
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
-        extractor.get_bond_price_history(
-            "91282CFV8",
-            start_date=date(2024, 1, 1),
-            end_date=date(2024, 1, 31),
-        )
-
-        call_args = mock_client.get_history.call_args.kwargs
-        fields = call_args["fields"]
+        fields = call_args.kwargs["fields"]
         assert "BID" in fields
         assert "ASK" in fields
         assert "MID_YLD_1" in fields
@@ -449,58 +330,23 @@ class TestBondPriceHistory:
 class TestRepoRateHistory:
     """Test repo rate history fetching."""
 
-    def test_get_repo_rate_overnight(self, mock_client):
-        """Should fetch overnight repo rates."""
-        mock_df = pd.DataFrame(
-            {
-                "BID": [5.1],
-                "ASK": [5.15],
-                "MID_PRICE": [5.125],
-            }
-        )
-        mock_client.get_history.return_value = mock_df
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
+    @pytest.mark.parametrize(
+        "tenor,ric",
+        [("ON", "USONRP="), ("1M", "US1MRP="), ("3M", "US3MRP="), ("SOFR", "USDSOFR=")],
+    )
+    def test_repo_rate_history(self, mock_client, extractor, tenor, ric):
+        prices = {"MID_PRICE": [5.125]}
+        if tenor == "ON":
+            prices.update(BID=[5.1], ASK=[5.15])
+        mock_client.get_history.return_value = pd.DataFrame(prices)
         result = extractor.get_repo_rate_history(
-            start_date=date(2024, 1, 1),
-            end_date=date(2024, 1, 31),
-            tenor="ON",
+            date(2024, 1, 1), date(2024, 1, 31), tenor=tenor
         )
-
         assert not result.empty
-        call_args = mock_client.get_history.call_args
-        assert call_args.args[0] == "USONRP="
+        assert mock_client.get_history.call_args.args[0] == ric
 
-    def test_get_repo_rate_term_tenors(self, mock_client):
-        """Should fetch term repo rates."""
-        mock_client.get_history.return_value = pd.DataFrame({"MID_PRICE": [5.125]})
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
-        # Test 1M, 3M
-        extractor.get_repo_rate_history(date(2024, 1, 1), date(2024, 1, 31), "1M")
-        assert mock_client.get_history.call_args.args[0] == "US1MRP="
-
-        extractor.get_repo_rate_history(date(2024, 1, 1), date(2024, 1, 31), "3M")
-        assert mock_client.get_history.call_args.args[0] == "US3MRP="
-
-    def test_get_repo_rate_sofr(self, mock_client):
-        """Should fetch SOFR as repo benchmark."""
-        mock_client.get_history.return_value = pd.DataFrame({"MID_PRICE": [5.125]})
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
-        extractor.get_repo_rate_history(date(2024, 1, 1), date(2024, 1, 31), "SOFR")
-        assert mock_client.get_history.call_args.args[0] == "USDSOFR="
-
-    def test_get_repo_rate_invalid_tenor(self, mock_client):
+    def test_get_repo_rate_invalid_tenor(self, mock_client, extractor):
         """Invalid tenor should return empty DataFrame."""
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
 
         result = extractor.get_repo_rate_history(
             date(2024, 1, 1), date(2024, 1, 31), "INVALID"
@@ -513,7 +359,7 @@ class TestRepoRateHistory:
 class TestExtractAll:
     """Test the extract_all orchestration method."""
 
-    def test_extract_all_basic(self, mock_client):
+    def test_extract_all_basic(self, mock_client, extractor):
         """extract_all should orchestrate all data fetching."""
         # Mock continuous futures
         mock_client.get_history.return_value = pd.DataFrame({"SETTLE": [110.5] * 10})
@@ -529,9 +375,6 @@ class TestExtractAll:
             }
         )
 
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
         result = extractor.extract_all(
             root="TY",
             start_date=date(2024, 1, 1),
@@ -543,7 +386,7 @@ class TestExtractAll:
         assert result.bond_rows > 0
         assert result.repo_rows > 0
 
-    def test_extract_all_fetches_all_components(self, mock_client):
+    def test_extract_all_fetches_all_components(self, mock_client, extractor):
         """extract_all should fetch futures, bonds, and repo rates."""
         mock_client.get_history.return_value = pd.DataFrame({"SETTLE": [110.5]})
         mock_client.get_data.return_value = pd.DataFrame(
@@ -556,52 +399,12 @@ class TestExtractAll:
             }
         )
 
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
         extractor.extract_all("TY", date(2024, 1, 1), date(2024, 1, 31))
 
         # Should call get_history for futures, bonds, and repo rates
         # Should call get_data for deliverable basket
         assert mock_client.get_history.call_count > 0
         assert mock_client.get_data.call_count == 1
-
-
-class TestEdgeCases:
-    """Test edge cases and boundary conditions."""
-
-    def test_first_delivery_leap_year(self):
-        """Should handle leap years correctly."""
-        # March 1st should work the same in leap years
-        delivery = get_first_delivery_date("H", 2024)  # Leap year
-        assert delivery == date(2024, 3, 1)
-
-    def test_generate_contract_list_same_year(self):
-        """Start year == end year should work."""
-        contracts = generate_contract_list(2024, 2024)
-        assert len(contracts) == 4
-
-    def test_generate_contract_list_reverse_years_empty(self):
-        """Reversed years should generate empty list."""
-        contracts = generate_contract_list(2024, 2023)
-        assert len(contracts) == 0
-
-    def test_bond_price_cusip_with_trailing_equals(self, mock_client):
-        """CUSIP with trailing = should not double-up."""
-        mock_client.get_history.return_value = pd.DataFrame({"BID": [100.5]})
-
-        mock_conn = MagicMock()
-        extractor = BondBasisExtractor(mock_conn, client=mock_client)
-
-        extractor.get_bond_price_history(
-            "91282CFV8=",  # Already has =
-            start_date=date(2024, 1, 1),
-            end_date=date(2024, 1, 31),
-        )
-
-        call_args = mock_client.get_history.call_args
-        # Should not be "91282CFV8=="
-        assert call_args.args[0] == "91282CFV8="
 
 
 def test_all_cme_workbook_entries():
@@ -693,8 +496,8 @@ def test_lookup_cache_and_invalidation(tmp_path, monkeypatch):
         assert read.call_count == 4
 
 
-def test_csv_units_delivery_and_batched_store(tmp_path):
-    conn = MagicMock()
+def test_csv_units_delivery_and_batched_store(tmp_path, mock_db):
+    conn, cursor = mock_db
     fetcher = cf.ConversionFactorFetcher(conn)
     path = tmp_path / "factors.csv"
     path.write_text(
@@ -705,7 +508,6 @@ def test_csv_units_delivery_and_batched_store(tmp_path):
     assert rows[0].first_delivery_date == date(2026, 3, 1)
     assert fetcher.store(rows, 5) == 2
     conn.cursor.assert_called_once()
-    cursor = conn.cursor.return_value.__enter__.return_value
     cursor.executemany.assert_called_once()
     assert cursor.executemany.call_args.args[1] == [
         (5, "A", 0.9, "cme_csv", date(2026, 3, 1)),
@@ -792,10 +594,6 @@ def test_default_client_and_failed_basket():
         assert result.repo_rows == 4
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def test_extract_all_batches_distinct_bond_and_repo_histories(mock_client):
     mock_client.get_data.return_value = pd.DataFrame({"Instrument": ["A=", "B=", "A="]})
     repos = ["USONRP=", "US1MRP=", "US3MRP=", "USDSOFR="]
@@ -816,3 +614,14 @@ def test_extract_all_batches_distinct_bond_and_repo_histories(mock_client):
     assert result.bond_rows == 2 and result.repo_rows == 4
     assert result.bonds["B"]["BID"].tolist() == [101]
     assert result.repo["SOFR"]["MID_PRICE"].tolist() == [7]
+
+
+def test_conversion_factor_get_reads_dict_rows():
+    record = {
+        "bond_cusip": "91282CLW9",
+        "conversion_factor": 0.875,
+        "source": "manual",
+        "effective_date": date(2026, 9, 1),
+    }
+    conn, _ = make_mock_conn(fetchall=[record])
+    assert cf.ConversionFactorFetcher(conn).get(1) == [record]

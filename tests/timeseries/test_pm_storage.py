@@ -4,12 +4,23 @@ import re
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
-from unittest.mock import MagicMock
+from unittest.mock import call
+
+import psycopg
+import pytest
 
 from lseg_toolkit.timeseries.prediction_markets.models import (
     Candlestick,
     Market,
     Series,
+)
+from lseg_toolkit.timeseries.prediction_markets.schema import (
+    PM_COMPRESSION_SQL,
+    PM_HYPERTABLE_SQL,
+    PM_SCHEMA_SQL,
+    init_pm_schema,
+    seed_kalshi_platform,
+    seed_polymarket_platform,
 )
 from lseg_toolkit.timeseries.prediction_markets.storage import (
     get_markets_by_event,
@@ -22,22 +33,14 @@ from lseg_toolkit.timeseries.prediction_markets.storage import (
     upsert_series,
 )
 
-
-def _mock_conn():
-    """Create a mock psycopg connection with cursor context manager."""
-    conn = MagicMock()
-    cursor = MagicMock()
-    conn.cursor.return_value.__enter__ = MagicMock(return_value=cursor)
-    conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-    return conn, cursor
+from .conftest import make_market, make_mock_conn
 
 
 class TestUpsertSeries:
     """Tests for series upsert."""
 
     def test_upsert_returns_id(self):
-        conn, cursor = _mock_conn()
-        cursor.fetchone.return_value = {"id": 5}
+        conn, cursor = make_mock_conn(fetchone={"id": 5})
 
         series = Series(
             platform_id=1,
@@ -49,16 +52,6 @@ class TestUpsertSeries:
         assert result == 5
         sql = cursor.execute.call_args[0][0]
         assert "ON CONFLICT" in sql
-
-    def test_upsert_uses_platform_series_unique(self):
-        """ON CONFLICT should target (platform_id, series_ticker)."""
-        conn, cursor = _mock_conn()
-        cursor.fetchone.return_value = {"id": 1}
-
-        series = Series(platform_id=1, series_ticker="KXFED", title="Test")
-        upsert_series(conn, series)
-
-        sql = cursor.execute.call_args[0][0]
         assert "platform_id, series_ticker" in sql
 
 
@@ -66,8 +59,7 @@ class TestUpsertMarket:
     """Tests for market upsert."""
 
     def test_upsert_returns_id(self):
-        conn, cursor = _mock_conn()
-        cursor.fetchone.return_value = {"id": 42}
+        conn, _ = make_mock_conn(fetchone={"id": 42})
 
         market = Market(
             platform_id=1,
@@ -81,47 +73,20 @@ class TestUpsertMarket:
 
         assert result == 42
 
-    def test_upsert_includes_fomc_meeting_id(self):
-        """Should include fomc_meeting_id in upsert."""
-        conn, cursor = _mock_conn()
-        cursor.fetchone.return_value = {"id": 1}
-
-        market = Market(
-            platform_id=1,
-            market_ticker="TEST",
-            platform_market_id="test",
-            title="Test",
-            fomc_meeting_id=10,
-        )
-        upsert_market(conn, market)
-
-        params = cursor.execute.call_args[0][1]
-        assert params["fomc_meeting_id"] == 10
-
-    def test_upsert_includes_last_trade_time(self):
-        """Should include last_trade_time in upsert."""
-        conn, cursor = _mock_conn()
-        cursor.fetchone.return_value = {"id": 1}
-
+    def test_upsert_includes_meeting_and_last_trade_time(self):
+        conn, cursor = make_mock_conn(fetchone={"id": 1})
         ts = datetime(2026, 3, 15, 19, 12, 7, tzinfo=UTC)
-        market = Market(
-            platform_id=1,
-            market_ticker="TEST",
-            platform_market_id="test",
-            title="Test",
-            last_trade_time=ts,
-        )
-        upsert_market(conn, market)
-
-        params = cursor.execute.call_args[0][1]
+        upsert_market(conn, make_market(fomc_meeting_id=10, last_trade_time=ts))
+        params = cursor.execute.call_args.args[1]
+        assert params["fomc_meeting_id"] == 10
         assert params["last_trade_time"] == ts
 
 
 class TestUpsertCandlestick:
     """Tests for candlestick upsert."""
 
-    def test_upsert_single(self):
-        conn, cursor = _mock_conn()
+    def test_upsert_single(self, mock_db):
+        conn, cursor = mock_db
         ts = datetime(2025, 1, 28, 0, 0, 0, tzinfo=UTC)
 
         candle = Candlestick(
@@ -137,9 +102,9 @@ class TestUpsertCandlestick:
         assert "ON CONFLICT" in sql
         assert "market_id" in sql
 
-    def test_upsert_batch(self):
+    def test_upsert_batch(self, mock_db):
         """upsert_candlesticks should handle multiple candles."""
-        conn, cursor = _mock_conn()
+        conn, cursor = mock_db
 
         candles = [
             Candlestick(
@@ -162,8 +127,8 @@ class TestUpsertCandlestick:
 class TestQueryOperations:
     """Tests for query functions."""
 
-    def test_get_platform_by_name(self):
-        conn, cursor = _mock_conn()
+    def test_get_platform_by_name(self, mock_db):
+        conn, cursor = mock_db
         cursor.fetchone.return_value = {
             "id": 1,
             "name": "kalshi",
@@ -174,8 +139,8 @@ class TestQueryOperations:
 
         assert result["name"] == "kalshi"
 
-    def test_get_markets_by_series(self):
-        conn, cursor = _mock_conn()
+    def test_get_markets_by_series(self, mock_db):
+        conn, cursor = mock_db
         cursor.fetchall.return_value = [
             {"id": 1, "market_ticker": "KXFED-26JAN-T4.50"},
             {"id": 2, "market_ticker": "KXFED-26JAN-T4.25"},
@@ -185,17 +150,16 @@ class TestQueryOperations:
 
         assert len(result) == 2
 
-    def test_get_markets_by_series_with_status(self):
-        conn, cursor = _mock_conn()
-        cursor.fetchall.return_value = []
+    def test_get_markets_by_series_with_status(self, mock_db):
+        conn, cursor = mock_db
 
         get_markets_by_series(conn, series_id=1, status="settled")
 
         params = cursor.execute.call_args[0][1]
         assert params["status"] == "settled"
 
-    def test_get_markets_by_event(self):
-        conn, cursor = _mock_conn()
+    def test_get_markets_by_event(self, mock_db):
+        conn, cursor = mock_db
         cursor.fetchall.return_value = [
             {"id": 1, "market_ticker": "KXFED-26JAN-T4.50"},
         ]
@@ -207,14 +171,14 @@ class TestQueryOperations:
         assert params["event_ticker"] == "KXFED-26JAN"
 
 
-def test_empty_candlestick_batch_does_not_open_cursor():
-    conn, cursor = _mock_conn()
+def test_empty_candlestick_batch_does_not_open_cursor(mock_db):
+    conn, _ = mock_db
     assert upsert_candlesticks(conn, []) == 0
     conn.cursor.assert_not_called()
 
 
-def test_large_candlestick_batch_uses_one_cursor_and_dispatch():
-    conn, cursor = _mock_conn()
+def test_large_candlestick_batch_uses_one_cursor_and_dispatch(mock_db):
+    conn, cursor = mock_db
     candles = [
         Candlestick(market_id=i, ts=datetime(2026, 1, 1, tzinfo=UTC))
         for i in range(200)
@@ -226,15 +190,9 @@ def test_large_candlestick_batch_uses_one_cursor_and_dispatch():
     assert len(list(cursor.executemany.call_args.args[1])) == 200
 
 
-def test_metadata_upsert_preserves_enrichment_and_monotonic_trade_time():
-    conn, cursor = _mock_conn()
-    market = Market(
-        platform_id=1,
-        market_ticker="TEST",
-        platform_market_id="test",
-        title="test",
-        settlement_value=0,
-    )
+def test_metadata_upsert_preserves_enrichment_and_monotonic_trade_time(mock_db):
+    conn, cursor = mock_db
+    market = make_market(settlement_value=0)
     upsert_market(conn, market)
     sql, params = cursor.execute.call_args.args
     sql = " ".join(sql.split())
@@ -256,8 +214,8 @@ def test_metadata_upsert_preserves_enrichment_and_monotonic_trade_time():
     )
 
 
-def test_single_and_batch_serialize_identical_python_parameters():
-    conn, cursor = _mock_conn()
+def test_single_and_batch_serialize_identical_python_parameters(mock_db):
+    conn, cursor = mock_db
     candle = Candlestick(market_id=7, ts=datetime(2026, 1, 1, tzinfo=UTC), volume=0)
     upsert_candlestick(conn, candle)
     upsert_candlesticks(conn, [candle])
@@ -266,14 +224,8 @@ def test_single_and_batch_serialize_identical_python_parameters():
     assert single["ts"] == candle.ts
 
 
-def test_older_partial_update_cannot_reopen_market_or_replace_newer_price():
-    conn, cursor = _mock_conn()
-    identity = {
-        "platform_id": 1,
-        "market_ticker": "TEST",
-        "platform_market_id": "test",
-        "title": "Test",
-    }
+def test_older_partial_update_cannot_reopen_market_or_replace_newer_price(mock_db):
+    conn, cursor = mock_db
     newer = datetime(2026, 3, 20, tzinfo=UTC)
     older = datetime(2026, 3, 18, tzinfo=UTC)
 
@@ -290,7 +242,7 @@ def test_older_partial_update_cannot_reopen_market_or_replace_newer_price():
         )
 
         def save(**updates):
-            upsert_market(conn, Market(**identity, **updates))
+            upsert_market(conn, make_market(**updates))
             statement, params = cursor.execute.call_args.args
             assert params["status"] == updates.get("status")
             if params["last_trade_time"]:
@@ -327,7 +279,7 @@ def test_older_partial_update_cannot_reopen_market_or_replace_newer_price():
 
 
 def test_market_batch_uses_one_cursor_and_the_single_row_conflict_rules():
-    conn, cursor = _mock_conn()
+    conn, cursor = make_mock_conn()
     assert upsert_markets(conn, []) == {}
     conn.cursor.assert_not_called()
     markets = [
@@ -357,7 +309,89 @@ def test_market_batch_uses_one_cursor_and_the_single_row_conflict_rules():
     assert [row["market_ticker"] for row in params] == list(expected)
     assert params[0]["status"] == "settled"
     assert params[1]["status"] is None
-    single, single_cursor = _mock_conn()
+    single, single_cursor = make_mock_conn()
     for i in (0, 1):
         upsert_market(single, markets[i])
         single_cursor.execute.assert_called_with(sql, params[i])
+
+
+def test_pm_schema_contract():
+    for fragment in [
+        "CREATE TABLE IF NOT EXISTS pm_platforms",
+        "CREATE TABLE IF NOT EXISTS pm_series",
+        "CREATE TABLE IF NOT EXISTS pm_markets",
+        "CREATE TABLE IF NOT EXISTS pm_candlesticks",
+        "REFERENCES fomc_meetings(id)",
+        "REFERENCES pm_markets(id)",
+        "idx_pm_markets_event_ticker",
+        "idx_pm_markets_status",
+        "last_trade_time TIMESTAMPTZ",
+        "ADD COLUMN IF NOT EXISTS last_trade_time",
+        "ADD COLUMN IF NOT EXISTS settlement_value",
+        "condition_id TEXT",
+        "token_id TEXT",
+        "outcome_label TEXT",
+        "idx_pm_markets_condition_id",
+        "idx_pm_markets_token_id",
+    ]:
+        assert fragment in PM_SCHEMA_SQL
+    assert "pm_candlesticks" in PM_HYPERTABLE_SQL
+    assert "compress_segmentby" in PM_COMPRESSION_SQL
+    assert "market_id" in PM_COMPRESSION_SQL
+
+
+def test_init_executes_sql(mock_db):
+    conn, cursor = mock_db
+    init_pm_schema(conn)
+    cursor.execute.assert_has_calls(
+        [call(PM_SCHEMA_SQL), call(PM_HYPERTABLE_SQL), call(PM_COMPRESSION_SQL)]
+    )
+    conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "seed, platform_id, name, url, regulated",
+    [
+        (
+            seed_kalshi_platform,
+            1,
+            "Kalshi",
+            "https://api.elections.kalshi.com/trade-api/v2",
+            True,
+        ),
+        (
+            seed_polymarket_platform,
+            2,
+            "Polymarket",
+            "https://gamma-api.polymarket.com",
+            False,
+        ),
+    ],
+)
+def test_seed_platform(seed, platform_id, name, url, regulated):
+    conn, cursor = make_mock_conn(fetchone={"id": platform_id})
+    assert seed(conn) == platform_id
+    cursor.execute.assert_called_once()
+    sql, params = cursor.execute.call_args.args
+    assert params == (name.lower(), name, url, regulated)
+    assert "ON CONFLICT" in sql
+
+
+@pytest.mark.parametrize("already", [True, False])
+def test_compression_error_exits_savepoint_before_handling(already):
+    conn, cursor = make_mock_conn()
+    error = psycopg.Error("already enabled" if already else "permission denied")
+    cursor.execute.side_effect = [
+        None,
+        None,
+        error,
+    ]
+    if already:
+        init_pm_schema(conn)
+        conn.commit.assert_called_once()
+    else:
+        with pytest.raises(psycopg.Error, match="permission"):
+            init_pm_schema(conn)
+        conn.commit.assert_not_called()
+    conn.transaction.assert_called_once()
+    assert conn.transaction.return_value.__exit__.call_args.args[1] is error

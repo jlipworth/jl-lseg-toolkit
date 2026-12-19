@@ -9,6 +9,8 @@ from lseg_toolkit.timeseries.scheduler.config import SchedulerConfig
 from lseg_toolkit.timeseries.scheduler.jobs import ExtractionJob
 from lseg_toolkit.timeseries.scheduler.models import InstrumentSpec
 
+from .conftest import _job_row, make_mock_conn, tracking_transaction
+
 
 def spec(symbol):
     return InstrumentSpec(
@@ -30,9 +32,9 @@ def instrument(symbol, instrument_id):
 
 
 def test_existing_universe_uses_one_select_and_keeps_order():
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
-    cur.fetchall.return_value = [instrument(f"S{i}", i) for i in reversed(range(200))]
+    conn, cur = make_mock_conn(
+        fetchall=[instrument(f"S{i}", i) for i in reversed(range(200))]
+    )
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
     assert job._ensure_instruments(conn, [spec(f"S{i}") for i in range(200)]) == list(
         range(200)
@@ -43,9 +45,8 @@ def test_existing_universe_uses_one_select_and_keeps_order():
     assert cur.execute.call_args.args[0].strip().startswith("SELECT")
 
 
-def test_missing_duplicate_symbol_registered_only_once():
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
+def test_missing_duplicate_symbol_registered_only_once(mock_db):
+    conn, cur = mock_db
     cur.fetchall.side_effect = [[instrument("OLD", 1)], [instrument("NEW", 2)]]
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
     assert job._ensure_instruments(conn, [spec("NEW"), spec("OLD"), spec("NEW")]) == [
@@ -61,9 +62,10 @@ def test_missing_duplicate_symbol_registered_only_once():
 
 @pytest.mark.parametrize("field", ["lseg_ric", "asset_class", "data_shape"])
 @pytest.mark.parametrize("race", [False, True])
-def test_registration_rejects_conflicts_including_concurrent_insert(field, race):
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
+def test_registration_rejects_conflicts_including_concurrent_insert(
+    field, race, mock_db
+):
+    conn, cur = mock_db
     row = instrument("OLD", 1)
     row[field] = "wrong"
     cur.fetchall.side_effect = [[], [], [row]] if race else [[row]]
@@ -73,9 +75,8 @@ def test_registration_rejects_conflicts_including_concurrent_insert(field, race)
     assert cur.execute.call_count == (3 if race else 1)
 
 
-def test_concurrent_registration_reuses_winning_id():
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
+def test_concurrent_registration_reuses_winning_id(mock_db):
+    conn, cur = mock_db
     cur.fetchall.side_effect = [[], [instrument("B", 2)], [instrument("A", 1)]]
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
     assert job._ensure_instruments(conn, [spec("B"), spec("A")]) == [2, 1]
@@ -90,8 +91,7 @@ def test_empty_universe_issues_no_queries():
 
 
 @pytest.mark.parametrize("sdk_crash", [False, True])
-def test_daily_job_batches_state_coverage_and_history(monkeypatch, sdk_crash):
-    from contextlib import contextmanager
+def test_daily_job_batches_state_coverage_and_history(monkeypatch, sdk_crash, mock_db):
     from datetime import date
 
     import pandas as pd
@@ -99,22 +99,8 @@ def test_daily_job_batches_state_coverage_and_history(monkeypatch, sdk_crash):
     from lseg_toolkit.exceptions import DataRetrievalError
     from lseg_toolkit.timeseries.scheduler import jobs, models
 
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
-    cur.fetchall.return_value = []
-    active = False
-
-    @contextmanager
-    def transaction():
-        nonlocal active
-        assert not active
-        active = True
-        try:
-            yield
-        finally:
-            active = False
-
-    conn.transaction = transaction
+    conn, cur = mock_db
+    events = tracking_transaction(conn)
     client = MagicMock()
     job = ExtractionJob(1, client, SchedulerConfig())
     specs = [
@@ -125,14 +111,7 @@ def test_daily_job_batches_state_coverage_and_history(monkeypatch, sdk_crash):
     rics = [item.ric for item in specs]
     monkeypatch.setattr(models, "build_universe", lambda group: specs)
     monkeypatch.setattr(job, "_ensure_instruments", lambda *_a: ids)
-    row = {
-        "name": "daily",
-        "instrument_group": "fx_spot",
-        "enabled": True,
-        "schedule_cron": "0 18 * * mon-fri",
-        "granularity": "daily",
-        "lookback_days": 5,
-    }
+    row = _job_row(instrument_group="fx_spot")
     monkeypatch.setattr(jobs, "get_job_by_id", lambda *_a: row)
     monkeypatch.setattr(jobs, "create_run", lambda *_a: 42)
     monkeypatch.setattr(jobs, "complete_run", MagicMock())
@@ -140,7 +119,7 @@ def test_daily_job_batches_state_coverage_and_history(monkeypatch, sdk_crash):
     states = {}
 
     def history(*, rics, start, end, interval, raise_on_none, fields=None):
-        assert not active
+        assert events[-1] != "begin"
         assert fields is None and raise_on_none and interval == "daily"
         if isinstance(rics, list):
             if sdk_crash:
@@ -153,15 +132,15 @@ def test_daily_job_batches_state_coverage_and_history(monkeypatch, sdk_crash):
         return pd.DataFrame({"BID": [1]}, index=[end])
 
     def save(_conn, ident, frame, *_args, **_kwargs):
-        assert active
+        assert events[-1] == "begin"
         return len(frame)
 
     def coverage(_conn, ident, _interval, first, last):
-        assert active
+        assert events[-1] == "begin"
         saved[ident] = [(first, last)]
 
     def state(_conn, _job, ident, *, success, **kwargs):
-        assert active == success
+        assert (events[-1] == "begin") == success
         assert ("last_date" in kwargs) == success
         states[ident] = success
 
