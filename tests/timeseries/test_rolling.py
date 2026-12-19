@@ -369,3 +369,87 @@ class TestAdjustmentMethods:
 
         assert not continuous.empty
         assert len(events) == 1
+
+
+def _three_contracts():
+    days = pd.date_range("2026-01-05", periods=4, tz="UTC")
+    return {
+        ric: pd.DataFrame({"close": price, "volume": volume}, index=days).iloc[::-1]
+        for ric, price, volume in [
+            ("TYU26", 120.0, [1, 1, 20, 20]),
+            ("TYH26", 100.0, [20, 5, 5, 5]),
+            ("TYM26", 110.0, [5, 10, 10, 5]),
+        ]
+    }
+
+
+@pytest.mark.parametrize("side", ["TYH26", "TYM26"])
+@pytest.mark.parametrize("value", [0.0, float("inf"), float("nan")])
+def test_invalid_price_at_first_switch_cannot_skip_a_transition(side, value):
+    contracts = _three_contracts()
+    contracts[side].loc[pd.Timestamp("2026-01-06", tz="UTC"), "close"] = value
+    with pytest.raises(RollCalculationError, match="price"):
+        build_continuous(contracts)
+
+
+def test_expiry_needs_contemporaneous_price():
+    contracts = _three_contracts()
+    contracts["TYM26"] = contracts["TYM26"].iloc[1:]
+    with pytest.raises(RollCalculationError, match="price"):
+        build_continuous(
+            {key: contracts[key] for key in ("TYH26", "TYM26")},
+            roll_method=RollMethod.EXPIRY,
+        )
+
+
+def test_reject_intraday_crossovers():
+    df = pd.DataFrame(
+        {"close": [100, 110], "volume": [1, 2]},
+        index=pd.date_range("2026-01-05 10:00", periods=2, freq="h"),
+    )
+    with pytest.raises(RollCalculationError, match="intraday"):
+        build_continuous({"TYH26": df, "TYM26": df.assign(volume=[0, 4])})
+
+
+@pytest.mark.parametrize(
+    "kind,factors",
+    [
+        (ContinuousType.RATIO_ADJUSTED, [1.2, 1.2, 120 / 110, 1]),
+        (ContinuousType.DIFFERENCE_ADJUSTED, [20, 20, 10, 0]),
+        (ContinuousType.UNADJUSTED, [1, 1, 1, 1]),
+    ],
+)
+def test_stitch_three_unsorted_contracts(kind, factors):
+    contracts = _three_contracts()
+    continuous, events = build_continuous(contracts, continuous_type=kind)
+    assert [e.roll_date for e in events] == [date(2026, 1, 6), date(2026, 1, 7)]
+    assert continuous.index.is_monotonic_increasing
+    assert continuous.source_contract.tolist() == ["TYH26", "TYH26", "TYM26", "TYU26"]
+    assert continuous.adjustment_factor.tolist() == pytest.approx(factors)
+    if kind != ContinuousType.UNADJUSTED:
+        assert continuous.close.tolist() == pytest.approx([120] * 4)
+    assert "adjustment_factor" not in contracts["TYH26"]
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_no_switch_difference_identity(count):
+    contracts = {
+        ric: df.assign(volume=10)
+        for ric, df in list(_three_contracts().items())[:count]
+    }
+    continuous, events = build_continuous(
+        contracts, continuous_type=ContinuousType.DIFFERENCE_ADJUSTED
+    )
+    assert events == []
+    assert continuous.adjustment_factor.eq(0).all()
+
+
+def test_revalidate_event_sequence_after_construction(monkeypatch):
+    import lseg_toolkit.timeseries.rolling as rolling
+
+    make_events = rolling._build_roll_events
+    monkeypatch.setattr(
+        rolling, "_build_roll_events", lambda *args: make_events(*args)[1:]
+    )
+    with pytest.raises(RollCalculationError, match="consecutive"):
+        build_continuous(_three_contracts())

@@ -9,68 +9,26 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
+from typing import Self
 
-from pydantic import BaseModel, Field
+from apscheduler.triggers.cron import CronTrigger
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
-from lseg_toolkit.timeseries.enums import AssetClass, DataShape, Granularity
+from lseg_toolkit.timeseries.enums import Granularity
+from lseg_toolkit.timeseries.fed_funds import parse_ff_continuous_rank
+from lseg_toolkit.timeseries.scheduler.universes import (
+    InstrumentSpec as InstrumentSpec,
+)
+from lseg_toolkit.timeseries.scheduler.universes import (
+    build_universe,
+    get_available_groups,
+)
+from lseg_toolkit.timeseries.storage.types import SHAPES
 
-
-class InstrumentGroup(StrEnum):
-    """Predefined instrument groups from constants.py."""
-
-    # Futures - Bond
-    TREASURY_FUTURES = "treasury_futures"
-    EUROPEAN_BOND_FUTURES = "european_bond_futures"
-    ASIAN_BOND_FUTURES = "asian_bond_futures"
-
-    # Futures - Equity Index
-    INDEX_FUTURES = "index_futures"
-
-    # Futures - FX
-    FX_FUTURES = "fx_futures"
-
-    # Futures - Commodity
-    COMMODITY_FUTURES = "commodity_futures"
-
-    # Futures - STIR
-    STIR_FUTURES = "stir_futures"
-    STIR_FF = "stir_ff"
-
-    # FX Spot
-    FX_SPOT = "fx_spot"
-
-    # Rates - OIS
-    OIS_USD = "ois_usd"
-    OIS_EUR = "ois_eur"
-    OIS_GBP = "ois_gbp"
-    OIS_G7 = "ois_g7"
-
-    # Rates - IRS
-    IRS_USD = "irs_usd"
-    IRS_EUR = "irs_eur"
-    IRS_GBP = "irs_gbp"
-
-    # Rates - FRA
-    FRA_USD = "fra_usd"
-    FRA_EUR = "fra_eur"
-    FRA_GBP = "fra_gbp"
-
-    # Rates - Repo
-    REPO_USD = "repo_usd"
-
-    # Government Yields
-    UST_YIELDS = "ust_yields"
-    DE_YIELDS = "de_yields"
-    GB_YIELDS = "gb_yields"
-    SOVEREIGN_G7 = "sovereign_g7"
-
-    # Equity Indices (Spot)
-    EQUITY_INDICES = "equity_indices"
-    VOLATILITY_INDICES = "volatility_indices"
-
-    # Fixings
-    BENCHMARK_FIXINGS = "benchmark_fixings"
-    EURIBOR_FIXINGS = "euribor_fixings"
+# Keep the original enum import available without a second group list.
+InstrumentGroup = StrEnum(  # type: ignore[misc]  # mypy requires literal enum members
+    "InstrumentGroup", {name.upper(): name for name in get_available_groups()}
+)
 
 
 class JobSchedule(BaseModel):
@@ -83,7 +41,7 @@ class JobSchedule(BaseModel):
 class JobDefinition(BaseModel):
     """Definition of an extraction job."""
 
-    name: str = Field(..., description="Unique job name")
+    name: str = Field(..., min_length=1, description="Unique job name")
     description: str | None = Field(default=None, description="Job description")
     instrument_group: str = Field(..., description="Instrument group to extract")
     granularity: Granularity = Field(
@@ -101,18 +59,32 @@ class JobDefinition(BaseModel):
         default=30, ge=1, description="Max days per extraction chunk"
     )
 
-    model_config = {"use_enum_values": True}  # Serialize enum as string value
+    _instruments: list[InstrumentSpec] = PrivateAttr()
 
+    @classmethod
+    def from_row(cls, row: dict) -> Self:
+        """Validate the flat scheduler_jobs representation."""
+        return cls.model_validate({**row, "schedule": {"cron": row["schedule_cron"]}})
 
-@dataclass
-class InstrumentSpec:
-    """Specification for an instrument to extract."""
+    @model_validator(mode="after")
+    def validate_job(self) -> Self:
+        CronTrigger.from_crontab(self.schedule.cron, timezone=self.schedule.timezone)
+        if self.granularity == Granularity.TICK:
+            raise ValueError("Tick extraction is not supported by the scheduler")
+        self._instruments = build_universe(self.instrument_group)
+        for spec in self._instruments:
+            SHAPES[spec.data_shape].validate(self.granularity)
+            ff_rank = parse_ff_continuous_rank(spec.symbol)
+            if ff_rank is not None and self.granularity not in (
+                Granularity.DAILY,
+                Granularity.HOURLY,
+            ):
+                raise ValueError("Fed Funds jobs support only daily/hourly granularity")
+        return self
 
-    symbol: str
-    ric: str
-    asset_class: AssetClass
-    data_shape: DataShape
-    name: str | None = None
+    @property
+    def instruments(self) -> list[InstrumentSpec]:
+        return self._instruments
 
 
 @dataclass
@@ -126,6 +98,7 @@ class ExtractionResult:
     start_date: date | None = None
     end_date: date | None = None
     error: str | None = None
+    skipped: bool = False
 
 
 @dataclass
@@ -134,9 +107,10 @@ class JobRunResult:
 
     job_id: int
     run_id: int
-    status: str  # 'completed', 'failed', 'partial'
+    status: str
     instruments_total: int
     instruments_success: int
     instruments_failed: int
     rows_extracted: int
     errors: list[str]
+    instruments_skipped: int = 0

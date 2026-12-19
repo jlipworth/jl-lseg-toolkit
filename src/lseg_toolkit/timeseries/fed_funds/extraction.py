@@ -15,7 +15,16 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from lseg_toolkit.exceptions import DataRetrievalError
+from lseg_toolkit.timeseries._contracts import validate_ff_rank
 from lseg_toolkit.timeseries.calendars import get_lseg_cme_session_dates
+from lseg_toolkit.timeseries.enums import Granularity
+from lseg_toolkit.timeseries.fetch import (
+    _call_get_history,
+    _clamp_frame,
+    _fetch_raw_histories,
+    _lseg_history_bounds,
+)
 from lseg_toolkit.timeseries.rolling import label_continuous_data
 from lseg_toolkit.timeseries.stir_futures.contracts import (
     get_continuous_rank_contract,
@@ -32,27 +41,20 @@ logger = logging.getLogger(__name__)
 FF_DAILY_FIELDS = ["SETTLE", "OPINT_1", "ACVOL_UNS"]
 FF_HOURLY_FIELDS = ["BID", "ASK", "TRDPRC_1", "HIGH_1", "LOW_1"]
 FF_CONTINUOUS_SYMBOL_PATTERN = re.compile(
-    r"^FF_CONTINUOUS(?:_(\d{1,2}))?$", re.IGNORECASE
+    r"^FF_CONTINUOUS(?:_([1-9]\d?))?$", re.IGNORECASE
 )
-FF_CONTINUOUS_RIC_PATTERN = re.compile(r"^FFc(\d{1,2})$", re.IGNORECASE)
-
-
-def _validate_rank(rank: int) -> int:
-    """Validate a Fed Funds continuous rank."""
-    if rank < 1:
-        raise ValueError(f"rank must be >= 1, got {rank}")
-    return rank
+FF_CONTINUOUS_RIC_PATTERN = re.compile(r"^FFc([1-9]\d?)$", re.IGNORECASE)
 
 
 def get_ff_continuous_symbol(rank: int = 1) -> str:
     """Return the canonical internal symbol for a Fed Funds continuous rank."""
-    rank = _validate_rank(rank)
+    rank = validate_ff_rank(rank)
     return "FF_CONTINUOUS" if rank == 1 else f"FF_CONTINUOUS_{rank}"
 
 
 def _get_rank_ric(rank: int) -> str:
     """Get the LSEG continuous RIC for a Fed Funds rank."""
-    return get_continuous_ric("FF", month=_validate_rank(rank))
+    return get_continuous_ric("FF", month=rank)
 
 
 def parse_ff_continuous_rank(symbol: str) -> int | None:
@@ -81,26 +83,10 @@ def parse_ff_continuous_rank(symbol: str) -> int | None:
     return None
 
 
-def _add_daily_session_date(df: pd.DataFrame) -> pd.DataFrame:
-    """Add session_date for daily LSEG history rows."""
-    result = df.copy()
-    result["session_date"] = pd.Series(
-        pd.to_datetime(result.index).date, index=result.index
-    )
-    return result
-
-
-def _add_hourly_session_date(df: pd.DataFrame) -> pd.DataFrame:
-    """Add CME/LSEG session_date for hourly LSEG history rows."""
-    result = df.copy()
-    result["session_date"] = get_lseg_cme_session_dates(result.index)
-    return result
-
-
 def _drop_rows_without_close(df: pd.DataFrame, ric: str) -> pd.DataFrame:
     """Drop rows that still lack any usable close/price value."""
     if "close" not in df.columns:
-        return df
+        return df.iloc[:0]
 
     missing_close = df["close"].isna()
     if not missing_close.any():
@@ -111,6 +97,55 @@ def _drop_rows_without_close(df: pd.DataFrame, ric: str) -> pd.DataFrame:
     return df.loc[~missing_close].copy()
 
 
+_FIELD_NAMES = {
+    "opint_1": "open_interest",
+    "acvol_uns": "volume",
+    "trdprc_1": "last",
+    "high_1": "high",
+    "low_1": "low",
+}
+
+
+def _normalize_rank(
+    frame: pd.DataFrame,
+    rank: int,
+    interval: str,
+    label_contracts: bool,
+    compute_implied_rate: bool,
+) -> pd.DataFrame:
+    """Label each rank by its trading session and derive a usable bar price."""
+    ric = _get_rank_ric(rank)
+    if frame.empty:
+        logger.warning("No %s data returned for %s", interval, ric)
+        return frame
+
+    df = frame.set_axis(frame.columns.str.lower(), axis=1).rename(columns=_FIELD_NAMES)
+    if interval == "daily":
+        df["session_date"] = pd.to_datetime(df.index).date
+        price = "settle"
+    else:
+        if "bid" in df and "ask" in df:
+            df["mid"] = (df["bid"] + df["ask"]) / 2
+        df["session_date"] = get_lseg_cme_session_dates(df.index)
+        # Prefer a complete quote, falling back to the trade for that bar.
+        if "mid" in df:
+            df["close"] = df["mid"].fillna(df["last"]) if "last" in df else df["mid"]
+        elif "last" in df:
+            df["close"] = df["last"]
+        price = "close"
+
+    if compute_implied_rate and price in df:
+        df["implied_rate"] = 100.0 - df[price]
+    if interval == "daily" and "close" not in df and "settle" in df:
+        df["close"] = df["settle"]
+    df = _drop_rows_without_close(df, ric)
+    if label_contracts:
+        df = label_continuous_data(
+            df, lambda day: get_continuous_rank_contract("FF", day, rank=rank)
+        )
+    return df
+
+
 def fetch_fed_funds_daily(
     client: LSEGDataClient,
     start: str | date,
@@ -119,77 +154,10 @@ def fetch_fed_funds_daily(
     label_contracts: bool = True,
     compute_implied_rate: bool = True,
 ) -> pd.DataFrame:
-    """
-    Fetch Fed Funds daily continuous contract data.
-
-    Args:
-        client: LSEG data client instance.
-        start: Start date (ISO format or date object).
-        end: End date (ISO format or date object).
-        rank: Continuous rank to fetch (1=FFc1, 2=FFc2, ...).
-        label_contracts: If True, add source_contract column with discrete codes.
-        compute_implied_rate: If True, add implied_rate = 100 - settle.
-
-    Returns:
-        DataFrame with columns:
-        - settle: Settlement price
-        - open_interest: Open interest
-        - volume: Trading volume
-        - source_contract: Discrete contract code (if label_contracts=True)
-        - implied_rate: 100 - settle (if compute_implied_rate=True)
-
-    Example:
-        >>> client = LSEGDataClient()
-        >>> df = fetch_fed_funds_daily(client, "2020-01-01", "2024-12-31")
-        >>> df.head()
-    """
-    ric = _get_rank_ric(rank)
-    logger.info(f"Fetching {ric} daily data from {start} to {end}")
-
-    df = client.get_history(
-        rics=ric,
-        start=start,
-        end=end,
-        fields=FF_DAILY_FIELDS,
-        interval="daily",
-    )
-
-    if df.empty:
-        logger.warning(f"No data returned for {ric}")
-        return df
-
-    # Normalize column names to lowercase
-    df = df.rename(columns=str.lower)
-
-    # Rename LSEG fields to our schema
-    column_map = {
-        "opint_1": "open_interest",
-        "acvol_uns": "volume",
-    }
-    df = df.rename(columns=column_map)
-
-    # Daily rows are already on the correct trade/session date.
-    df = _add_daily_session_date(df)
-
-    # Add implied rate
-    if compute_implied_rate and "settle" in df.columns:
-        df["implied_rate"] = 100.0 - df["settle"]
-
-    # Persist a usable close for generic OHLCV storage.
-    if "close" not in df.columns and "settle" in df.columns:
-        df["close"] = df["settle"]
-
-    df = _drop_rows_without_close(df, ric)
-
-    # Label with discrete contract codes
-    if label_contracts:
-        df = label_continuous_data(
-            df,
-            lambda d: get_continuous_rank_contract("FF", d, rank=rank),
-        )
-
-    logger.info(f"Fetched {len(df)} daily rows for {ric}")
-    return df
+    """Fetch daily Fed Funds history with session dates and rank labels."""
+    return fetch_fed_funds_strip(
+        client, start, end, [rank], "daily", label_contracts, compute_implied_rate
+    )[_get_rank_ric(rank)]
 
 
 def fetch_fed_funds_hourly(
@@ -200,87 +168,10 @@ def fetch_fed_funds_hourly(
     label_contracts: bool = True,
     compute_implied_rate: bool = True,
 ) -> pd.DataFrame:
-    """
-    Fetch Fed Funds hourly continuous contract data.
-
-    Hourly data uses BID/ASK instead of SETTLE. We compute MID from these.
-
-    Args:
-        client: LSEG data client instance.
-        start: Start date (ISO format or date object).
-        end: End date (ISO format or date object).
-        rank: Continuous rank to fetch (1=FFc1, 2=FFc2, ...).
-        label_contracts: If True, add source_contract column with discrete codes.
-        compute_implied_rate: If True, add implied_rate = 100 - mid.
-
-    Returns:
-        DataFrame with columns:
-        - bid: Bid price
-        - ask: Ask price
-        - mid: (bid + ask) / 2
-        - high: Intraday high
-        - low: Intraday low
-        - source_contract: Discrete contract code (if label_contracts=True)
-        - implied_rate: 100 - mid (if compute_implied_rate=True)
-
-    Example:
-        >>> client = LSEGDataClient()
-        >>> df = fetch_fed_funds_hourly(client, "2024-01-01", "2024-12-31")
-    """
-    ric = _get_rank_ric(rank)
-    logger.info(f"Fetching {ric} hourly data from {start} to {end}")
-
-    df = client.get_history(
-        rics=ric,
-        start=start,
-        end=end,
-        fields=FF_HOURLY_FIELDS,
-        interval="hourly",
-    )
-
-    if df.empty:
-        logger.warning(f"No hourly data returned for {ric}")
-        return df
-
-    # Normalize column names to lowercase
-    df = df.rename(columns=str.lower)
-
-    # Rename LSEG fields to our schema
-    column_map = {
-        "trdprc_1": "last",
-        "high_1": "high",
-        "low_1": "low",
-    }
-    df = df.rename(columns=column_map)
-
-    # Compute mid price from bid/ask
-    if "bid" in df.columns and "ask" in df.columns:
-        df["mid"] = (df["bid"] + df["ask"]) / 2
-
-    # Hourly contract labeling must use session_date, not raw UTC calendar date.
-    df = _add_hourly_session_date(df)
-
-    # Add implied rate from mid
-    if compute_implied_rate and "mid" in df.columns:
-        df["implied_rate"] = 100.0 - df["mid"]
-
-    # Persist a usable close for generic OHLCV storage/backtests.
-    if "close" not in df.columns and "mid" in df.columns:
-        df["close"] = df["mid"]
-    if "close" not in df.columns and "last" in df.columns:
-        df["close"] = df["last"]
-
-    df = _drop_rows_without_close(df, ric)
-
-    # Label with discrete contract codes
-    if label_contracts:
-        df = label_continuous_data(
-            df,
-            lambda d: get_continuous_rank_contract("FF", d, rank=rank),
-        )
-
-    logger.info(f"Fetched {len(df)} hourly rows for {ric}")
-    return df
+    """Fetch hourly Fed Funds history with session dates and rank labels."""
+    return fetch_fed_funds_strip(
+        client, start, end, [rank], "hourly", label_contracts, compute_implied_rate
+    )[_get_rank_ric(rank)]
 
 
 def fetch_fed_funds_strip(
@@ -295,49 +186,58 @@ def fetch_fed_funds_strip(
     """
     Fetch a strip of Fed Funds continuous ranks.
 
-    This is intentionally lightweight scaffolding for scraping FFc1..FFcN
-    without yet committing to a storage model.
-
-    Args:
-        client: LSEG data client instance.
-        start: Start date (ISO format or date object).
-        end: End date (ISO format or date object).
-        ranks: Continuous ranks to fetch.
-        interval: "daily" or "hourly".
-        label_contracts: If True, add source_contract labels.
-        compute_implied_rate: If True, compute implied rates.
-
-    Returns:
-        Mapping of continuous RIC (e.g. ``FFc3``) to fetched DataFrame.
+    Fetch all requested RICs together, preserving rank order. Retry individual
+    RICs if the provider rejects the batch or omits an instrument. Individual
+    request failures propagate as they do for single-rank extraction.
     """
-    results: dict[str, pd.DataFrame] = {}
+    if interval not in ("daily", "hourly"):
+        raise ValueError(f"Unsupported interval '{interval}'. Use 'daily' or 'hourly'.")
 
-    for rank in ranks:
-        ric = _get_rank_ric(rank)
-        if interval == "daily":
-            results[ric] = fetch_fed_funds_daily(
-                client,
-                start,
-                end,
-                rank=rank,
-                label_contracts=label_contracts,
-                compute_implied_rate=compute_implied_rate,
-            )
-        elif interval == "hourly":
-            results[ric] = fetch_fed_funds_hourly(
-                client,
-                start,
-                end,
-                rank=rank,
-                label_contracts=label_contracts,
-                compute_implied_rate=compute_implied_rate,
-            )
-        else:
-            raise ValueError(
-                f"Unsupported interval '{interval}'. Use 'daily' or 'hourly'."
-            )
+    by_ric = {_get_rank_ric(rank): rank for rank in ranks}
+    fields = FF_DAILY_FIELDS if interval == "daily" else FF_HOURLY_FIELDS
+    granularity = Granularity.DAILY if interval == "daily" else Granularity.HOURLY
+    start_date = (
+        date.fromisoformat(start)
+        if isinstance(start, str) and "T" not in start
+        else start
+    )
+    end_date = (
+        date.fromisoformat(end) if isinstance(end, str) and "T" not in end else end
+    )
+    if isinstance(start_date, date) and isinstance(end_date, date):
+        req_start: str | date
+        req_end: str | date
+        req_start, req_end = _lseg_history_bounds(start_date, end_date, granularity)
+    else:
+        req_start, req_end = start, end
 
-    return results
+    def history(rics: str | list[str]) -> pd.DataFrame:
+        frame = _call_get_history(
+            client,
+            rics=rics,
+            start=req_start,
+            end=req_end,
+            fields=fields,
+            interval=interval,
+            raise_on_none=isinstance(rics, list) and len(rics) > 1,
+        )
+        if frame is None:
+            raise DataRetrievalError(f"No provider response for {rics}")
+        return frame
+
+    frames = _fetch_raw_histories({ric: ric for ric in by_ric}, history)
+    normalized = {
+        ric: _normalize_rank(
+            frame, by_ric[ric], interval, label_contracts, compute_implied_rate
+        )
+        for ric, frame in frames.items()
+    }
+    if isinstance(start_date, date) and isinstance(end_date, date):
+        return {
+            ric: _clamp_frame(frame, start_date, end_date)
+            for ric, frame in normalized.items()
+        }
+    return normalized
 
 
 def extract_contract_life_from_strip(

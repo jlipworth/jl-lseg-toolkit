@@ -8,20 +8,17 @@ discrete contracts using various roll methods and adjustments.
 from __future__ import annotations
 
 import logging
-import re
+import math
 from collections.abc import Callable
 from datetime import date, timedelta
-from typing import TYPE_CHECKING
+from typing import Any, cast
 
 import pandas as pd
 
 from lseg_toolkit.exceptions import RollCalculationError
-from lseg_toolkit.timeseries.constants import FUTURES_MONTH_TO_INT
+from lseg_toolkit.timeseries._contracts import delivery_month
 from lseg_toolkit.timeseries.enums import ContinuousType, RollMethod
 from lseg_toolkit.timeseries.models import RollEvent
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -29,15 +26,6 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 # Main Entry Point
 # =============================================================================
-
-
-def _to_contract_label_date(value) -> date:
-    """Normalize a session/timestamp value to a Python date."""
-    if isinstance(value, pd.Timestamp):
-        return value.date()
-    if hasattr(value, "date"):
-        return value.date()
-    return pd.Timestamp(value).date()
 
 
 def label_continuous_data(
@@ -61,15 +49,11 @@ def label_continuous_data(
         return df.copy()
 
     result = df.copy()
-    if date_col in result.columns:
-        label_dates = result[date_col].map(_to_contract_label_date)
-    else:
-        label_dates = pd.Series(
-            (_to_contract_label_date(idx) for idx in result.index),
-            index=result.index,
-        )
-
-    result["source_contract"] = label_dates.map(get_contract)
+    dates = pd.DatetimeIndex(
+        pd.to_datetime(result.get(date_col, result.index))
+    ).normalize()
+    labels = {day: get_contract(day.date()) for day in dates.unique()}
+    result["source_contract"] = dates.map(labels)
     return result
 
 
@@ -81,31 +65,12 @@ def _ordered_contracts(contracts_data: dict[str, pd.DataFrame]) -> list[str]:
     """
 
     def key(ric: str) -> tuple[int, int, str]:
-        match = re.fullmatch(r".+?([FGHJKMNQUVXZ])(\d{1,2})(?:\^(\d))?", ric)
         df = contracts_data[ric]
-        if match:
-            month, suffix, decade = match.groups()
-            year = int(suffix)
-            if len(suffix) == 2:
-                year += 2000
-            elif decade is not None:
-                year += 2000 + 10 * int(decade)
-            else:
-                reference = (
-                    pd.Timestamp(df.index.max()).year
-                    if not df.empty
-                    else date.today().year
-                )
-                year += (reference // 10) * 10
-                if year < reference - 5:
-                    year += 10
-                elif year > reference + 5:
-                    year -= 10
-            return year, FUTURES_MONTH_TO_INT[month], ric
-        if df.empty:
-            return 9999, 12, ric
-        last = pd.Timestamp(df.index.max())
-        return last.year, last.month, ric
+        last = pd.Timestamp(df.index.max()) if not df.empty else None
+        delivery = delivery_month(ric, last.year if last is not None else None)
+        if delivery is not None:
+            return *delivery, ric
+        return (last.year, last.month, ric) if last is not None else (9999, 12, ric)
 
     return sorted(contracts_data, key=key)
 
@@ -133,17 +98,21 @@ def build_continuous(
     Raises:
         RollCalculationError: If roll calculation fails.
     """
-    contracts_data = {ric: df for ric, df in contracts_data.items() if not df.empty}
-    if not contracts_data:
+    prepared = {}
+    for ric, frame in contracts_data.items():
+        if frame.empty:
+            continue
+        index = pd.DatetimeIndex(pd.to_datetime(frame.index))
+        if index.hasnans or not index.is_unique or not index.equals(index.normalize()):
+            raise RollCalculationError(
+                "Custom rolling requires unique daily observations; "
+                "intraday bars are unsupported"
+            )
+        frame = frame.set_axis(index)
+        prepared[ric] = frame if index.is_monotonic_increasing else frame.sort_index()
+    if not prepared:
         raise RollCalculationError("No contract data provided")
-
-    if len(contracts_data) < 2:
-        # Single contract - return as-is with no rolls
-        ric = _ordered_contracts(contracts_data)[0]
-        df = contracts_data[ric].copy()
-        df["source_contract"] = ric
-        df["adjustment_factor"] = 1.0
-        return df, []
+    contracts_data = prepared
 
     # Detect roll dates based on method
     if roll_method == RollMethod.VOLUME_SWITCH:
@@ -156,14 +125,6 @@ def build_continuous(
         roll_dates = _detect_roll_dates_expiry(contracts_data)
     else:
         raise RollCalculationError(f"Unknown roll method: {roll_method}")
-
-    if not roll_dates:
-        logger.warning("No roll dates detected, using first contract only")
-        ric = _ordered_contracts(contracts_data)[0]
-        df = contracts_data[ric].copy()
-        df["source_contract"] = ric
-        df["adjustment_factor"] = 1.0
-        return df, []
 
     if any(a[0] >= b[0] for a, b in zip(roll_dates, roll_dates[1:], strict=False)):
         raise RollCalculationError("Roll dates must increase with contract expiry")
@@ -180,17 +141,15 @@ def build_continuous(
     # Build roll events
     roll_events = _build_roll_events(contracts_data, roll_dates, roll_method.value)
 
-    # Stitch contracts together
-    if continuous_type == ContinuousType.UNADJUSTED:
-        continuous = _stitch_unadjusted(contracts_data, roll_events)
-    elif continuous_type == ContinuousType.RATIO_ADJUSTED:
-        continuous = _apply_ratio_adjustment(contracts_data, roll_events)
-    elif continuous_type == ContinuousType.DIFFERENCE_ADJUSTED:
-        continuous = _apply_difference_adjustment(contracts_data, roll_events)
-    else:
-        continuous = _stitch_unadjusted(contracts_data, roll_events)
+    if [
+        (event.roll_date, event.from_contract, event.to_contract)
+        for event in roll_events
+    ] != roll_dates:
+        raise RollCalculationError(
+            "Roll events do not match detected consecutive transitions"
+        )
 
-    return continuous, roll_events
+    return _stitch(contracts_data, ordered, roll_events, continuous_type), roll_events
 
 
 # =============================================================================
@@ -382,20 +341,8 @@ def _build_roll_events(
     events: list[RollEvent] = []
 
     for roll_date, from_contract, to_contract in roll_dates:
-        from_df = contracts_data.get(from_contract)
-        to_df = contracts_data.get(to_contract)
-
-        if from_df is None or to_df is None:
-            logger.warning(f"Missing data for roll {from_contract} -> {to_contract}")
-            continue
-
-        # Get prices at roll date
-        from_price = _get_price_at_date(from_df, roll_date)
-        to_price = _get_price_at_date(to_df, roll_date)
-
-        if from_price is None or to_price is None:
-            logger.warning(f"Missing prices at roll date {roll_date}")
-            continue
+        from_price = _get_price_at_date(contracts_data[from_contract], roll_date)
+        to_price = _get_price_at_date(contracts_data[to_contract], roll_date)
 
         event = RollEvent(
             roll_date=roll_date,
@@ -410,258 +357,74 @@ def _build_roll_events(
     return events
 
 
-def _get_price_at_date(df: pd.DataFrame, target_date: date) -> float | None:
-    """Get close price at or near a target date."""
-    if df.empty:
-        return None
-
-    # Convert index to dates for comparison
-    df_dates = df.copy()
-    dates_array = pd.to_datetime(df_dates.index).date
-    df_dates["_date"] = dates_array
-
-    # Use mask-based lookup that mypy can type-check
-    mask = df_dates["_date"] == target_date
-    if mask.any():
-        close_val = df_dates.loc[mask, "close"].iloc[0]
-        return float(close_val) if pd.notna(close_val) else None
-
-    # Try to find nearest date within 5 days
-    for delta in range(1, 6):
-        for offset in [delta, -delta]:
-            try_date = target_date + timedelta(days=offset)
-            mask = df_dates["_date"] == try_date
-            if mask.any():
-                close_val = df_dates.loc[mask, "close"].iloc[0]
-                return float(close_val) if pd.notna(close_val) else None
-
-    return None
+def _get_price_at_date(df: pd.DataFrame, target_date: date) -> float:
+    """Require a finite price on the actual switch date on both legs."""
+    timestamp = pd.Timestamp(target_date, tz=cast(pd.DatetimeIndex, df.index).tz)
+    for field in ("close", "mid", "settle"):
+        if field in df and timestamp in df.index:
+            value: Any = df.at[timestamp, field]
+            if pd.isna(value):
+                continue
+            try:
+                price = float(value)
+            except (TypeError, ValueError, OverflowError):
+                break
+            if math.isfinite(price):
+                return price
+            break
+    raise RollCalculationError(
+        f"Missing or non-finite price at roll date {target_date}"
+    )
 
 
-# =============================================================================
-# Stitching Methods
-# =============================================================================
+def _after_roll(index: pd.DatetimeIndex, day: date) -> int:
+    # Prepared indexes are unique and the event already verified both prices.
+    return cast(int, index.get_loc(pd.Timestamp(day, tz=index.tz))) + 1
 
 
-def _stitch_unadjusted(
-    contracts_data: dict[str, pd.DataFrame],
-    roll_events: list[RollEvent],
+def _stitch(
+    data: dict[str, pd.DataFrame],
+    ordered: list[str],
+    events: list[RollEvent],
+    kind: ContinuousType,
 ) -> pd.DataFrame:
-    """
-    Stitch contracts without price adjustment.
+    """Walk backwards, including the roll day in the outgoing segment."""
+    difference = kind == ContinuousType.DIFFERENCE_ADJUSTED
+    ratio = kind == ContinuousType.RATIO_ADJUSTED
+    factor = 0.0 if difference else 1.0
+    segments = []
+    for i in range(len(events), -1, -1):
+        ric = ordered[i]
+        frame = data[ric]
+        index = cast(pd.DatetimeIndex, frame.index)
+        start, stop = 0, len(frame)
+        if i < len(events):
+            event = events[i]
+            stop = _after_roll(index, event.roll_date)
+            if ratio:
+                if not event.from_price or not event.to_price:
+                    raise RollCalculationError(
+                        "Ratio adjustment requires non-zero roll prices"
+                    )
+                factor *= event.adjustment_factor
+            elif difference:
+                factor += event.price_gap
+            if not math.isfinite(factor) or (ratio and not factor):
+                raise RollCalculationError("Invalid cumulative adjustment factor")
+        if i:
+            start = _after_roll(index, events[i - 1].roll_date)
 
-    Returns DataFrame with raw prices (will have jumps at rolls).
-    """
-    if not roll_events:
-        ric = _ordered_contracts(contracts_data)[0]
-        df = contracts_data[ric].copy()
-        df["source_contract"] = ric
-        df["adjustment_factor"] = 1.0
-        return df
-
-    # Build segments between roll dates
-    segments: list[pd.DataFrame] = []
-
-    # First segment: from start to first roll
-    first_contract = roll_events[0].from_contract
-    first_roll = roll_events[0].roll_date
-
-    if first_contract in contracts_data:
-        df = contracts_data[first_contract]
-        mask = pd.to_datetime(df.index).date <= first_roll
-        segment = df[mask].copy()
-        segment["source_contract"] = first_contract
-        segment["adjustment_factor"] = 1.0
+        segment = frame.iloc[start:stop].copy()
+        segment["source_contract"] = ric
+        segment["adjustment_factor"] = factor
+        for col in ("open", "high", "low", "close", "settle", "mid"):
+            if col in segment and i < len(events):
+                if ratio:
+                    segment[col] = segment[col] * factor
+                elif difference:
+                    segment[col] = segment[col] + factor
         segments.append(segment)
-
-    # Middle segments
-    for i, event in enumerate(roll_events):
-        contract = event.to_contract
-
-        # End date is next roll or end of data
-        if i + 1 < len(roll_events):
-            end_date = roll_events[i + 1].roll_date
-        else:
-            end_date = None
-
-        if contract in contracts_data:
-            df = contracts_data[contract]
-            mask = pd.to_datetime(df.index).date > event.roll_date
-            if end_date:
-                mask = mask & (pd.to_datetime(df.index).date <= end_date)
-
-            segment = df[mask].copy()
-            segment["source_contract"] = contract
-            segment["adjustment_factor"] = 1.0
-            segments.append(segment)
-
-    if not segments:
-        return pd.DataFrame()
-
-    continuous = pd.concat(segments).sort_index()
-    return continuous
-
-
-def _apply_ratio_adjustment(
-    contracts_data: dict[str, pd.DataFrame],
-    roll_events: list[RollEvent],
-) -> pd.DataFrame:
-    """
-    Apply backward ratio adjustment to prices.
-
-    Historical prices are multiplied by cumulative adjustment factors
-    to eliminate roll gaps while preserving returns.
-    """
-    if not roll_events:
-        ric = _ordered_contracts(contracts_data)[0]
-        df = contracts_data[ric].copy()
-        df["source_contract"] = ric
-        df["adjustment_factor"] = 1.0
-        return df
-
-    # Calculate cumulative adjustment factors (backward from present)
-    cumulative_factors: dict[date, float] = {}
-    factor = 1.0
-
-    # Work backward through roll events
-    for event in reversed(roll_events):
-        cumulative_factors[event.roll_date] = factor
-        factor *= event.adjustment_factor
-
-    # Build segments with adjustment
-    segments: list[pd.DataFrame] = []
-
-    # First segment with full cumulative adjustment
-    first_contract = roll_events[0].from_contract
-    first_roll = roll_events[0].roll_date
-
-    if first_contract in contracts_data:
-        df = contracts_data[first_contract]
-        mask = pd.to_datetime(df.index).date <= first_roll
-        segment = df[mask].copy()
-        segment["source_contract"] = first_contract
-
-        # Apply cumulative adjustment
-        adj_factor = factor  # Full cumulative factor for earliest segment
-        segment["adjustment_factor"] = adj_factor
-        for col in ["open", "high", "low", "close", "settle"]:
-            if col in segment.columns:
-                segment[col] = segment[col] * adj_factor
-        segments.append(segment)
-
-    # Remaining segments
-    current_factor = factor
-    for i, event in enumerate(roll_events):
-        # Reduce factor as we move forward
-        current_factor /= event.adjustment_factor
-
-        contract = event.to_contract
-
-        if i + 1 < len(roll_events):
-            end_date = roll_events[i + 1].roll_date
-        else:
-            end_date = None
-
-        if contract in contracts_data:
-            df = contracts_data[contract]
-            mask = pd.to_datetime(df.index).date > event.roll_date
-            if end_date:
-                mask = mask & (pd.to_datetime(df.index).date <= end_date)
-
-            segment = df[mask].copy()
-            segment["source_contract"] = contract
-            segment["adjustment_factor"] = current_factor
-
-            for col in ["open", "high", "low", "close", "settle"]:
-                if col in segment.columns:
-                    segment[col] = segment[col] * current_factor
-            segments.append(segment)
-
-    if not segments:
-        return pd.DataFrame()
-
-    continuous = pd.concat(segments).sort_index()
-    return continuous
-
-
-def _apply_difference_adjustment(
-    contracts_data: dict[str, pd.DataFrame],
-    roll_events: list[RollEvent],
-) -> pd.DataFrame:
-    """
-    Apply backward difference adjustment to prices.
-
-    Historical prices have roll gaps added/subtracted.
-    """
-    if not roll_events:
-        ric = _ordered_contracts(contracts_data)[0]
-        df = contracts_data[ric].copy()
-        df["source_contract"] = ric
-        df["adjustment_factor"] = 1.0
-        return df
-
-    # Calculate cumulative difference adjustment (backward from present)
-    cumulative_diff = 0.0
-    adjustments: list[float] = []
-
-    for event in reversed(roll_events):
-        adjustments.insert(0, cumulative_diff)
-        cumulative_diff += event.price_gap
-
-    # Build segments with adjustment
-    segments: list[pd.DataFrame] = []
-
-    # First segment
-    first_contract = roll_events[0].from_contract
-    first_roll = roll_events[0].roll_date
-
-    if first_contract in contracts_data:
-        df = contracts_data[first_contract]
-        mask = pd.to_datetime(df.index).date <= first_roll
-        segment = df[mask].copy()
-        segment["source_contract"] = first_contract
-        segment["adjustment_factor"] = cumulative_diff
-
-        for col in ["open", "high", "low", "close", "settle"]:
-            if col in segment.columns:
-                segment[col] = segment[col] + cumulative_diff
-        segments.append(segment)
-
-    # Remaining segments
-    for i, event in enumerate(roll_events):
-        contract = event.to_contract
-        adj = adjustments[i] if i < len(adjustments) else 0.0
-
-        if i + 1 < len(roll_events):
-            end_date = roll_events[i + 1].roll_date
-        else:
-            end_date = None
-
-        if contract in contracts_data:
-            df = contracts_data[contract]
-            mask = pd.to_datetime(df.index).date > event.roll_date
-            if end_date:
-                mask = mask & (pd.to_datetime(df.index).date <= end_date)
-
-            segment = df[mask].copy()
-            segment["source_contract"] = contract
-            segment["adjustment_factor"] = adj
-
-            for col in ["open", "high", "low", "close", "settle"]:
-                if col in segment.columns:
-                    segment[col] = segment[col] + adj
-            segments.append(segment)
-
-    if not segments:
-        return pd.DataFrame()
-
-    continuous = pd.concat(segments).sort_index()
-    return continuous
-
-
-# =============================================================================
-# Roll Calendar
-# =============================================================================
+    return pd.concat(reversed(segments))
 
 
 def get_roll_calendar(

@@ -10,10 +10,7 @@ import logging
 import signal
 import sys
 import threading
-import time
-from typing import TYPE_CHECKING
 
-import lseg.data as rd
 from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -23,83 +20,13 @@ from lseg_toolkit.timeseries.client import LSEGDataClient
 from lseg_toolkit.timeseries.config import DatabaseConfig
 from lseg_toolkit.timeseries.scheduler.config import SchedulerConfig
 from lseg_toolkit.timeseries.scheduler.jobs import ExtractionJob
-from lseg_toolkit.timeseries.scheduler.state import get_enabled_jobs
+from lseg_toolkit.timeseries.scheduler.state import (
+    get_enabled_jobs,
+    interrupt_stale_runs,
+)
 from lseg_toolkit.timeseries.storage import get_connection, init_db
 
-if TYPE_CHECKING:
-    pass
-
 logger = logging.getLogger(__name__)
-
-
-class SessionManager:
-    """Manages LSEG session lifecycle."""
-
-    def __init__(self):
-        self._session_open = False
-        self._lock = threading.Lock()
-
-    def open(self) -> None:
-        """Open LSEG session."""
-        with self._lock:
-            if not self._session_open:
-                logger.info("Opening LSEG session...")
-                rd.open_session()
-                self._session_open = True
-                logger.info("LSEG session opened")
-
-    def close(self) -> None:
-        """Close LSEG session."""
-        with self._lock:
-            if self._session_open:
-                logger.info("Closing LSEG session...")
-                try:
-                    rd.close_session()
-                except Exception as e:
-                    logger.warning(f"Error closing session: {e}")
-                self._session_open = False
-                logger.info("LSEG session closed")
-
-    def ensure_open(self) -> bool:
-        """
-        Ensure session is open, reconnecting if needed.
-
-        Uses two-phase check to avoid holding lock during network I/O.
-
-        Returns:
-            True if session is open/reconnected, False if failed.
-        """
-        # Phase 1: Quick check - if marked open, verify outside lock
-        if self._session_open:
-            try:
-                rd.get_data("EUR=", fields=["DSPLY_NAME"])
-                return True
-            except Exception as e:
-                logger.warning(f"Session check failed: {e}")
-                # Mark as closed
-                with self._lock:
-                    self._session_open = False
-
-        # Phase 2: Reconnect with lock
-        with self._lock:
-            # Double-check - another thread may have reconnected
-            if self._session_open:
-                return True
-
-            try:
-                logger.info("Reconnecting LSEG session...")
-                rd.open_session()
-                self._session_open = True
-                logger.info("LSEG session reconnected")
-                return True
-            except Exception as e:
-                logger.error(f"Failed to reconnect session: {e}")
-                return False
-
-    @property
-    def is_open(self) -> bool:
-        """Check if session is open (without verification)."""
-        return self._session_open
 
 
 class ExtractionDaemon:
@@ -123,8 +50,8 @@ class ExtractionDaemon:
         self.db_config = db_config or DatabaseConfig.from_env()
         self.scheduler: BackgroundScheduler | None = None
         self.client: LSEGDataClient | None = None
-        self.session_manager = SessionManager()
-        self._shutdown_requested = False
+        self._shutdown = threading.Event()
+        self._lifecycle_lock = threading.Lock()
         self._health_check_thread: threading.Thread | None = None
 
     def setup(self) -> None:
@@ -137,11 +64,8 @@ class ExtractionDaemon:
         # Clean up any zombie runs from previous daemon instance
         self._cleanup_zombie_runs()
 
-        # Open LSEG session
-        self.session_manager.open()
-
-        # Setup LSEG client
-        self.client = LSEGDataClient()
+        # First use opens the shared session lazily.
+        self.client = LSEGDataClient(config=self.config.client_config())
 
         # Setup APScheduler with in-memory job store
         # Jobs are loaded from scheduler_jobs table on startup
@@ -166,22 +90,11 @@ class ExtractionDaemon:
         logger.info("Daemon setup complete")
 
     def _cleanup_zombie_runs(self) -> None:
-        """Mark interrupted runs from previous daemon instance as failed."""
+        """Recover abandoned runs without disturbing other workers."""
         with get_connection(config=self.db_config) as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    UPDATE scheduler_runs
-                    SET status = 'interrupted',
-                        completed_at = NOW(),
-                        error_summary = 'Daemon was restarted while job was running'
-                    WHERE status = 'running'
-                """)
-                count = cur.rowcount
-                if count > 0:
-                    logger.warning(
-                        f"Cleaned up {count} interrupted run(s) from previous daemon instance"
-                    )
-            conn.commit()
+            count = interrupt_stale_runs(conn)
+            if count:
+                logger.warning("Recovered %d abandoned runs", count)
 
     def load_jobs(self) -> int:
         """
@@ -229,9 +142,7 @@ class ExtractionDaemon:
         """Execute a scheduled job."""
         logger.info(f"Starting scheduled job {job_id}")
 
-        # Ensure session is open
-        if not self.session_manager.ensure_open():
-            logger.error(f"Cannot run job {job_id}: LSEG session unavailable")
+        if self._shutdown.is_set():
             return
 
         try:
@@ -247,8 +158,13 @@ class ExtractionDaemon:
                 result = job_executor.execute(conn)
 
             logger.info(
-                f"Job {job_id} completed: {result.instruments_success}/{result.instruments_total} "
-                f"instruments, {result.rows_extracted} rows, status={result.status}"
+                "Job %s completed: %s/%s instruments, %s skipped, %s rows, status=%s",
+                job_id,
+                result.instruments_success,
+                result.instruments_total,
+                result.instruments_skipped,
+                result.rows_extracted,
+                result.status,
             )
 
         except Exception as e:
@@ -259,33 +175,46 @@ class ExtractionDaemon:
         if self.scheduler is None:
             raise RuntimeError("Daemon not set up. Call setup() first.")
 
-        logger.info("Starting extraction daemon...")
-        self.scheduler.start()
+        try:
+            with self._lifecycle_lock:
+                if self._shutdown.is_set():
+                    return
+                self.scheduler.start()
+                self._start_health_check()
+            logger.info("Daemon started. Press Ctrl+C to stop.")
+            self._shutdown.wait()
+        finally:
+            self.stop()
 
-        # Start session health check thread
-        self._start_health_check()
+    def _check_session(self) -> None:
+        """The client locks each SDK attempt and close, releasing during backoff."""
+        client = self.client
+        if self._shutdown.is_set() or client is None:
+            return
+        try:
+            if not client.get_data("EUR=", fields=["DSPLY_NAME"]).empty:
+                return
+        except Exception:
+            logger.warning("Session probe failed", exc_info=True)
 
-        logger.info("Daemon started. Press Ctrl+C to stop.")
-
-        # Block until shutdown
-        while not self._shutdown_requested:
-            try:
-                time.sleep(1)
-            except InterruptedError:
-                break
+        if self._shutdown.is_set():
+            return
+        client.reconnect()
+        if (
+            not self._shutdown.is_set()
+            and client.get_data("EUR=", fields=["DSPLY_NAME"]).empty
+        ):
+            logger.warning("Session reconnect returned an empty probe")
 
     def _start_health_check(self) -> None:
         """Start background thread for session health monitoring."""
 
-        def health_check_loop():
-            while not self._shutdown_requested:
-                time.sleep(self.config.session_check_interval)
-                if self._shutdown_requested:
-                    break
-                if not self.session_manager.ensure_open():
-                    logger.warning(
-                        "Session health check failed, will retry on next check"
-                    )
+        def health_check_loop() -> None:
+            while not self._shutdown.wait(self.config.session_check_interval):
+                try:
+                    self._check_session()
+                except Exception:
+                    logger.exception("Session reconnect failed")
 
         self._health_check_thread = threading.Thread(
             target=health_check_loop,
@@ -294,21 +223,25 @@ class ExtractionDaemon:
         )
         self._health_check_thread.start()
 
-    def _handle_shutdown(self, signum, frame) -> None:
-        """Handle shutdown signals gracefully."""
-        logger.info(f"Received signal {signum}, initiating shutdown...")
-        self._shutdown_requested = True
-
-        if self.scheduler:
-            logger.info("Stopping scheduler...")
-            self.scheduler.shutdown(wait=True)
-
-        self.session_manager.close()
-        logger.info("Daemon stopped")
+    def _handle_shutdown(self, _signum, _frame) -> None:
+        """Wake the main loop. Never join workers from a signal handler."""
+        self._shutdown.set()
 
     def stop(self) -> None:
-        """Stop the daemon programmatically."""
-        self._handle_shutdown(signal.SIGTERM, None)
+        """Drain workers and join the health thread before closing the session."""
+        self._shutdown.set()
+        with self._lifecycle_lock:
+            try:
+                if self.scheduler and self.scheduler.running:
+                    self.scheduler.shutdown(wait=True)
+            finally:
+                if self._health_check_thread is not None:
+                    self._health_check_thread.join()
+                    self._health_check_thread = None
+                if self.client is not None:
+                    self.client.close()
+                    self.client = None
+        logger.info("Daemon stopped")
 
 
 def run_daemon(foreground: bool = True) -> ExtractionDaemon | None:
@@ -335,16 +268,19 @@ def run_daemon(foreground: bool = True) -> ExtractionDaemon | None:
         db_config = DatabaseConfig.from_env()
 
         daemon = ExtractionDaemon(config, db_config)
-        daemon.setup()
-        daemon.load_jobs()
+        try:
+            daemon.setup()
+            daemon.load_jobs()
+        except BaseException:
+            daemon.stop()
+            raise
 
         if foreground:
             daemon.start()
             return None
-        else:
-            # For non-foreground mode, return the daemon
-            # (caller is responsible for managing lifecycle)
-            return daemon
+        # For non-foreground mode, return the daemon
+        # (caller is responsible for managing lifecycle)
+        return daemon
 
     except KeyboardInterrupt:
         logger.info("Interrupted by user")

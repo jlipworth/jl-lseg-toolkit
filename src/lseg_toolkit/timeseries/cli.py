@@ -30,10 +30,10 @@ def parse_date(date_str: str) -> date:
     except ValueError:
         raise argparse.ArgumentTypeError(
             f"Invalid date format: {date_str}. Use YYYY-MM-DD"
-        )
+        ) from None
 
 
-def list_instruments():
+def list_instruments() -> None:
     """Display list of supported instruments."""
     print("=" * 80)
     print("SUPPORTED INSTRUMENTS")
@@ -82,8 +82,24 @@ def list_instruments():
     print()
 
 
-def main():
-    """Main CLI entry point."""
+_ASSET_CLASSES = {
+    "futures": AssetClass.BOND_FUTURES,
+    "stir": AssetClass.STIR_FUTURES,
+    "fx": AssetClass.FX_SPOT,
+    "ois": AssetClass.OIS,
+    "govt-yield": AssetClass.GOVT_YIELD,
+    "fra": AssetClass.FRA,
+}
+
+_ADJUSTMENTS = {
+    "none": ContinuousType.UNADJUSTED,
+    "ratio": ContinuousType.RATIO_ADJUSTED,
+    "difference": ContinuousType.DIFFERENCE_ADJUSTED,
+}
+
+
+def create_parser() -> argparse.ArgumentParser:
+    """Build the extraction command parser."""
     parser = argparse.ArgumentParser(
         description="Extract time series data from LSEG",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -124,7 +140,6 @@ Examples:
         """,
     )
 
-    # Positional: symbols
     parser.add_argument(
         "symbols",
         nargs="*",
@@ -141,7 +156,7 @@ Examples:
     # Asset class
     parser.add_argument(
         "--asset-class",
-        choices=["futures", "stir", "fx", "ois", "govt-yield", "fra"],
+        choices=list(_ASSET_CLASSES),
         help="Asset class (auto-detected if not specified)",
     )
 
@@ -160,17 +175,7 @@ Examples:
     # Granularity
     parser.add_argument(
         "--interval",
-        choices=[
-            "tick",
-            "1min",
-            "5min",
-            "10min",
-            "30min",
-            "hourly",
-            "daily",
-            "weekly",
-            "monthly",
-        ],
+        choices=[interval.value for interval in Granularity],
         default="daily",
         help="Data interval [default: daily]",
     )
@@ -179,27 +184,25 @@ Examples:
     parser.add_argument(
         "--continuous",
         action="store_true",
-        help="Build continuous contract (futures only)",
+        help="Build daily volume-switch futures (e.g. TY_VOLUME_SWITCH_RATIO_ADJUSTED)",
     )
     parser.add_argument(
         "--adjust",
-        choices=["none", "ratio", "difference"],
+        choices=list(_ADJUSTMENTS),
         default="ratio",
         help="Price adjustment method [default: ratio]",
     )
     parser.add_argument(
         "--roll-method",
-        choices=["volume", "first-notice", "fixed-days", "expiry"],
+        choices=["volume"],
         default="volume",
         help="Roll detection method [default: volume]",
     )
     parser.add_argument(
         "--roll-days",
         type=int,
-        default=5,
-        help="Days before expiry for fixed-days roll [default: 5]",
+        help="Deprecated compatibility option, ignored for volume rolls",
     )
-
     # Output options
     parser.add_argument(
         "--parquet",
@@ -220,77 +223,37 @@ Examples:
         help="Suppress progress output",
     )
 
-    args = parser.parse_args()
+    return parser
 
-    # Handle special actions
-    if args.list:
-        list_instruments()
-        sys.exit(0)
 
+def _build_config(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> TimeSeriesConfig:
     # Validate symbols
     if not args.symbols:
         parser.error("At least one symbol is required (or use --list to see options)")
 
-    # Map interval string to enum
-    interval_map = {
-        "tick": Granularity.TICK,
-        "1min": Granularity.MINUTE_1,
-        "5min": Granularity.MINUTE_5,
-        "10min": Granularity.MINUTE_10,
-        "30min": Granularity.MINUTE_30,
-        "hourly": Granularity.HOURLY,
-        "daily": Granularity.DAILY,
-        "weekly": Granularity.WEEKLY,
-        "monthly": Granularity.MONTHLY,
-    }
-    granularity = interval_map[args.interval]
+    granularity = Granularity(args.interval)
+    if args.continuous and granularity != Granularity.DAILY:
+        parser.error("Custom continuous rolling requires daily data")
 
-    # Map asset class
-    asset_class_map = {
-        "futures": AssetClass.BOND_FUTURES,
-        "stir": AssetClass.STIR_FUTURES,
-        "fx": AssetClass.FX_SPOT,
-        "ois": AssetClass.OIS,
-        "govt-yield": AssetClass.GOVT_YIELD,
-        "fra": AssetClass.FRA,
-    }
-    asset_class = asset_class_map.get(args.asset_class) if args.asset_class else None
-
-    # Map adjustment type
-    adjust_map = {
-        "none": ContinuousType.UNADJUSTED,
-        "ratio": ContinuousType.RATIO_ADJUSTED,
-        "difference": ContinuousType.DIFFERENCE_ADJUSTED,
-    }
-    continuous_type = adjust_map[args.adjust]
-
-    # Map roll method
-    roll_map = {
-        "volume": RollMethod.VOLUME_SWITCH,
-        "first-notice": RollMethod.FIRST_NOTICE,
-        "fixed-days": RollMethod.FIXED_DAYS,
-        "expiry": RollMethod.EXPIRY,
-    }
-    roll_method = roll_map[args.roll_method]
-
-    # Create config
-    config = TimeSeriesConfig(
+    return TimeSeriesConfig(
         symbols=args.symbols,
-        asset_class=asset_class,
+        asset_class=_ASSET_CLASSES.get(args.asset_class),
         start_date=args.start or (date.today() - timedelta(days=365)),
         end_date=args.end or date.today(),
         granularity=granularity,
         continuous=args.continuous,
-        continuous_type=continuous_type,
-        roll_method=roll_method,
-        roll_days_before=args.roll_days,
+        continuous_type=_ADJUSTMENTS[args.adjust],
+        roll_method=RollMethod.VOLUME_SWITCH,
         parquet_dir=args.parquet,
         export_parquet=not args.no_parquet,
     )
 
-    # Run pipeline
+
+def _run_pipeline(config: TimeSeriesConfig, *, verbose: bool) -> None:
     try:
-        pipeline = TimeSeriesExtractionPipeline(config, verbose=not args.quiet)
+        pipeline = TimeSeriesExtractionPipeline(config, verbose=verbose)
         result = pipeline.run()
 
         if result.failure_count > 0:
@@ -308,6 +271,24 @@ Examples:
 
         traceback.print_exc()
         sys.exit(1)
+
+
+def main() -> None:
+    parser = create_parser()
+    args = parser.parse_args()
+
+    if args.roll_days is not None:
+        print(
+            "Warning: --roll-days is deprecated and ignored for volume rolls.",
+            file=sys.stderr,
+        )
+
+    # Handle special actions
+    if args.list:
+        list_instruments()
+        sys.exit(0)
+
+    _run_pipeline(_build_config(parser, args), verbose=not args.quiet)
 
 
 if __name__ == "__main__":

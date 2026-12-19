@@ -7,15 +7,16 @@ and validates them against expected roll dates (1st business day of month).
 
 from __future__ import annotations
 
-import logging
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 
-from lseg_toolkit.timeseries.calendars import first_trading_day_of_month
-
-logger = logging.getLogger(__name__)
+from lseg_toolkit.timeseries.calendars import (
+    first_trading_day_of_month,
+    get_lseg_cme_session_dates,
+)
 
 
 @dataclass
@@ -37,10 +38,23 @@ class RollDiscontinuity:
         return self.price_change
 
 
+def _session_dates(df: pd.DataFrame) -> pd.Series:
+    """Keep stored labels and derive missing ones using the CME 22:00 UTC cutover.
+
+    Midnight daily timestamps retain their original trade date.
+    """
+    if "session_date" not in df:
+        return pd.to_datetime(get_lseg_cme_session_dates(df.index))
+    sessions = pd.to_datetime(df["session_date"])
+    if sessions.isna().any():
+        sessions = sessions.fillna(pd.to_datetime(get_lseg_cme_session_dates(df.index)))
+    return sessions
+
+
 def detect_roll_discontinuities(
     df: pd.DataFrame,
     price_col: str = "settle",
-    threshold_pct: float = 0.05,
+    threshold_pct: float = 0.0005,
     threshold_abs: float = 0.02,
 ) -> list[RollDiscontinuity]:
     """
@@ -53,8 +67,9 @@ def detect_roll_discontinuities(
     Args:
         df: DataFrame with DatetimeIndex and price column.
         price_col: Name of price column to analyze.
-        threshold_pct: Minimum percentage change to flag as discontinuity.
-        threshold_abs: Minimum absolute change to flag as discontinuity.
+        threshold_pct: Fractional price return, e.g. 0.0005 = 0.05% (about
+            0.0475 price points for a contract priced at 95).
+        threshold_abs: Price points, e.g. 0.02 = 2 bp of implied rate.
             Both thresholds must be exceeded for a discontinuity to be flagged.
 
     Returns:
@@ -69,52 +84,36 @@ def detect_roll_discontinuities(
     if df.empty or price_col not in df.columns:
         return []
 
-    # Get price series and compute changes
-    prices = df[price_col].dropna()
-    if len(prices) < 2:
-        return []
+    changes = pd.DataFrame({"price": df[price_col], "session": _session_dates(df)})
+    changes = (
+        changes.dropna().sort_index(kind="stable").sort_values("session", kind="stable")
+    )
+    changes["before"] = changes["price"].shift()
+    changes["diff"] = changes["price"].diff()
+    changes["pct"] = changes["price"].pct_change(fill_method=None)
+    mask = (changes["diff"].abs() >= threshold_abs) & (
+        changes["pct"].abs() >= threshold_pct
+    )
 
-    # Compute daily returns
-    price_diff = prices.diff()
-    pct_change = prices.pct_change()
-
-    discontinuities: list[RollDiscontinuity] = []
-
-    for i in range(1, len(prices)):
-        abs_change = abs(price_diff.iloc[i])
-        pct = abs(pct_change.iloc[i])
-
-        # Check if this is a significant discontinuity
-        if abs_change >= threshold_abs and pct >= threshold_pct:
-            current_date = prices.index[i]
-            if hasattr(current_date, "date"):
-                current_date = current_date.date()
-
-            # Find expected roll date (1st business day of this month)
-            expected = _get_expected_roll_date(current_date)
-            days_diff = (current_date - expected).days if expected else None
-
-            # Validate: discontinuity should be within 3 days of expected roll
-            is_validated = days_diff is not None and abs(days_diff) <= 3
-
-            disc = RollDiscontinuity(
-                roll_date=current_date,
-                price_before=float(prices.iloc[i - 1]),
-                price_after=float(prices.iloc[i]),
-                price_change=float(price_diff.iloc[i]),
-                pct_change=float(pct_change.iloc[i]),
+    discontinuities = []
+    for price, session, before, change, pct in changes.loc[mask].itertuples(
+        index=False, name=None
+    ):
+        day = session.date()
+        expected = _get_expected_roll_date(day)
+        delta = (day - expected).days
+        discontinuities.append(
+            RollDiscontinuity(
+                roll_date=day,
+                price_before=float(before),
+                price_after=float(price),
+                price_change=float(change),
+                pct_change=float(pct),
                 expected_roll_date=expected,
-                days_from_expected=days_diff,
-                is_validated=is_validated,
+                days_from_expected=delta,
+                is_validated=abs(delta) <= 3,
             )
-            discontinuities.append(disc)
-
-            logger.debug(
-                f"Detected discontinuity on {current_date}: "
-                f"{disc.price_change:+.4f} ({disc.pct_change:+.2%}), "
-                f"expected roll: {expected}, validated: {is_validated}"
-            )
-
+        )
     return discontinuities
 
 
@@ -149,8 +148,8 @@ def get_expected_roll_dates(
         List of expected roll dates (1st CME session day of each month).
 
     Example:
-        >>> get_expected_roll_dates(date(2024, 1, 1), date(2024, 3, 31))
-        [datetime.date(2024, 1, 2), datetime.date(2024, 2, 1), datetime.date(2024, 3, 1)]
+        >>> get_expected_roll_dates(date(2024, 1, 1), date(2024, 2, 29))
+        [datetime.date(2024, 1, 2), datetime.date(2024, 2, 1)]
     """
     roll_dates: list[date] = []
 
@@ -190,31 +189,27 @@ def compare_roll_dates(
         - missed: Expected dates with no detected discontinuity
         - unexpected: Detected discontinuities not near expected dates
     """
-    detected_dates = {d.roll_date: d for d in detected}
+    observations = sorted(detected, key=lambda disc: disc.roll_date)
+    days = [disc.roll_date for disc in observations]
+    expected = sorted(expected)
+    tolerance = timedelta(days=tolerance_days)
+    candidates: list[tuple[int, int, int]] = []
+    for i, day in enumerate(expected):
+        left = bisect_left(days, day - tolerance)
+        right = bisect_right(days, day + tolerance)
+        candidates.extend((abs((days[j] - day).days), i, j) for j in range(left, right))
 
-    matched: list[tuple[date, RollDiscontinuity]] = []
-    missed: list[date] = []
-    unexpected: list[RollDiscontinuity] = []
-
-    # Check each expected date
-    matched_detected = set()
-    for exp_date in expected:
-        # Look for a detected discontinuity within tolerance
-        found = False
-        for det_date, disc in detected_dates.items():
-            if abs((det_date - exp_date).days) <= tolerance_days:
-                matched.append((exp_date, disc))
-                matched_detected.add(det_date)
-                found = True
-                break
-
-        if not found:
-            missed.append(exp_date)
-
-    # Find unexpected discontinuities
-    for disc in detected:
-        if disc.roll_date not in matched_detected:
-            unexpected.append(disc)
+    # Prefer the closest pair, breaking ties chronologically. Track positions
+    # so separate observations on the same session retain their identities.
+    pairs: dict[int, int] = {}
+    used: set[int] = set()
+    for _, i, j in sorted(candidates):
+        if i not in pairs and j not in used:
+            pairs[i] = j
+            used.add(j)
+    matched = [(expected[i], observations[pairs[i]]) for i in sorted(pairs)]
+    missed = [day for i, day in enumerate(expected) if i not in pairs]
+    unexpected = [disc for j, disc in enumerate(observations) if j not in used]
 
     return {
         "matched": matched,
@@ -246,16 +241,11 @@ def validate_roll_assumptions(
     if df.empty:
         return {"error": "Empty DataFrame", "match_rate": 0.0}
 
-    # Get date range
-    start = df.index.min()
-    end = df.index.max()
-    if hasattr(start, "date"):
-        start = start.date()
-    if hasattr(end, "date"):
-        end = end.date()
+    sessions = _session_dates(df)
+    start, end = sessions.min().date(), sessions.max().date()
 
     # Detect discontinuities
-    detected = detect_roll_discontinuities(df, price_col)
+    detected = detect_roll_discontinuities(df.assign(session_date=sessions), price_col)
 
     # Get expected roll dates
     expected = get_expected_roll_dates(start, end)

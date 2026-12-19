@@ -6,6 +6,10 @@ Maps instrument group names to lists of InstrumentSpec from constants.py.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+
 from lseg_toolkit.timeseries.constants import (
     ASIAN_BOND_FUTURES_MAPPING,
     BENCHMARK_FIXINGS,
@@ -32,19 +36,25 @@ from lseg_toolkit.timeseries.constants import (
     USD_OIS_TENORS,
     USD_REPO_RICS,
     VOLATILITY_INDEX_RICS,
-    get_eur_irs_ric,
     get_eur_ois_ric,
     get_fra_ric,
+    get_g7_irs_ric,
     get_g7_ois_ric,
-    get_gbp_irs_ric,
-    get_gbp_ois_ric,
-    get_ois_ric,
-    get_usd_irs_ric,
 )
 from lseg_toolkit.timeseries.enums import AssetClass, DataShape
 from lseg_toolkit.timeseries.fed_funds import get_ff_continuous_symbol
-from lseg_toolkit.timeseries.scheduler.models import InstrumentSpec
 from lseg_toolkit.timeseries.stir_futures import get_continuous_ric
+
+
+@dataclass
+class InstrumentSpec:
+    """Specification for an instrument to extract."""
+
+    symbol: str
+    ric: str
+    asset_class: AssetClass
+    data_shape: DataShape
+    name: str | None = None
 
 
 def build_universe(group: str) -> list[InstrumentSpec]:
@@ -60,49 +70,9 @@ def build_universe(group: str) -> list[InstrumentSpec]:
     Raises:
         ValueError: If group is unknown.
     """
-    builders = {
-        # Futures
-        "treasury_futures": _build_treasury_futures,
-        "european_bond_futures": _build_european_bond_futures,
-        "asian_bond_futures": _build_asian_bond_futures,
-        "index_futures": _build_index_futures,
-        "fx_futures": _build_fx_futures,
-        "commodity_futures": _build_commodity_futures,
-        "stir_futures": _build_stir_futures,
-        "stir_ff": _build_stir_ff,
-        # FX
-        "fx_spot": _build_fx_spot,
-        # Rates - OIS
-        "ois_usd": _build_ois_usd,
-        "ois_eur": _build_ois_eur,
-        "ois_gbp": _build_ois_gbp,
-        "ois_g7": _build_ois_g7,
-        # Rates - IRS
-        "irs_usd": _build_irs_usd,
-        "irs_eur": _build_irs_eur,
-        "irs_gbp": _build_irs_gbp,
-        # Rates - FRA
-        "fra_usd": _build_fra_usd,
-        "fra_eur": _build_fra_eur,
-        "fra_gbp": _build_fra_gbp,
-        # Rates - Repo
-        "repo_usd": _build_repo_usd,
-        # Government Yields
-        "ust_yields": _build_ust_yields,
-        "de_yields": _build_de_yields,
-        "gb_yields": _build_gb_yields,
-        "sovereign_g7": _build_sovereign_g7,
-        # Equity Indices
-        "equity_indices": _build_equity_indices,
-        "volatility_indices": _build_volatility_indices,
-        # Fixings
-        "benchmark_fixings": _build_benchmark_fixings,
-        "euribor_fixings": _build_euribor_fixings,
-    }
-
-    builder = builders.get(group)
+    builder = _BUILDERS.get(group)
     if builder is None:
-        available = ", ".join(sorted(builders.keys()))
+        available = ", ".join(sorted(_BUILDERS))
         raise ValueError(f"Unknown instrument group: {group}. Available: {available}")
 
     return builder()
@@ -110,143 +80,49 @@ def build_universe(group: str) -> list[InstrumentSpec]:
 
 def get_available_groups() -> list[str]:
     """Get list of all available instrument groups."""
+    return list(_BUILDERS)
+
+
+def _specs_from_mapping(
+    mapping: dict[str, str],
+    asset_class: AssetClass,
+    shape: DataShape,
+    name: str,
+    symbol: str = "{}",
+) -> list[InstrumentSpec]:
+    """Use the mapping key in the display name and internal symbol."""
     return [
-        "treasury_futures",
-        "european_bond_futures",
-        "asian_bond_futures",
-        "index_futures",
-        "fx_futures",
-        "commodity_futures",
-        "stir_futures",
-        "stir_ff",
-        "fx_spot",
-        "ois_usd",
-        "ois_eur",
-        "ois_gbp",
-        "ois_g7",
-        "irs_usd",
-        "irs_eur",
-        "irs_gbp",
-        "fra_usd",
-        "fra_eur",
-        "fra_gbp",
-        "repo_usd",
-        "ust_yields",
-        "de_yields",
-        "gb_yields",
-        "sovereign_g7",
-        "equity_indices",
-        "volatility_indices",
-        "benchmark_fixings",
-        "euribor_fixings",
+        InstrumentSpec(symbol.format(key), ric, asset_class, shape, name.format(key))
+        for key, ric in mapping.items()
     ]
 
 
-# =============================================================================
-# Futures Builders
-# =============================================================================
-
-
-def _build_treasury_futures() -> list[InstrumentSpec]:
-    """Build US Treasury futures universe."""
+def _futures(
+    mapping: dict[str, str],
+    description: str,
+    asset_class: AssetClass = AssetClass.BOND_FUTURES,
+) -> list[InstrumentSpec]:
     return [
         InstrumentSpec(
-            symbol=cme,
-            ric=f"{lseg}c1",
-            asset_class=AssetClass.BOND_FUTURES,
-            data_shape=DataShape.OHLCV,
-            name=f"{cme} Treasury Future",
+            "HSI_FUT" if symbol == "HSI" else symbol,
+            f"{root}c1",
+            asset_class,
+            DataShape.OHLCV,
+            f"{symbol} {description} Future",
         )
-        for cme, lseg in TREASURY_FUTURES_MAPPING.items()
-    ]
-
-
-def _build_european_bond_futures() -> list[InstrumentSpec]:
-    """Build European bond futures universe."""
-    return [
-        InstrumentSpec(
-            symbol=cme,
-            ric=f"{lseg}c1",
-            asset_class=AssetClass.BOND_FUTURES,
-            data_shape=DataShape.OHLCV,
-            name=f"{cme} European Bond Future",
-        )
-        for cme, lseg in EUROPEAN_FUTURES_MAPPING.items()
-    ]
-
-
-def _build_asian_bond_futures() -> list[InstrumentSpec]:
-    """Build Asian bond futures universe."""
-    return [
-        InstrumentSpec(
-            symbol=cme,
-            ric=f"{lseg}c1",
-            asset_class=AssetClass.BOND_FUTURES,
-            data_shape=DataShape.OHLCV,
-            name=f"{cme} Asian Bond Future",
-        )
-        for cme, lseg in ASIAN_BOND_FUTURES_MAPPING.items()
-    ]
-
-
-def _build_index_futures() -> list[InstrumentSpec]:
-    """Build equity index futures universe."""
-    return [
-        InstrumentSpec(
-            symbol=cme,
-            ric=f"{lseg}c1",
-            asset_class=AssetClass.INDEX_FUTURES,
-            data_shape=DataShape.OHLCV,
-            name=f"{cme} Index Future",
-        )
-        for cme, lseg in INDEX_FUTURES_MAPPING.items()
-    ]
-
-
-def _build_fx_futures() -> list[InstrumentSpec]:
-    """Build FX futures universe."""
-    return [
-        InstrumentSpec(
-            symbol=cme,
-            ric=f"{lseg}c1",
-            asset_class=AssetClass.FX_FUTURES,
-            data_shape=DataShape.OHLCV,
-            name=f"{cme} FX Future",
-        )
-        for cme, lseg in FX_FUTURES_MAPPING.items()
-    ]
-
-
-def _build_commodity_futures() -> list[InstrumentSpec]:
-    """Build commodity futures universe."""
-    return [
-        InstrumentSpec(
-            symbol=cme,
-            ric=f"{lseg}c1",
-            asset_class=AssetClass.COMMODITY_FUTURES,
-            data_shape=DataShape.OHLCV,
-            name=f"{cme} Commodity Future",
-        )
-        for cme, lseg in COMMODITY_FUTURES_MAPPING.items()
+        for symbol, root in mapping.items()
     ]
 
 
 def _build_stir_futures() -> list[InstrumentSpec]:
-    """Build STIR futures universe."""
-    specs = []
-    # Only include continuous contracts (not chains)
-    for name, ric in STIR_FUTURES_RICS.items():
-        if "CHAIN" not in name and ric.endswith("c1"):
-            specs.append(
-                InstrumentSpec(
-                    symbol=name,
-                    ric=ric,
-                    asset_class=AssetClass.STIR_FUTURES,
-                    data_shape=DataShape.OHLCV,
-                    name=f"{name} STIR Future",
-                )
-            )
-    return specs
+    continuous = {
+        name: ric
+        for name, ric in STIR_FUTURES_RICS.items()
+        if "CHAIN" not in name and ric.endswith("c1")
+    }
+    return _specs_from_mapping(
+        continuous, AssetClass.STIR_FUTURES, DataShape.OHLCV, "{} STIR Future"
+    )
 
 
 def _build_stir_ff() -> list[InstrumentSpec]:
@@ -267,342 +143,162 @@ def _build_stir_ff() -> list[InstrumentSpec]:
     ]
 
 
-# =============================================================================
-# FX Spot Builder
-# =============================================================================
-
-
-def _build_fx_spot() -> list[InstrumentSpec]:
-    """Build FX spot universe."""
+def _tenor_specs(
+    tenors: list[str],
+    ric_for: Callable[[str], str],
+    asset_class: AssetClass,
+    symbol: str,
+    description: str,
+) -> list[InstrumentSpec]:
     return [
         InstrumentSpec(
-            symbol=pair,
-            ric=ric,
-            asset_class=AssetClass.FX_SPOT,
-            data_shape=DataShape.QUOTE,
-            name=f"{pair} Spot",
+            symbol.format(tenor),
+            ric_for(tenor),
+            asset_class,
+            DataShape.RATE,
+            f"{description} {tenor}",
         )
-        for pair, ric in FX_SPOT_RICS.items()
+        for tenor in tenors
     ]
 
 
-# =============================================================================
-# OIS Builders
-# =============================================================================
-
-
-def _build_ois_usd() -> list[InstrumentSpec]:
-    """Build USD OIS universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"USD{tenor}OIS",
-            ric=get_ois_ric("USD", tenor),
-            asset_class=AssetClass.OIS,
-            data_shape=DataShape.RATE,
-            name=f"USD OIS {tenor}",
+def _ois(currency: str, tenors: list[str]) -> list[InstrumentSpec]:
+    # EUR has a dedicated ESTR curve with different tenors and symbols.
+    if currency == "EUR":
+        return _tenor_specs(
+            tenors, get_eur_ois_ric, AssetClass.OIS, "EUREST{}", "EUR ESTR OIS"
         )
-        for tenor in USD_OIS_TENORS
+    return _tenor_specs(
+        tenors,
+        partial(get_g7_ois_ric, currency),
+        AssetClass.OIS,
+        currency + "{}OIS",
+        f"{currency} OIS",
+    )
+
+
+def _build_ois_g7(*, exclude: tuple[str, ...] = ()) -> list[InstrumentSpec]:
+    return [
+        spec
+        for currency in G7_OIS_CURRENCIES
+        if currency not in exclude
+        for spec in _ois(
+            currency, EUR_OIS_TENORS if currency == "EUR" else G7_OIS_TENORS
+        )
     ]
 
 
-def _build_ois_eur() -> list[InstrumentSpec]:
-    """Build EUR ESTR-OIS universe (validated 2026-04-25 — see EUR_OIS_TENORS)."""
-    return [
-        InstrumentSpec(
-            symbol=f"EUREST{tenor}",
-            ric=get_eur_ois_ric(tenor),
-            asset_class=AssetClass.OIS,
-            data_shape=DataShape.RATE,
-            name=f"EUR ESTR OIS {tenor}",
-        )
-        for tenor in EUR_OIS_TENORS
-    ]
+def _irs(currency: str, tenors: list[str]) -> list[InstrumentSpec]:
+    return _tenor_specs(
+        tenors,
+        partial(get_g7_irs_ric, currency),
+        AssetClass.IRS,
+        currency + "IRS{}",
+        f"{currency} IRS",
+    )
 
 
-def _build_ois_gbp() -> list[InstrumentSpec]:
-    """Build GBP OIS universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"GBP{tenor}OIS",
-            ric=get_gbp_ois_ric(tenor),
-            asset_class=AssetClass.OIS,
-            data_shape=DataShape.RATE,
-            name=f"GBP OIS {tenor}",
-        )
-        for tenor in GBP_OIS_TENORS
-    ]
+def _fra(currency: str, tenors: list[str]) -> list[InstrumentSpec]:
+    return _tenor_specs(
+        tenors,
+        partial(get_fra_ric, currency),
+        AssetClass.FRA,
+        currency + "{}FRA",
+        f"{currency} FRA",
+    )
 
 
-def _build_ois_g7() -> list[InstrumentSpec]:
-    """Build G7 OIS universe (all major currencies)."""
-    specs = []
-    for ccy in G7_OIS_CURRENCIES:
-        if ccy == "EUR":
-            for tenor in EUR_OIS_TENORS:
-                specs.append(
-                    InstrumentSpec(
-                        symbol=f"EUREST{tenor}",
-                        ric=get_eur_ois_ric(tenor),
-                        asset_class=AssetClass.OIS,
-                        data_shape=DataShape.RATE,
-                        name=f"EUR ESTR OIS {tenor}",
-                    )
-                )
-            continue
-        for tenor in G7_OIS_TENORS:
-            specs.append(
-                InstrumentSpec(
-                    symbol=f"{ccy}{tenor}OIS",
-                    ric=get_g7_ois_ric(ccy, tenor),
-                    asset_class=AssetClass.OIS,
-                    data_shape=DataShape.RATE,
-                    name=f"{ccy} OIS {tenor}",
-                )
-            )
-    return specs
-
-
-# =============================================================================
-# IRS Builders
-# =============================================================================
-
-
-def _build_irs_usd() -> list[InstrumentSpec]:
-    """Build USD IRS universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"USDIRS{tenor}",
-            ric=get_usd_irs_ric(tenor),
-            asset_class=AssetClass.IRS,
-            data_shape=DataShape.RATE,
-            name=f"USD IRS {tenor}",
-        )
-        for tenor in USD_IRS_TENORS
-    ]
-
-
-def _build_irs_eur() -> list[InstrumentSpec]:
-    """Build EUR IRS universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"EURIRS{tenor}",
-            ric=get_eur_irs_ric(tenor),
-            asset_class=AssetClass.IRS,
-            data_shape=DataShape.RATE,
-            name=f"EUR IRS {tenor}",
-        )
-        for tenor in EUR_IRS_TENORS
-    ]
-
-
-def _build_irs_gbp() -> list[InstrumentSpec]:
-    """Build GBP IRS universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"GBPIRS{tenor}",
-            ric=get_gbp_irs_ric(tenor),
-            asset_class=AssetClass.IRS,
-            data_shape=DataShape.RATE,
-            name=f"GBP IRS {tenor}",
-        )
-        for tenor in GBP_IRS_TENORS
-    ]
-
-
-# =============================================================================
-# FRA Builders
-# =============================================================================
-
-
-def _build_fra_usd() -> list[InstrumentSpec]:
-    """Build USD FRA universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"USD{tenor}FRA",
-            ric=get_fra_ric("USD", tenor),
-            asset_class=AssetClass.FRA,
-            data_shape=DataShape.RATE,
-            name=f"USD FRA {tenor}",
-        )
-        for tenor in USD_FRA_TENORS
-    ]
-
-
-def _build_fra_eur() -> list[InstrumentSpec]:
-    """Build EUR FRA universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"EUR{tenor}FRA",
-            ric=get_fra_ric("EUR", tenor),
-            asset_class=AssetClass.FRA,
-            data_shape=DataShape.RATE,
-            name=f"EUR FRA {tenor}",
-        )
-        for tenor in EUR_FRA_TENORS
-    ]
-
-
-def _build_fra_gbp() -> list[InstrumentSpec]:
-    """Build GBP FRA universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"GBP{tenor}FRA",
-            ric=get_fra_ric("GBP", tenor),
-            asset_class=AssetClass.FRA,
-            data_shape=DataShape.RATE,
-            name=f"GBP FRA {tenor}",
-        )
-        for tenor in GBP_FRA_TENORS
-    ]
-
-
-# =============================================================================
-# Repo Builder
-# =============================================================================
-
-
-def _build_repo_usd() -> list[InstrumentSpec]:
-    """Build USD repo universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"USREPO{tenor}",
-            ric=ric,
-            asset_class=AssetClass.REPO,
-            data_shape=DataShape.RATE,
-            name=f"USD Repo {tenor}",
-        )
-        for tenor, ric in USD_REPO_RICS.items()
-    ]
-
-
-# =============================================================================
-# Government Yield Builders
-# =============================================================================
-
-
-def _build_ust_yields() -> list[InstrumentSpec]:
-    """Build US Treasury yield universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"UST{tenor}",
-            ric=ric,
-            asset_class=AssetClass.GOVT_YIELD,
-            data_shape=DataShape.BOND,
-            name=f"US Treasury {tenor}",
-        )
-        for tenor, ric in SOVEREIGN_YIELD_RICS["US"].items()
-    ]
-
-
-def _build_de_yields() -> list[InstrumentSpec]:
-    """Build German Bund yield universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"DE{tenor}",
-            ric=ric,
-            asset_class=AssetClass.GOVT_YIELD,
-            data_shape=DataShape.BOND,
-            name=f"German Bund {tenor}",
-        )
-        for tenor, ric in SOVEREIGN_YIELD_RICS["DE"].items()
-    ]
-
-
-def _build_gb_yields() -> list[InstrumentSpec]:
-    """Build UK Gilt yield universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"GB{tenor}",
-            ric=ric,
-            asset_class=AssetClass.GOVT_YIELD,
-            data_shape=DataShape.BOND,
-            name=f"UK Gilt {tenor}",
-        )
-        for tenor, ric in SOVEREIGN_YIELD_RICS["GB"].items()
-    ]
+def _yields(country: str, prefix: str, description: str) -> list[InstrumentSpec]:
+    return _specs_from_mapping(
+        SOVEREIGN_YIELD_RICS[country],
+        AssetClass.GOVT_YIELD,
+        DataShape.BOND,
+        description + " {}",
+        prefix + "{}",
+    )
 
 
 def _build_sovereign_g7() -> list[InstrumentSpec]:
-    """Build G7 sovereign yield universe."""
-    specs = []
-    # Core G7 countries with available data
-    countries = ["US", "DE", "GB", "FR", "IT", "CA", "AU", "CH"]
-    for country in countries:
-        if country in SOVEREIGN_YIELD_RICS:
-            for tenor, ric in SOVEREIGN_YIELD_RICS[country].items():
-                specs.append(
-                    InstrumentSpec(
-                        symbol=f"{country}{tenor}",
-                        ric=ric,
-                        asset_class=AssetClass.GOVT_YIELD,
-                        data_shape=DataShape.BOND,
-                        name=f"{country} Govt {tenor}",
-                    )
-                )
-    return specs
-
-
-# =============================================================================
-# Equity Index Builders
-# =============================================================================
-
-
-def _build_equity_indices() -> list[InstrumentSpec]:
-    """Build equity index universe."""
     return [
-        InstrumentSpec(
-            symbol=name,
-            ric=ric,
-            asset_class=AssetClass.EQUITY_INDEX,
-            data_shape=DataShape.OHLCV,
-            name=f"{name} Index",
-        )
-        for name, ric in EQUITY_INDEX_RICS.items()
+        spec
+        for country in ("US", "DE", "GB", "FR", "IT", "CA", "AU", "CH")
+        if country in SOVEREIGN_YIELD_RICS
+        for spec in _yields(country, country, f"{country} Govt")
     ]
 
 
-def _build_volatility_indices() -> list[InstrumentSpec]:
-    """Build volatility index universe."""
-    return [
-        InstrumentSpec(
-            symbol=name,
-            ric=ric,
-            asset_class=AssetClass.EQUITY_INDEX,
-            data_shape=DataShape.OHLCV,
-            name=f"{name} Volatility",
-        )
-        for name, ric in VOLATILITY_INDEX_RICS.items()
-    ]
-
-
-# =============================================================================
-# Fixing Builders
-# =============================================================================
-
-
-def _build_benchmark_fixings() -> list[InstrumentSpec]:
-    """Build benchmark fixing universe (SOFR, ESTR, etc.)."""
-    return [
-        InstrumentSpec(
-            symbol=name,
-            ric=ric,
-            asset_class=AssetClass.FIXING,
-            data_shape=DataShape.FIXING,
-            name=f"{name} Fixing",
-        )
-        for name, ric in BENCHMARK_FIXINGS.items()
-    ]
-
-
-def _build_euribor_fixings() -> list[InstrumentSpec]:
-    """Build EURIBOR fixing universe."""
-    return [
-        InstrumentSpec(
-            symbol=f"EURIBOR{tenor}",
-            ric=ric,
-            asset_class=AssetClass.FIXING,
-            data_shape=DataShape.FIXING,
-            name=f"EURIBOR {tenor} Fixing",
-        )
-        for tenor, ric in EURIBOR_RICS.items()
-    ]
+_BUILDERS: dict[str, Callable[[], list[InstrumentSpec]]] = {
+    "treasury_futures": partial(_futures, TREASURY_FUTURES_MAPPING, "Treasury"),
+    "european_bond_futures": partial(
+        _futures, EUROPEAN_FUTURES_MAPPING, "European Bond"
+    ),
+    "asian_bond_futures": partial(_futures, ASIAN_BOND_FUTURES_MAPPING, "Asian Bond"),
+    "index_futures": partial(
+        _futures, INDEX_FUTURES_MAPPING, "Index", AssetClass.INDEX_FUTURES
+    ),
+    "fx_futures": partial(_futures, FX_FUTURES_MAPPING, "FX", AssetClass.FX_FUTURES),
+    "commodity_futures": partial(
+        _futures, COMMODITY_FUTURES_MAPPING, "Commodity", AssetClass.COMMODITY_FUTURES
+    ),
+    "stir_futures": _build_stir_futures,
+    "stir_ff": _build_stir_ff,
+    "fx_spot": partial(
+        _specs_from_mapping,
+        FX_SPOT_RICS,
+        AssetClass.FX_SPOT,
+        DataShape.QUOTE,
+        "{} Spot",
+    ),
+    "ois_usd": partial(_ois, "USD", USD_OIS_TENORS),
+    "ois_eur": partial(_ois, "EUR", EUR_OIS_TENORS),
+    "ois_gbp": partial(_ois, "GBP", GBP_OIS_TENORS),
+    "ois_g7": _build_ois_g7,
+    "ois_g7_other": partial(_build_ois_g7, exclude=("USD", "EUR", "GBP")),
+    "irs_usd": partial(_irs, "USD", USD_IRS_TENORS),
+    "irs_eur": partial(_irs, "EUR", EUR_IRS_TENORS),
+    "irs_gbp": partial(_irs, "GBP", GBP_IRS_TENORS),
+    "fra_usd": partial(_fra, "USD", USD_FRA_TENORS),
+    "fra_eur": partial(_fra, "EUR", EUR_FRA_TENORS),
+    "fra_gbp": partial(_fra, "GBP", GBP_FRA_TENORS),
+    "repo_usd": partial(
+        _specs_from_mapping,
+        USD_REPO_RICS,
+        AssetClass.REPO,
+        DataShape.RATE,
+        "USD Repo {}",
+        "USREPO{}",
+    ),
+    "ust_yields": partial(_yields, "US", "UST", "US Treasury"),
+    "de_yields": partial(_yields, "DE", "DE", "German Bund"),
+    "gb_yields": partial(_yields, "GB", "GB", "UK Gilt"),
+    "sovereign_g7": _build_sovereign_g7,
+    "equity_indices": partial(
+        _specs_from_mapping,
+        EQUITY_INDEX_RICS,
+        AssetClass.EQUITY_INDEX,
+        DataShape.OHLCV,
+        "{} Index",
+    ),
+    "volatility_indices": partial(
+        _specs_from_mapping,
+        VOLATILITY_INDEX_RICS,
+        AssetClass.EQUITY_INDEX,
+        DataShape.OHLCV,
+        "{} Volatility",
+    ),
+    "benchmark_fixings": partial(
+        _specs_from_mapping,
+        BENCHMARK_FIXINGS,
+        AssetClass.FIXING,
+        DataShape.FIXING,
+        "{} Fixing",
+    ),
+    "euribor_fixings": partial(
+        _specs_from_mapping,
+        EURIBOR_RICS,
+        AssetClass.FIXING,
+        DataShape.FIXING,
+        "EURIBOR {} Fixing",
+        "EURIBOR{}",
+    ),
+}

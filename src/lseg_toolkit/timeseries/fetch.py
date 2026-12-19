@@ -7,14 +7,21 @@ Uses LSEGDataClient for batched requests, retry logic, and input validation.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
-from datetime import date
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from datetime import date, timedelta
+from typing import Any
 
 import pandas as pd
 
 from lseg_toolkit.exceptions import DataRetrievalError, InstrumentNotFoundError
+from lseg_toolkit.timeseries._contracts import (
+    CONTINUOUS_RIC_PATTERN,
+    DELIVERY_PATTERN,
+    delivery_ric,
+)
 from lseg_toolkit.timeseries.client import LSEGDataClient, get_client
 from lseg_toolkit.timeseries.constants import (
     ALL_FUTURES_MAPPING,
@@ -22,29 +29,19 @@ from lseg_toolkit.timeseries.constants import (
     BOND_COLUMN_MAPPING,
     COLUMN_MAPPING,
     EUROPEAN_FUTURES_MAPPING,
-    FUTURES_OHLCV_FIELDS,
-    FX_SPOT_FIELDS,
     FX_SPOT_RICS,
     QUOTE_COLUMN_MAPPING,
     RATE_COLUMN_MAPPING,
-    SOVEREIGN_YIELD_FIELDS,
     STIR_FUTURES_RICS,
     TREASURY_FUTURES_MAPPING,
-    USD_OIS_FIELDS,
-    UST_YIELD_FIELDS,
     get_fra_ric,
     get_govt_yield_ric,
     get_ois_ric,
     get_treasury_yield_ric,
 )
 from lseg_toolkit.timeseries.enums import AssetClass, Granularity
-from lseg_toolkit.timeseries.fed_funds import parse_ff_continuous_rank
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
-CONTINUOUS_RIC_PATTERN = re.compile(r"^[A-Za-z]+c\d+$")
 GOVT_YIELD_SYMBOL_PATTERN = re.compile(
     r"^(?:(?P<country>[A-Z]{2}))?(?P<tenor>\d{1,2}[MY])T?$"
 )
@@ -54,17 +51,7 @@ GOVT_YIELD_SYMBOL_PATTERN = re.compile(
 # Interval Mapping
 # =============================================================================
 
-GRANULARITY_TO_INTERVAL: dict[Granularity, str] = {
-    Granularity.TICK: "tick",
-    Granularity.MINUTE_1: "1min",
-    Granularity.MINUTE_5: "5min",
-    Granularity.MINUTE_10: "10min",
-    Granularity.MINUTE_30: "30min",
-    Granularity.HOURLY: "hourly",
-    Granularity.DAILY: "daily",
-    Granularity.WEEKLY: "weekly",
-    Granularity.MONTHLY: "monthly",
-}
+GRANULARITY_TO_INTERVAL = {interval: interval.value for interval in Granularity}
 
 
 # =============================================================================
@@ -91,10 +78,19 @@ def resolve_ric(symbol: str, asset_class: AssetClass | None = None) -> str:
         >>> resolve_ric('EURUSD')  # -> 'EUR='
         >>> resolve_ric('USD1MOIS')  # -> 'USD1MOIS='
     """
+    from lseg_toolkit.timeseries.fed_funds import parse_ff_continuous_rank
+
     symbol_upper = symbol.upper()
+    rank = parse_ff_continuous_rank(symbol_upper)
+    if rank is not None:
+        return f"FFc{rank}"
+    if symbol_upper.startswith("FF_CONTINUOUS") or re.fullmatch(
+        r"FFC\d+", symbol_upper
+    ):
+        raise InstrumentNotFoundError(f"Invalid Fed Funds rank: {symbol}")
 
     # Check if it's already a RIC
-    if symbol.endswith("=") or CONTINUOUS_RIC_PATTERN.match(symbol):
+    if "=" in symbol or CONTINUOUS_RIC_PATTERN.fullmatch(symbol):
         return symbol
 
     # Try futures mapping first (e.g., ZN -> TYc1)
@@ -106,35 +102,21 @@ def resolve_ric(symbol: str, asset_class: AssetClass | None = None) -> str:
     if symbol_upper in FX_SPOT_RICS:
         return FX_SPOT_RICS[symbol_upper]
 
-    # Try STIR futures symbolic mapping (e.g., FF_CONTINUOUS -> FFc1)
+    # Try STIR futures symbolic mapping (e.g., SOFR_3M -> SRAc1)
     if symbol_upper in STIR_FUTURES_RICS:
         return STIR_FUTURES_RICS[symbol_upper]
 
-    ff_rank = parse_ff_continuous_rank(symbol_upper)
-    if ff_rank is not None:
-        return f"FFc{ff_rank}"
-
     # Auto-detect asset class patterns
     if asset_class == AssetClass.OIS or "OIS" in symbol_upper:
-        # Already formatted as USD1MOIS, just add =
-        if not symbol.endswith("="):
-            return f"{symbol}="
-        return symbol
+        return f"{symbol_upper}="
 
-    if asset_class == AssetClass.GOVT_YIELD or symbol_upper.endswith("T"):
-        # Treasury yield (e.g., US10YT -> US10YT=RRPS)
-        return f"{symbol_upper}=RRPS"
+    if asset_class == AssetClass.GOVT_YIELD or (
+        symbol_upper.endswith("T") and GOVT_YIELD_SYMBOL_PATTERN.fullmatch(symbol_upper)
+    ):
+        return parse_govt_yield_symbol(symbol_upper)[3]
 
     if asset_class == AssetClass.FRA or "X" in symbol_upper and "F" in symbol_upper:
-        # FRA format already correct, add =
-        if not symbol.endswith("="):
-            return f"{symbol}="
-        return symbol
-
-    # If symbol looks like a continuous futures RIC pattern
-    # (root + c + number), pass through
-    if CONTINUOUS_RIC_PATTERN.match(symbol):
-        return symbol
+        return f"{symbol_upper}="
 
     # Pass through if we can't identify it
     logger.warning(f"Could not resolve symbol {symbol}, passing through as-is")
@@ -175,7 +157,7 @@ def get_bond_contract_chain(
     }
     root = mapping.get(symbol.upper())
     if root is None:
-        if re.fullmatch(r".+[FGHJKMNQUVXZ]\d{1,2}(?:\^\d)?", symbol):
+        if DELIVERY_PATTERN.fullmatch(symbol):
             return [symbol]
         if CONTINUOUS_RIC_PATTERN.fullmatch(symbol):
             candidate, rank = symbol.rsplit("c", 1)
@@ -195,7 +177,7 @@ def get_bond_contract_chain(
     contracts = []
     for quarter in range(first_quarter, last_quarter + 1):
         year, quarter_index = divmod(quarter, 4)
-        ric = f"{root}{'HMUZ'[quarter_index]}{year % 100:02d}"
+        ric = delivery_ric(root, year, (quarter_index + 1) * 3)
         # Expired LSEG futures retain both year digits plus a decade suffix.
         # Only label definitely expired delivery months; current-month contracts
         # may still be trading and must keep their live RIC.
@@ -212,10 +194,10 @@ def get_discrete_ric(cme_symbol: str, month_code: str, year: int) -> str:
     Args:
         cme_symbol: CME symbol (e.g., 'ZN', 'ZB')
         month_code: Futures month code (H, M, U, Z)
-        year: Two-digit year
+        year: One- or two-digit year
 
     Returns:
-        LSEG discrete RIC (e.g., 'TYH5', 'TYM6')
+        LSEG discrete RIC (e.g., 'TYH5', 'TYM26')
     """
     symbol_upper = cme_symbol.upper()
     if symbol_upper in ALL_FUTURES_MAPPING:
@@ -229,6 +211,65 @@ def get_discrete_ric(cme_symbol: str, month_code: str, year: int) -> str:
 # =============================================================================
 
 
+def _lseg_history_bounds(
+    start: date, end: date, granularity: Granularity
+) -> tuple[str, str]:
+    """Translate inclusive UTC dates to LSEG's interval-specific request bounds."""
+    if start > end:
+        raise ValueError("start_date must be <= end_date")
+    if granularity in (Granularity.DAILY, Granularity.WEEKLY, Granularity.MONTHLY):
+        # LSEG excludes the start date for calendar intervals.
+        return (start - timedelta(days=1)).isoformat(), end.isoformat()
+    return f"{start.isoformat()}T00:00:00Z", f"{end.isoformat()}T23:59:59Z"
+
+
+def _clamp_frame(df: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
+    """Restrict one instrument to inclusive UTC dates without mutating the response."""
+    if df.empty:
+        return df
+    index = pd.to_datetime(df.index, utc=True, format="mixed")
+    lower = pd.Timestamp(start, tz="UTC")
+    upper = pd.Timestamp(end, tz="UTC") + pd.Timedelta(days=1)
+    df = df.copy(deep=False)
+    df.index = index
+    return df.loc[(index >= lower) & (index < upper)]
+
+
+def _call_get_history(
+    client: LSEGDataClient,
+    *,
+    rics: str | list[str],
+    start: str | date,
+    end: str | date,
+    fields: list[str] | None,
+    interval: str,
+    raise_on_none: bool = False,
+) -> pd.DataFrame:
+    """Support legacy injected clients without retrying internal TypeErrors."""
+    history = client.get_history
+    options: dict[str, Any] = {"fields": fields}
+    if raise_on_none:
+        side_effect = getattr(history, "side_effect", None)
+        target = side_effect if callable(side_effect) else history
+        try:
+            signature = inspect.signature(target)
+        except (TypeError, ValueError):
+            pass
+        else:
+            params = signature.parameters
+            variadic = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if "raise_on_none" in params or variadic:
+                options["raise_on_none"] = True
+            if not variadic and "fields" not in params and fields is None:
+                options.pop("fields")
+    raw = history(rics=rics, start=start, end=end, interval=interval, **options)
+    if raw is None and raise_on_none:
+        raise DataRetrievalError(f"No provider response for {rics}")
+    return raw
+
+
 def fetch_timeseries(
     rics: list[str],
     start_date: date,
@@ -237,6 +278,8 @@ def fetch_timeseries(
     granularity: Granularity = Granularity.DAILY,
     client: LSEGDataClient | None = None,
     column_mapping: dict[str, str] | None = None,
+    *,
+    raise_on_none: bool = False,
 ) -> pd.DataFrame:
     """
     Fetch time series data for one or more RICs.
@@ -248,7 +291,7 @@ def fetch_timeseries(
         rics: List of LSEG RIC codes.
         start_date: Start date.
         end_date: End date.
-        fields: List of fields to retrieve (default: OHLCV).
+        fields: List of fields to retrieve (default: provider fields).
         granularity: Data granularity.
         client: Optional LSEGDataClient instance (uses singleton if not provided).
         column_mapping: Optional LSEG-to-normalized column mapping.
@@ -269,39 +312,111 @@ def fetch_timeseries(
     if client is None:
         client = get_client()
 
-    # Default fields for OHLCV
-    if fields is None:
-        fields = FUTURES_OHLCV_FIELDS
+    req_start, req_end = _lseg_history_bounds(start_date, end_date, granularity)
     if column_mapping is None:
         column_mapping = COLUMN_MAPPING
 
     # Map granularity to LSEG interval
-    interval = GRANULARITY_TO_INTERVAL.get(granularity, "daily")
+    interval = GRANULARITY_TO_INTERVAL[granularity]
 
-    # Client handles batching, retries, and validation
-    df = client.get_history(
-        rics=rics,
-        start=start_date,
-        end=end_date,
-        fields=fields,
-        interval=interval,
+    def history(request: str | list[str]) -> pd.DataFrame:
+        return _call_get_history(
+            client,
+            rics=[request] if isinstance(request, str) else request,
+            start=req_start,
+            end=req_end,
+            fields=fields,
+            interval=interval,
+            raise_on_none=raise_on_none or len(rics) > 1,
+        )
+
+    def normalize(frame: pd.DataFrame, context: str) -> pd.DataFrame:
+        frame = _clamp_frame(frame, start_date, end_date)
+        frame = _normalize_columns(frame, column_mapping)
+        frame = _fill_missing_bond_yields(frame, column_mapping)
+        if column_mapping in (RATE_COLUMN_MAPPING, QUOTE_COLUMN_MAPPING):
+            target = "rate" if column_mapping == RATE_COLUMN_MAPPING else "mid"
+            if "bid" in frame and "ask" in frame:
+                midpoint = (
+                    pd.to_numeric(frame["bid"]) + pd.to_numeric(frame["ask"])
+                ) / 2
+                frame[target] = (
+                    pd.to_numeric(frame[target]).astype("Float64").fillna(midpoint)
+                    if target in frame
+                    else midpoint
+                )
+        return _drop_sparse_intraday_ohlcv_rows(
+            frame,
+            granularity=granularity,
+            column_mapping=column_mapping,
+            context=context,
+        )
+
+    errors: dict[str, Exception] = {}
+    frames = _fetch_raw_histories(
+        {ric: ric for ric in rics},
+        history,
+        on_error=errors.__setitem__,
+        prepare=normalize,
     )
-
-    if df.empty:
-        logger.warning(f"No data returned for {rics}")
+    if not frames and errors:
+        raise next(iter(errors.values()))
+    for ric, exc in errors.items():
+        logger.warning("Failed to fetch %s: %s", ric, exc)
+    if len(rics) == 1:
+        return frames[rics[0]]
+    # Stacking avoids reintroducing sparse rows via a wide outer join.
+    nonempty = {ric: frame for ric, frame in frames.items() if not frame.empty}
+    if not nonempty:
         return pd.DataFrame()
+    return pd.concat(nonempty, names=["ric"]).swaplevel()
 
-    # Normalize column names
-    df = _normalize_columns(df, column_mapping)
-    df = _fill_missing_bond_yields(df, column_mapping)
-    df = _drop_sparse_intraday_ohlcv_rows(
-        df,
-        granularity=granularity,
-        column_mapping=column_mapping,
-        context=",".join(rics),
-    )
 
-    return df
+def _fetch_mapped_history(
+    mapping: dict[str, str],
+    start: date,
+    end: date,
+    columns: dict[str, str],
+    client: LSEGDataClient | None,
+    granularity: Granularity = Granularity.DAILY,
+) -> dict[str, pd.DataFrame]:
+    if not mapping:
+        return {}
+    try:
+        df = fetch_timeseries(
+            rics=list(dict.fromkeys(mapping.values())),
+            start_date=start,
+            end_date=end,
+            fields=None,
+            granularity=granularity,
+            client=client,
+            column_mapping=columns,
+            raise_on_none=True,
+        )
+    except DataRetrievalError as exc:
+        logger.error("Failed to fetch history: %s", exc)
+        return {}
+    frames = _split_multi_ric_response(df, mapping)
+    # Keep daily volume observations for roll detection, even on a missing
+    # close. An instrument with no writable observation at all is absent.
+    if columns == COLUMN_MAPPING:
+        fields_to_check: tuple[str, ...] = ("close", "settle", "mid", "last")
+    elif columns == BOND_COLUMN_MAPPING:
+        fields_to_check = ("yield", "yield_bid")
+    elif columns == RATE_COLUMN_MAPPING:
+        fields_to_check = ("rate", "bid")
+    else:
+        fields_to_check = ("mid", "bid", "ask")
+    return {
+        key: frame
+        for key, frame in frames.items()
+        if any(name in frame and frame[name].notna().any() for name in fields_to_check)
+    }
+
+
+def _require_daily(granularity: Granularity) -> None:
+    if granularity != Granularity.DAILY:
+        raise ValueError("OIS, government yields and FRAs support daily data only")
 
 
 def fetch_futures(
@@ -329,39 +444,18 @@ def fetch_futures(
     Returns:
         Dict mapping symbol to DataFrame.
     """
-    if not symbols:
-        return {}
-
-    # Build symbol -> RIC mapping
-    symbol_to_ric: dict[str, str] = {}
-    for symbol in symbols:
-        if continuous:
-            ric = resolve_ric(symbol, AssetClass.BOND_FUTURES)
-        else:
-            ric = symbol
-        symbol_to_ric[symbol] = ric
-
-    # Fetch all RICs in one batched call
-    all_rics = list(symbol_to_ric.values())
-    try:
-        df = fetch_timeseries(
-            rics=all_rics,
-            start_date=start_date,
-            end_date=end_date,
-            fields=FUTURES_OHLCV_FIELDS,
-            granularity=granularity,
-            client=client,
-            column_mapping=COLUMN_MAPPING,
-        )
-    except DataRetrievalError as e:
-        logger.error(f"Failed to fetch futures: {e}")
-        return {}
-
-    if df.empty:
-        return {}
-
-    # Split results by symbol using shared utility
-    return _split_multi_ric_response(df, symbol_to_ric)
+    mapping = {
+        key: resolve_ric(key, AssetClass.BOND_FUTURES) if continuous else key
+        for key in symbols
+    }
+    return _fetch_mapped_history(
+        mapping,
+        start_date,
+        end_date,
+        COLUMN_MAPPING,
+        client,
+        granularity,
+    )
 
 
 def fetch_fx(
@@ -386,36 +480,15 @@ def fetch_fx(
     Returns:
         Dict mapping pair to DataFrame.
     """
-    if not pairs:
-        return {}
-
-    # Build pair -> RIC mapping
-    pair_to_ric: dict[str, str] = {}
-    for pair in pairs:
-        ric = resolve_ric(pair, AssetClass.FX_SPOT)
-        pair_to_ric[pair] = ric
-
-    # Fetch all RICs in one batched call
-    all_rics = list(pair_to_ric.values())
-    try:
-        df = fetch_timeseries(
-            rics=all_rics,
-            start_date=start_date,
-            end_date=end_date,
-            fields=FX_SPOT_FIELDS,
-            granularity=granularity,
-            client=client,
-            column_mapping=QUOTE_COLUMN_MAPPING,
-        )
-    except DataRetrievalError as e:
-        logger.error(f"Failed to fetch FX pairs: {e}")
-        return {}
-
-    if df.empty:
-        return {}
-
-    # Split results by pair
-    return _split_multi_ric_response(df, pair_to_ric)
+    mapping = {key: resolve_ric(key, AssetClass.FX_SPOT) for key in pairs}
+    return _fetch_mapped_history(
+        mapping,
+        start_date,
+        end_date,
+        QUOTE_COLUMN_MAPPING,
+        client,
+        granularity,
+    )
 
 
 def fetch_ois(
@@ -424,6 +497,8 @@ def fetch_ois(
     start_date: date,
     end_date: date,
     client: LSEGDataClient | None = None,
+    *,
+    granularity: Granularity = Granularity.DAILY,
 ) -> dict[str, pd.DataFrame]:
     """
     Fetch OIS rate time series.
@@ -440,35 +515,16 @@ def fetch_ois(
     Returns:
         Dict mapping tenor to DataFrame.
     """
-    if not tenors:
-        return {}
-
-    # Build tenor -> RIC mapping
-    tenor_to_ric: dict[str, str] = {}
-    for tenor in tenors:
-        ric = get_ois_ric(currency, tenor)
-        tenor_to_ric[tenor] = ric
-
-    # Fetch all RICs in one batched call
-    all_rics = list(tenor_to_ric.values())
-    try:
-        df = fetch_timeseries(
-            rics=all_rics,
-            start_date=start_date,
-            end_date=end_date,
-            fields=USD_OIS_FIELDS,
-            granularity=Granularity.DAILY,
-            client=client,
-            column_mapping=RATE_COLUMN_MAPPING,
-        )
-    except DataRetrievalError as e:
-        logger.error(f"Failed to fetch {currency} OIS: {e}")
-        return {}
-
-    if df.empty:
-        return {}
-
-    return _split_multi_ric_response(df, tenor_to_ric)
+    _require_daily(granularity)
+    mapping = {key: get_ois_ric(currency, key) for key in tenors}
+    return _fetch_mapped_history(
+        mapping,
+        start_date,
+        end_date,
+        RATE_COLUMN_MAPPING,
+        client,
+        granularity,
+    )
 
 
 def fetch_treasury_yields(
@@ -476,6 +532,8 @@ def fetch_treasury_yields(
     start_date: date,
     end_date: date,
     client: LSEGDataClient | None = None,
+    *,
+    granularity: Granularity = Granularity.DAILY,
 ) -> dict[str, pd.DataFrame]:
     """
     Fetch US Treasury yield curve.
@@ -491,35 +549,16 @@ def fetch_treasury_yields(
     Returns:
         Dict mapping tenor to DataFrame.
     """
-    if not tenors:
-        return {}
-
-    # Build tenor -> RIC mapping
-    tenor_to_ric: dict[str, str] = {}
-    for tenor in tenors:
-        ric = get_treasury_yield_ric(tenor)
-        tenor_to_ric[tenor] = ric
-
-    # Fetch all RICs in one batched call
-    all_rics = list(tenor_to_ric.values())
-    try:
-        df = fetch_timeseries(
-            rics=all_rics,
-            start_date=start_date,
-            end_date=end_date,
-            fields=UST_YIELD_FIELDS,
-            granularity=Granularity.DAILY,
-            client=client,
-            column_mapping=BOND_COLUMN_MAPPING,
-        )
-    except DataRetrievalError as e:
-        logger.error(f"Failed to fetch US Treasury yields: {e}")
-        return {}
-
-    if df.empty:
-        return {}
-
-    return _split_multi_ric_response(df, tenor_to_ric)
+    _require_daily(granularity)
+    mapping = {key: get_treasury_yield_ric(key) for key in tenors}
+    return _fetch_mapped_history(
+        mapping,
+        start_date,
+        end_date,
+        BOND_COLUMN_MAPPING,
+        client,
+        granularity,
+    )
 
 
 def parse_govt_yield_symbol(symbol: str) -> tuple[str, str, str, str]:
@@ -553,6 +592,8 @@ def fetch_govt_yields(
     start_date: date,
     end_date: date,
     client: LSEGDataClient | None = None,
+    *,
+    granularity: Granularity = Granularity.DAILY,
 ) -> dict[str, pd.DataFrame]:
     """
     Fetch government yields for one or more explicit country/tenor symbols.
@@ -562,39 +603,14 @@ def fetch_govt_yields(
     - ``DE10Y`` -> German 10Y Bund yield
     - ``GB30YT`` -> UK 30Y Gilt yield
     """
-    if not symbols:
-        return {}
-
-    symbol_to_ric: dict[str, str] = {}
-    fields_by_symbol: dict[str, list[str]] = {}
-
+    _require_daily(granularity)
+    mapping = {}
     for symbol in symbols:
-        country, tenor, storage_symbol, ric = parse_govt_yield_symbol(symbol)
-        symbol_to_ric[storage_symbol] = ric
-        fields_by_symbol[storage_symbol] = (
-            UST_YIELD_FIELDS if country == "US" else SOVEREIGN_YIELD_FIELDS
-        )
-
-    results: dict[str, pd.DataFrame] = {}
-    for storage_symbol, ric in symbol_to_ric.items():
-        try:
-            df = fetch_timeseries(
-                rics=[ric],
-                start_date=start_date,
-                end_date=end_date,
-                fields=fields_by_symbol[storage_symbol],
-                granularity=Granularity.DAILY,
-                client=client,
-                column_mapping=BOND_COLUMN_MAPPING,
-            )
-        except DataRetrievalError as e:
-            logger.error(f"Failed to fetch government yield {storage_symbol}: {e}")
-            continue
-
-        if not df.empty:
-            results[storage_symbol] = df
-
-    return results
+        _, _, key, ric = parse_govt_yield_symbol(symbol)
+        mapping[key] = ric
+    return _fetch_mapped_history(
+        mapping, start_date, end_date, BOND_COLUMN_MAPPING, client
+    )
 
 
 def fetch_fras(
@@ -603,6 +619,8 @@ def fetch_fras(
     start_date: date,
     end_date: date,
     client: LSEGDataClient | None = None,
+    *,
+    granularity: Granularity = Granularity.DAILY,
 ) -> dict[str, pd.DataFrame]:
     """
     Fetch Forward Rate Agreement rates.
@@ -619,35 +637,16 @@ def fetch_fras(
     Returns:
         Dict mapping tenor to DataFrame.
     """
-    if not tenors:
-        return {}
-
-    # Build tenor -> RIC mapping
-    tenor_to_ric: dict[str, str] = {}
-    for tenor in tenors:
-        ric = get_fra_ric(currency, tenor)
-        tenor_to_ric[tenor] = ric
-
-    # Fetch all RICs in one batched call
-    all_rics = list(tenor_to_ric.values())
-    try:
-        df = fetch_timeseries(
-            rics=all_rics,
-            start_date=start_date,
-            end_date=end_date,
-            fields=["BID", "ASK"],
-            granularity=Granularity.DAILY,
-            client=client,
-            column_mapping=RATE_COLUMN_MAPPING,
-        )
-    except DataRetrievalError as e:
-        logger.error(f"Failed to fetch {currency} FRAs: {e}")
-        return {}
-
-    if df.empty:
-        return {}
-
-    return _split_multi_ric_response(df, tenor_to_ric)
+    _require_daily(granularity)
+    mapping = {key: get_fra_ric(currency, key) for key in tenors}
+    return _fetch_mapped_history(
+        mapping,
+        start_date,
+        end_date,
+        RATE_COLUMN_MAPPING,
+        client,
+        granularity,
+    )
 
 
 # =============================================================================
@@ -787,17 +786,31 @@ def _normalize_columns(
     if column_mapping is None:
         column_mapping = COLUMN_MAPPING
 
-    # Rename columns using mapping
-    rename_map = {}
-    for col in df.columns:
-        col_upper = col.upper() if isinstance(col, str) else col
-        if col_upper in column_mapping:
-            rename_map[col] = column_mapping[col_upper]
+    # Canonical columns take precedence, followed by mapping insertion order.
+    # Use positions because even the source labels can be duplicated.
+    priority = {name: i for i, name in enumerate(column_mapping)}
+    groups: dict[str, list[tuple[int, int]]] = {}
+    for i, col in enumerate(df.columns):
+        source = col.upper() if isinstance(col, str) else col
+        target = column_mapping.get(source, col)
+        groups.setdefault(target, []).append((priority.get(source, -1), i))
 
-    if rename_map:
-        df = df.rename(columns=rename_map)
+    if len(groups) == len(df.columns):
+        return df.set_axis(list(groups), axis=1)
 
-    return df
+    result: dict[str, pd.Series] = {}
+    for target, positions in groups.items():
+        first, *rest = sorted(positions)
+        values = df.iloc[:, first[1]]
+        for _, pos in rest:
+            # Stacked RICs can share timestamps. Coalesce by row position.
+            values = (
+                values.reset_index(drop=True)
+                .combine_first(df.iloc[:, pos].reset_index(drop=True))
+                .set_axis(df.index)
+            )
+        result[target] = values
+    return pd.DataFrame(result, index=df.index)
 
 
 def _fill_missing_bond_yields(
@@ -878,10 +891,11 @@ def _drop_sparse_intraday_ohlcv_rows(
     normalized_targets = set(column_mapping.values())
     is_ohlcv_shape = {"open", "high", "low", "close"}.issubset(normalized_targets)
 
-    if not is_ohlcv_shape or "close" not in df.columns:
+    if not is_ohlcv_shape:
         return df
 
-    missing_close = df["close"].isna()
+    prices = df.columns.intersection(["close", "mid", "settle", "last"])
+    missing_close = df[prices].isna().all(axis=1)
     if not missing_close.any():
         return df
 
@@ -893,6 +907,51 @@ def _drop_sparse_intraday_ohlcv_rows(
         context_suffix,
     )
     return df.loc[~missing_close].copy()
+
+
+def _fetch_raw_histories(
+    mapping: dict[str, str],
+    fetch: Callable[[str | list[str]], pd.DataFrame],
+    *,
+    on_error: Callable[[str, Exception], None] | None = None,
+    prepare: Callable[[pd.DataFrame, str], pd.DataFrame] | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Split compatible histories, retrying failed or unidentified RICs alone."""
+    frames: dict[str, pd.DataFrame] = {}
+    if len(mapping) > 1:
+        try:
+            batch = fetch(list(dict.fromkeys(mapping.values())))
+            if not batch.empty:
+                split = _split_multi_ric_response(batch, mapping)
+                for key, frame in split.items():
+                    if prepare:
+                        frame = prepare(frame, key)
+                    if not frame.empty:
+                        frames[key] = frame
+        except Exception as exc:
+            logger.warning("Retrying history individually after batch failure: %s", exc)
+
+    results = {}
+    for key, ric in mapping.items():
+        if key in frames:
+            results[key] = frames[key]
+            continue
+        try:
+            frame = fetch(ric)
+            if (
+                isinstance(frame.columns, pd.MultiIndex)
+                or isinstance(frame.index, pd.MultiIndex)
+                or "Instrument" in frame
+            ):
+                frame = _split_multi_ric_response(frame, {key: ric}).get(
+                    key, pd.DataFrame()
+                )
+            results[key] = prepare(frame, key) if prepare and not frame.empty else frame
+        except Exception as exc:
+            if on_error is None:
+                raise
+            on_error(key, exc)
+    return results
 
 
 def _split_multi_ric_response(
@@ -916,53 +975,32 @@ def _split_multi_ric_response(
     if df.empty:
         return {}
 
-    results: dict[str, pd.DataFrame] = {}
-    # Multi-RIC with 'Instrument' column
-    if "Instrument" in df.columns:
-        for key, ric in key_to_ric.items():
-            ric_df = df[df["Instrument"] == ric].drop(columns=["Instrument"])
-            if not ric_df.empty:
-                results[key] = ric_df
-                logger.info(f"Fetched {len(ric_df)} rows for {key}")
-        return results
-
-    # Multi-RIC with MultiIndex (date, ric)
-    if isinstance(df.index, pd.MultiIndex):
-        level_values = df.index.get_level_values(1)
-        for key, ric in key_to_ric.items():
-            if ric in level_values:
-                try:
-                    xs_result = df.xs(ric, level=1)
-                    # xs can return Series or DataFrame; ensure DataFrame
-                    ric_df = (
-                        xs_result.to_frame().T
-                        if isinstance(xs_result, pd.Series)
-                        else xs_result
-                    )
-                    if not ric_df.empty:
-                        results[key] = ric_df
-                        logger.info(f"Fetched {len(ric_df)} rows for {key}")
-                except KeyError:
-                    pass
-        return results
-
-    # Multi-RIC with MultiIndex columns (ric, field)
+    frames: dict[str, pd.DataFrame]
     if isinstance(df.columns, pd.MultiIndex):
-        rics_in_data = df.columns.get_level_values(0).unique()
-        for key, ric in key_to_ric.items():
-            if ric in rics_in_data:
-                # Extract columns for this RIC and flatten
-                ric_data = df[ric].copy()
-                # Ensure we have a DataFrame (single field returns Series)
-                ric_df = (
-                    ric_data.to_frame() if isinstance(ric_data, pd.Series) else ric_data
-                )
-                if not ric_df.empty:
-                    results[key] = ric_df
-                    logger.info(f"Fetched {len(ric_df)} rows for {key}")
-        return results
+        frames = {
+            str(ric): df.iloc[:, positions].droplevel(0, axis=1)
+            for ric, positions in df.columns.to_series()
+            .groupby(level=0, sort=False)
+            .indices.items()
+        }
+    elif "Instrument" in df.columns:
+        frames = {
+            str(ric): group.drop(columns="Instrument")
+            for ric, group in df.groupby("Instrument", sort=False, observed=True)
+        }
+    elif isinstance(df.index, pd.MultiIndex):
+        frames = {
+            str(ric): group.droplevel(1)
+            for ric, group in df.groupby(level=1, sort=False, observed=True)
+        }
+    elif len(set(key_to_ric.values())) == 1:
+        frames = {next(iter(key_to_ric.values())): df}
+    else:
+        raise DataRetrievalError("Multi-RIC response has no instrument identifiers")
 
-    # A flat frame without instrument identity is safe only for one distinct RIC.
-    if len(set(key_to_ric.values())) == 1:
-        return {key: df.copy() for key in key_to_ric}
-    raise DataRetrievalError("Multi-RIC response has no instrument identifiers")
+    frames = {ric: frame.dropna(how="all") for ric, frame in frames.items()}
+    return {
+        key: frames[ric]
+        for key, ric in key_to_ric.items()
+        if ric in frames and not frames[ric].empty
+    }

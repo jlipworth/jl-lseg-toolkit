@@ -443,3 +443,32 @@ class TestEdgeCases:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_historical_delivery_years_across_century_boundary():
+    assert get_contract_expiry_month("FFF88") == (1988, 1)
+    assert get_contract_expiry_month("FFZ99^9") == (1999, 12)
+    assert get_contract_expiry_month("FFF00") == (2000, 1)
+
+
+def test_direct_rank_calculation_does_not_enumerate_strip(monkeypatch):
+    from lseg_toolkit.timeseries.stir_futures import contracts
+
+    def fail(*args, **kwargs):
+        raise AssertionError("unexpected enumeration")
+
+    monkeypatch.setattr(contracts, "get_active_contracts", fail)
+    assert (
+        contracts.get_continuous_rank_contract("FF", date(2025, 12, 31), 99) == "FFG34"
+    )
+    assert (
+        contracts.get_continuous_rank_contract("SRA", date(2025, 11, 1), 6) == "SRAH27"
+    )
+
+
+@pytest.mark.parametrize("rank", [0, 100])
+def test_ff_continuous_helpers_reject_out_of_range_ranks(rank):
+    with pytest.raises(ValueError):
+        get_continuous_ric("FF", rank)
+    with pytest.raises(ValueError):
+        get_continuous_rank_contract("FF", date(2026, 1, 1), rank)
