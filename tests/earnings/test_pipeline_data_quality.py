@@ -1,7 +1,7 @@
 """
 Test data quality for earnings pipeline - validates end-to-end pipeline execution.
 
-Tests that the earnings pipeline correctly fetches and processes all data for major companies.
+Check data retrieval and processing for major companies.
 Uses the ACTUAL pipeline methods to ensure regressions are caught.
 
 These tests require LSEG Workspace Desktop running.
@@ -76,13 +76,10 @@ class TestEarningsPipelineDataQuality:
             rics = [ric for ric, _ in test_companies]
 
             # Run the ACTUAL pipeline methods (same code path as production)
-            # Step 1: Fetch earnings data (includes all company/financial/consensus data)
             df = pipeline._fetch_earnings_data(rics)
 
             # Step 2: Process the data (calculate derived metrics)
-            df = pipeline._process_data(df)
-
-            return df
+            return pipeline._process_data(df)
 
         finally:
             rd.close_session()
@@ -148,7 +145,8 @@ class TestEarningsPipelineDataQuality:
             if missing.any():
                 missing_companies = non_financial_df[missing]["Instrument"].tolist()
                 pytest.fail(
-                    f"{metric}: Missing for {len(missing_companies)} non-financial companies: {missing_companies}"
+                    f"{metric}: Missing for {len(missing_companies)} "
+                    f"non-financial companies: {missing_companies}"
                 )
 
     def test_ev_ebitda_ntm_calculated(self, pipeline_data, test_companies):
@@ -178,7 +176,8 @@ class TestEarningsPipelineDataQuality:
 
             # Check positive and reasonable
             assert ev_ebitda > 0, (
-                f"{company_name} ({ric}): EV/EBITDA NTM is {ev_ebitda} (should be positive)"
+                f"{company_name} ({ric}): EV/EBITDA NTM is {ev_ebitda} "
+                "(should be positive)"
             )
             assert ev_ebitda < 200, (
                 f"{company_name} ({ric}): EV/EBITDA NTM is {ev_ebitda} (unusually high)"

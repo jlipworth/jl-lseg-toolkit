@@ -1,13 +1,18 @@
 """
 Company data retrieval.
 
-Handles fetching basic company information including name, sector, price, and market cap.
+Fetch company names, sectors, closing prices and market capitalizations.
 """
 
 import lseg.data as rd
 import pandas as pd
 
 from ..exceptions import DataRetrievalError
+
+
+def snapshot_parameters(as_of_date: str | None) -> dict[str, str] | None:
+    """Use identical start and end dates for point-in-time SDK requests."""
+    return {"SDate": as_of_date, "EDate": as_of_date} if as_of_date else None
 
 
 def get_company_data(
@@ -46,21 +51,25 @@ def get_company_data(
             "TR.CompanyMarketCap",
         ]
 
-    parameters = {}
-    if as_of_date:
-        # Point-in-time data
-        parameters["SDate"] = as_of_date
-        parameters["EDate"] = as_of_date
-
+    labels = {
+        "TR.CommonName": "Company Common Name",
+        "TR.TRBCEconomicSector": "TRBC Economic Sector Name",
+        "TR.PriceClose": "Price Close",
+        "TR.CompanyMarketCap": "Company Market Cap",
+        "TR.HQCountryCode": "Headquarters Country Code",
+    }
+    columns = ["Instrument", *(labels.get(f, f) for f in fields)]
+    if not tickers:
+        return pd.DataFrame(columns=columns)
     try:
         df = rd.get_data(
             universe=tickers,
             fields=fields,
-            parameters=parameters if parameters else None,
+            parameters=snapshot_parameters(as_of_date),
         )
 
         if df is None or df.empty:
-            return pd.DataFrame()
+            return pd.DataFrame(columns=columns)
 
         return df
 

@@ -49,7 +49,7 @@ class TestEquityScreenerDataQuality:
         Fetch equity screener data using the ACTUAL pipeline methods.
 
         This ensures the test breaks if the pipeline breaks - no logic duplication.
-        Uses the real EquityScreenerPipeline._fetch_financial_data() and _process_data().
+        Exercise the pipeline’s fetch and processing methods.
         """
         from lseg_toolkit.equity_screener.config import EquityScreenerConfig
         from lseg_toolkit.equity_screener.pipeline import EquityScreenerPipeline
@@ -67,9 +67,7 @@ class TestEquityScreenerDataQuality:
             # Use the ACTUAL pipeline methods (not duplicated logic!)
             df = pipeline._fetch_financial_data(rics)
             activism_df = pipeline._fetch_activism_data(rics)
-            df = pipeline._process_data(df, activism_df)
-
-            return df
+            return pipeline._process_data(df, activism_df)
 
         finally:
             rd.close_session()
@@ -134,7 +132,8 @@ class TestEquityScreenerDataQuality:
             if missing.any():
                 missing_companies = non_financial_df[missing]["RIC"].tolist()
                 pytest.fail(
-                    f"{field}: Missing for {len(missing_companies)} non-financial companies: {missing_companies}"
+                    f"{field}: Missing for {len(missing_companies)} "
+                    f"non-financial companies: {missing_companies}"
                 )
 
             # Check for zero values (usually indicates missing data)
@@ -142,7 +141,8 @@ class TestEquityScreenerDataQuality:
             if zeros.any():
                 zero_companies = non_financial_df[zeros]["RIC"].tolist()
                 pytest.fail(
-                    f"{field}: Zero values for {len(zero_companies)} companies: {zero_companies}"
+                    f"{field}: Zero values for {len(zero_companies)} "
+                    f"companies: {zero_companies}"
                 )
 
     def test_ev_ebitda_ntm_specifically(self, screener_data, test_companies):
@@ -177,10 +177,12 @@ class TestEquityScreenerDataQuality:
 
             # Check positive and reasonable (typically 5-100x)
             assert ev_ebitda > 0, (
-                f"{company_name} ({ric}): EV/EBITDA NTM is {ev_ebitda} (should be positive)"
+                f"{company_name} ({ric}): EV/EBITDA NTM is {ev_ebitda} "
+                "(should be positive)"
             )
             assert ev_ebitda < 200, (
-                f"{company_name} ({ric}): EV/EBITDA NTM is {ev_ebitda} (unusually high, check data)"
+                f"{company_name} ({ric}): EV/EBITDA NTM is {ev_ebitda} "
+                "(unusually high, check data)"
             )
 
     def test_financial_companies_show_na(self, screener_data, test_companies):
@@ -208,7 +210,7 @@ class TestEquityScreenerDataQuality:
                 continue
 
             # All values should be NaN for financial companies
-            # Note: Pipeline drops "Net Debt" and "Enterprise Value" intermediate columns
+            # The pipeline drops intermediate Net Debt and Enterprise Value.
             # Only check fields that are in the final output
             if field not in financial_df.columns:
                 continue
@@ -219,11 +221,12 @@ class TestEquityScreenerDataQuality:
                     ["RIC", "Company Name", field]
                 ]
                 pytest.fail(
-                    f"{field}: {non_na_count} financial companies have non-NA values (should be NA):\n{companies_with_values}"
+                    f"{field}: {non_na_count} financial companies "
+                    f"have non-NA values (should be NA):\n{companies_with_values}"
                 )
 
     def test_debt_metrics_consistency(self, screener_data, test_companies):
-        """Test that debt-derived metrics are present and reasonable for non-financials."""
+        """Check debt metrics for non-financial companies."""
         # Filter to non-financial companies
         non_financial_rics = [
             ric for ric, _, has_coverage in test_companies if has_coverage

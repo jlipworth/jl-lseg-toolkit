@@ -5,8 +5,12 @@ Handles fetching constituent lists for global indices with optional market cap f
 """
 
 import lseg.data as rd
+import numpy as np
+import pandas as pd
 
-from ..exceptions import DataRetrievalError
+from ..constants import MARKET_CAP_DIVISOR_MILLIONS
+from ..exceptions import DataRetrievalError, DataValidationError
+from .company import snapshot_parameters
 
 # Verified global indices available via LSEG API
 AVAILABLE_INDICES = {
@@ -100,63 +104,90 @@ def get_available_indices() -> dict[str, dict[str, str]]:
     return AVAILABLE_INDICES
 
 
-def get_index_constituents(
-    index: str, min_market_cap: float | None = None, max_market_cap: float | None = None
+def filter_universe(
+    universe: list[str] | str,
+    min_market_cap: float | None = None,
+    max_market_cap: float | None = None,
+    *,
+    country: str | None = None,
+    as_of_date: str | None = None,
 ) -> list[str]:
-    """
-    Get list of tickers for an index.
-
-    Args:
-        index: Index symbol (e.g., 'SPX', 'NDX', 'DAX')
-        min_market_cap: Minimum market cap filter (in millions)
-        max_market_cap: Maximum market cap filter (in millions)
-
-    Returns:
-        List of RIC ticker symbols
-
-    Note:
-        Market cap filtering requires 2-step process:
-        1. Get all RICs from index
-        2. Query market caps separately and filter
-    """
-    # Normalize index to RIC format (add . prefix if missing)
-    index_ric = index if index.startswith(".") else f".{index}"
-
+    """Filter RICs or a SCREEN expression using one dated snapshot. Bounds are millions."""
+    fields = []
+    if min_market_cap is not None or max_market_cap is not None:
+        fields.append("TR.CompanyMarketCap")
+    if country is not None:
+        fields.append("TR.HQCountryCode")
+    if isinstance(universe, list) and (not universe or not fields):
+        return universe
     try:
-        # Step 1: Get all constituents from index
-        df = rd.get_data(universe=index_ric, fields=["TR.IndexConstituentRIC"])
-
-        if df is None or df.empty:
-            return []
-
-        # Extract RICs
-        ric_col = (
-            "Constituent RIC" if "Constituent RIC" in df.columns else df.columns[1]
+        data = rd.get_data(
+            universe=universe,
+            fields=fields or ["TR.RIC"],
+            parameters=snapshot_parameters(as_of_date),
         )
-        rics = df[ric_col].dropna().unique().tolist()
+    except Exception as exc:
+        raise DataRetrievalError(f"Universe filter retrieval failed: {exc}") from exc
+    if data is None or data.empty:
+        raise DataRetrievalError("No universe filter data returned")
+    if "Instrument" not in data:
+        raise DataValidationError("Missing Instrument in universe data")
+    valid = data["Instrument"].notna()
+    if isinstance(universe, list):
+        valid &= data["Instrument"].isin(universe)
+    if not valid.any():
+        raise DataValidationError("No matching instruments in universe data")
+    if "TR.CompanyMarketCap" in fields:
+        if "Company Market Cap" not in data:
+            raise DataValidationError("Missing Company Market Cap")
+        caps = (
+            pd.to_numeric(data["Company Market Cap"], errors="coerce")
+            / MARKET_CAP_DIVISOR_MILLIONS
+        )
+        if not np.isfinite(caps).any():
+            raise DataValidationError("No usable market caps")
+        valid &= np.isfinite(caps)
+        if min_market_cap is not None:
+            valid &= caps >= min_market_cap
+        if max_market_cap is not None:
+            valid &= caps <= max_market_cap
+    if country is not None:
+        aliases = ("Headquarters Country Code", "HQ Country Code", "Country Code")
+        col = next((name for name in aliases if name in data), None)
+        if col is None:
+            raise DataValidationError("Missing headquarters country code")
+        codes = data[col].astype("string").str.strip().str.upper()
+        if not codes.ne("").any():
+            raise DataValidationError("No usable country codes")
+        valid &= codes == country.upper()
+    return data.loc[valid, "Instrument"].unique().tolist()
 
-        # Step 2: If market cap filtering requested, get market caps separately
-        if min_market_cap is not None or max_market_cap is not None:
-            # Query market caps for all RICs
-            cap_df = rd.get_data(universe=rics, fields=["TR.CompanyMarketCap"])
 
-            if cap_df is not None and not cap_df.empty:
-                # Convert millions to actual value for filtering
-                min_cap = min_market_cap * 1_000_000 if min_market_cap else 0
-                max_cap = max_market_cap * 1_000_000 if max_market_cap else float("inf")
-
-                # Filter by market cap
-                if "Company Market Cap" in cap_df.columns:
-                    # Filter and extract RICs that meet criteria
-                    filtered_df = cap_df[
-                        (cap_df["Company Market Cap"] >= min_cap)
-                        & (cap_df["Company Market Cap"] <= max_cap)
-                    ]
-                    rics = filtered_df["Instrument"].dropna().unique().tolist()
-
-        return rics
-
-    except Exception as e:
+def get_index_constituents(
+    index: str,
+    min_market_cap: float | None = None,
+    max_market_cap: float | None = None,
+    *,
+    country: str | None = None,
+    as_of_date: str | None = None,
+) -> list[str]:
+    """Get index constituents with optional country and market cap (millions) filters."""
+    index_ric = "." + index.strip().lstrip(".")
+    try:
+        df = rd.get_data(
+            universe=index_ric,
+            fields=["TR.IndexConstituentRIC"],
+            parameters=snapshot_parameters(as_of_date),
+        )
+    except Exception as exc:
         raise DataRetrievalError(
-            f"Failed to get constituents for index {index_ric}: {e}"
-        ) from e
+            f"Failed to get constituents for index {index_ric}: {exc}"
+        ) from exc
+    if df is None or df.empty:
+        return []
+    if "Constituent RIC" not in df:
+        raise DataValidationError("Missing Constituent RIC")
+    rics = df["Constituent RIC"].dropna().unique().tolist()
+    return filter_universe(
+        rics, min_market_cap, max_market_cap, country=country, as_of_date=as_of_date
+    )

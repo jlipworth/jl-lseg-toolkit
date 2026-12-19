@@ -137,7 +137,8 @@ class TestIndexConstituents:
         assert all(ric in all_rics for ric in filtered_rics)
 
         print(
-            f"\nDow 30: {len(all_rics)} total, {len(filtered_rics)} with market cap >= $100B"
+            f"\nDow 30: {len(all_rics)} total, "
+            f"{len(filtered_rics)} with market cap >= $100B"
         )
 
     def test_get_index_constituents_invalid_index(self, lseg_client_class):

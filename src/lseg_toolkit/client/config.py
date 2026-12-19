@@ -85,7 +85,7 @@ def _load_config_file(config_path: Path) -> str | None:
         Optional[str]: App key if found and valid, None otherwise
     """
     try:
-        with open(config_path) as f:
+        with open(config_path, encoding="utf-8") as f:
             config = json.load(f)
 
         if not isinstance(config, dict):
@@ -94,7 +94,7 @@ def _load_config_file(config_path: Path) -> str | None:
         if isinstance(app_key, str) and app_key.strip():
             return app_key.strip()
 
-    except (OSError, json.JSONDecodeError, KeyError):
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError):
         # Silently ignore config file errors - will fall back to default
         pass
 
@@ -112,3 +112,18 @@ def get_config_paths() -> dict[str, Path]:
         "local": Path.cwd() / ".lseg-config.json",
         "global": Path.home() / ".lseg" / "config.json",
     }
+
+
+def validate_market_caps(minimum: float | None, maximum: float | None) -> None:
+    """Validate optional market capitalization bounds in millions."""
+    from math import isfinite
+
+    from ..exceptions import ConfigurationError
+
+    for label, value in (("Minimum", minimum), ("Maximum", maximum)):
+        if value is not None and (not isfinite(value) or value <= 0):
+            raise ConfigurationError(f"{label} market cap must be positive and finite")
+    if minimum is not None and maximum is not None and minimum >= maximum:
+        raise ConfigurationError(
+            "Minimum market cap must be less than maximum market cap"
+        )
