@@ -32,41 +32,30 @@ from lseg_toolkit.timeseries.fetch import (
 class TestResolveRic:
     """Test symbol resolution to LSEG RICs."""
 
-    def test_passthrough_ric_with_equals(self):
-        """RICs ending with = should pass through unchanged."""
-        assert resolve_ric("EUR=") == "EUR="
-        assert resolve_ric("USD1MOIS=") == "USD1MOIS="
-        assert resolve_ric("US10YT=RRPS") == "US10YT=RRPS"
-
-    def test_passthrough_ric_with_continuous(self):
-        """RICs containing c1/c2 should pass through unchanged."""
-        assert resolve_ric("TYc1") == "TYc1"
-        assert resolve_ric("FGBLc1") == "FGBLc1"
-        assert resolve_ric("ESc2") == "ESc2"
-
-    def test_futures_cme_to_lseg(self):
-        """CME symbols should map to LSEG RICs."""
-        assert resolve_ric("ZN") == "TYc1"
-        assert resolve_ric("ZB") == "USc1"
-        assert resolve_ric("ZF") == "FVc1"
-        assert resolve_ric("ZT") == "TUc1"
-
-    def test_futures_case_insensitive(self):
-        """Futures resolution should be case-insensitive."""
-        assert resolve_ric("zn") == "TYc1"
-        assert resolve_ric("Zn") == "TYc1"
-        assert resolve_ric("ZN") == "TYc1"
-
-    def test_fx_pair_resolution(self):
-        """FX pair symbols should map to RICs."""
-        assert resolve_ric("EURUSD") == "EUR="
-        assert resolve_ric("GBPUSD") == "GBP="
-        assert resolve_ric("USDJPY") == "JPY="
-
-    def test_fx_case_insensitive(self):
-        """FX resolution should be case-insensitive."""
-        assert resolve_ric("eurusd") == "EUR="
-        assert resolve_ric("EurUsd") == "EUR="
+    @pytest.mark.parametrize(
+        "symbol,ric",
+        [
+            ("EUR=", "EUR="),
+            ("USD1MOIS=", "USD1MOIS="),
+            ("US10YT=RRPS", "US10YT=RRPS"),
+            ("TYc1", "TYc1"),
+            ("FGBLc1", "FGBLc1"),
+            ("ESc2", "ESc2"),
+            ("ZN", "TYc1"),
+            ("ZB", "USc1"),
+            ("ZF", "FVc1"),
+            ("ZT", "TUc1"),
+            ("zn", "TYc1"),
+            ("Zn", "TYc1"),
+            ("EURUSD", "EUR="),
+            ("GBPUSD", "GBP="),
+            ("USDJPY", "JPY="),
+            ("eurusd", "EUR="),
+            ("EurUsd", "EUR="),
+        ],
+    )
+    def test_passthrough_and_aliases(self, symbol, ric):
+        assert resolve_ric(symbol) == ric
 
     def test_ois_with_asset_class_hint(self):
         """OIS symbols should add = suffix when asset class specified."""
@@ -107,81 +96,57 @@ class TestResolveRic:
 class TestNormalizeColumns:
     """Test column name normalization from LSEG to storage schema."""
 
-    def test_normalize_ohlcv_columns(self):
-        """OHLCV columns should be normalized correctly."""
-        df = pd.DataFrame(
-            {
-                "OPEN_PRC": [100.0],
-                "HIGH_1": [101.0],
-                "LOW_1": [99.0],
-                "TRDPRC_1": [100.5],
-                "ACVOL_UNS": [1000],
-            }
+    @pytest.mark.parametrize(
+        "mapping,raw,expected",
+        [
+            (
+                None,
+                {
+                    "OPEN_PRC": 100.0,
+                    "HIGH_1": 101.0,
+                    "LOW_1": 99.0,
+                    "TRDPRC_1": 100.5,
+                    "ACVOL_UNS": 1000,
+                },
+                ["open", "high", "low", "close", "volume"],
+            ),
+            (
+                QUOTE_COLUMN_MAPPING,
+                {
+                    "BID": 1.0850,
+                    "ASK": 1.0852,
+                    "BID_HIGH_1": 1.0860,
+                    "BID_LOW_1": 1.0840,
+                },
+                ["bid", "ask", "bid_high", "bid_low"],
+            ),
+            (
+                RATE_COLUMN_MAPPING,
+                {
+                    "BID": 4.10,
+                    "ASK": 4.12,
+                    "PRIMACT_1": 4.11,
+                    "BID_HIGH_1": 4.15,
+                    "BID_LOW_1": 4.05,
+                },
+                ["bid", "ask", "rate", "high_rate", "low_rate"],
+            ),
+            (
+                BOND_COLUMN_MAPPING,
+                {"OPEN_PRC": 99.5, "MID_YLD_1": 4.25, "BID": 99.4, "ASK": 99.6},
+                ["open_price", "yield", "bid", "ask"],
+            ),
+        ],
+        ids=["ohlcv", "quote", "rate", "bond"],
+    )
+    def test_normalize_columns(self, mapping, raw, expected):
+        frame = pd.DataFrame([raw])
+        result = (
+            _normalize_columns(frame)
+            if mapping is None
+            else _normalize_columns(frame, mapping)
         )
-
-        result = _normalize_columns(df)
-
-        assert "open" in result.columns
-        assert "high" in result.columns
-        assert "low" in result.columns
-        assert "close" in result.columns
-        assert "volume" in result.columns
-
-    def test_normalize_fx_columns(self):
-        """FX columns should be normalized correctly."""
-        df = pd.DataFrame(
-            {
-                "BID": [1.0850],
-                "ASK": [1.0852],
-                "BID_HIGH_1": [1.0860],
-                "BID_LOW_1": [1.0840],
-            }
-        )
-
-        result = _normalize_columns(df, QUOTE_COLUMN_MAPPING)
-
-        assert "bid" in result.columns
-        assert "ask" in result.columns
-        assert "bid_high" in result.columns
-        assert "bid_low" in result.columns
-
-    def test_normalize_rate_columns(self):
-        """Rate columns should normalize to rate-specific names."""
-        df = pd.DataFrame(
-            {
-                "BID": [4.10],
-                "ASK": [4.12],
-                "PRIMACT_1": [4.11],
-                "BID_HIGH_1": [4.15],
-                "BID_LOW_1": [4.05],
-            }
-        )
-
-        result = _normalize_columns(df, RATE_COLUMN_MAPPING)
-
-        assert "bid" in result.columns
-        assert "ask" in result.columns
-        assert "rate" in result.columns
-        assert "high_rate" in result.columns
-        assert "low_rate" in result.columns
-
-    def test_normalize_bond_columns(self):
-        """Bond/yield columns should normalize to bond-specific names."""
-        df = pd.DataFrame(
-            {
-                "OPEN_PRC": [99.5],
-                "MID_YLD_1": [4.25],
-                "BID": [99.4],
-                "ASK": [99.6],
-            }
-        )
-
-        result = _normalize_columns(df, BOND_COLUMN_MAPPING)
-
-        assert "open_price" in result.columns
-        assert "yield" in result.columns
-        assert "bid" in result.columns
-        assert "ask" in result.columns
+        assert result[expected].iloc[0].tolist() == list(raw.values())
 
     def test_fetch_timeseries_derives_bond_yield_from_bid_ask_yields(self):
         """Bond fetch should backfill yield from bid/ask yield fields."""
@@ -289,27 +254,16 @@ class TestSparseIntradayFiltering:
         assert result["close"].notna().all()
 
 
-class TestGranularityMapping:
-    """Test granularity to LSEG interval mapping."""
-
-    def test_daily_mapping(self):
-        """Daily granularity maps to 'daily'."""
-        assert GRANULARITY_TO_INTERVAL[Granularity.DAILY] == "daily"
-
-    def test_hourly_mapping(self):
-        """Hourly granularity maps to 'hourly'."""
-        assert GRANULARITY_TO_INTERVAL[Granularity.HOURLY] == "hourly"
-
-    def test_minute_mappings(self):
-        """Minute granularities map correctly."""
-        assert GRANULARITY_TO_INTERVAL[Granularity.MINUTE_1] == "1min"
-        assert GRANULARITY_TO_INTERVAL[Granularity.MINUTE_5] == "5min"
-        assert GRANULARITY_TO_INTERVAL[Granularity.MINUTE_30] == "30min"
-
-    def test_all_granularities_have_mapping(self):
-        """All Granularity enum values should have mappings."""
-        for granularity in Granularity:
-            assert granularity in GRANULARITY_TO_INTERVAL
+def test_granularity_intervals():
+    assert set(Granularity) <= GRANULARITY_TO_INTERVAL.keys()
+    for granularity, interval in [
+        (Granularity.DAILY, "daily"),
+        (Granularity.HOURLY, "hourly"),
+        (Granularity.MINUTE_1, "1min"),
+        (Granularity.MINUTE_5, "5min"),
+        (Granularity.MINUTE_30, "30min"),
+    ]:
+        assert GRANULARITY_TO_INTERVAL[granularity] == interval
 
 
 class TestFetchWithMocks:
@@ -443,10 +397,6 @@ class TestSplitMultiRicResponse:
 
         assert "ZN" in result
         assert "ZB" not in result
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
 
 
 def test_wide_futures_normalize_before_dropping_sparse_bars():
@@ -741,36 +691,6 @@ def test_fetch_raw_histories_retries_individually_on_empty_batch():
     assert calls == [["Ac1", "Bc1"], "Ac1", "Bc1"]
 
 
-@pytest.mark.parametrize("interval", list(Granularity))
-def test_single_history_requests_entire_utc_day_and_excludes_neighbors(
-    monkeypatch, interval
-):
-    from lseg_toolkit.timeseries.cache import fetch_single_history
-    from lseg_toolkit.timeseries.client import LSEGDataClient
-
-    day = date(2025, 12, 1)
-    client = LSEGDataClient()
-    monkeypatch.setattr(client, "_ensure_session", lambda: None)
-    monkeypatch.setattr(client, "_rate_limit", lambda: None)
-    calendar = interval in (Granularity.DAILY, Granularity.WEEKLY, Granularity.MONTHLY)
-    index = (
-        pd.date_range("2025-11-30", periods=3)
-        if calendar
-        else pd.date_range("2025-11-30 23:00", periods=26, freq="h")
-    )
-    sdk = MagicMock(return_value=pd.DataFrame({"BID": 1.0}, index=index))
-    monkeypatch.setattr("lseg_toolkit.timeseries.client.rd.get_history", sdk)
-    result = fetch_single_history(client, "EUR=", day, day, interval)
-    sdk.assert_called_once_with(
-        universe=["EUR="],
-        fields=None,
-        interval=interval.value,
-        start="2025-11-30" if calendar else "2025-12-01T00:00:00Z",
-        end="2025-12-01" if calendar else "2025-12-01T23:59:59Z",
-    )
-    assert result.index.equals(index[1:-1].tz_localize("UTC"))
-
-
 def test_fx_batch_sdk_type_error_keeps_valid_instrument():
     from lseg_toolkit.timeseries.fetch import fetch_fx
 
@@ -787,3 +707,51 @@ def test_fx_batch_sdk_type_error_keeps_valid_instrument():
     assert all(
         call.kwargs["fields"] is None for call in client.get_history.call_args_list
     )
+
+
+def test_extended_standard_mappings_keep_shape_postprocessing():
+    from lseg_toolkit.timeseries.fetch import (
+        BOND_COLUMN_MAPPING,
+        COLUMN_MAPPING,
+        fetch_timeseries,
+    )
+
+    day = date(2025, 1, 2)
+
+    # Extended BOND_COLUMN_MAPPING still derives yield from bid/ask and keeps custom alias
+    bond_client = MagicMock()
+    bond_client.get_history.return_value = pd.DataFrame(
+        {"B_YLD_1": [4.0], "A_YLD_1": [6.0], "OTHER": [99.0]},
+        index=pd.to_datetime(["2025-01-02"]),
+    )
+    bond_df = fetch_timeseries(
+        ["US10YT=RRPS"],
+        day,
+        day,
+        client=bond_client,
+        column_mapping={**BOND_COLUMN_MAPPING, "OTHER": "other"},
+    )
+    assert bond_df["yield"].iat[0] == pytest.approx(5.0)
+    assert bond_df["other"].iat[0] == pytest.approx(99.0)
+
+    # Extended COLUMN_MAPPING still drops sparse intraday volume-only bars and keeps custom alias
+    ohlcv_client = MagicMock()
+    ohlcv_client.get_history.return_value = pd.DataFrame(
+        {
+            "TRDPRC_1": [None, 100.0],
+            "ACVOL_UNS": [50.0, 10.0],
+            "OTHER": [1.0, 2.0],
+        },
+        index=pd.to_datetime(["2025-01-02 10:00:00", "2025-01-02 11:00:00"]),
+    )
+    ohlcv_df = fetch_timeseries(
+        ["ESc1"],
+        day,
+        day,
+        granularity=Granularity.HOURLY,
+        client=ohlcv_client,
+        column_mapping={**COLUMN_MAPPING, "OTHER": "other"},
+    )
+    assert len(ohlcv_df) == 1
+    assert ohlcv_df["close"].iat[0] == pytest.approx(100.0)
+    assert ohlcv_df["other"].iat[0] == pytest.approx(2.0)

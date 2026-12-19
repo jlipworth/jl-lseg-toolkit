@@ -13,8 +13,6 @@ import psycopg
 
 from lseg_toolkit.exceptions import StorageError
 
-from .queries import Queries
-
 
 class SymbolResolver:
     """
@@ -57,9 +55,12 @@ class SymbolResolver:
         if symbol_or_ric in self._cache:
             return self._cache[symbol_or_ric]
 
-        sql, params = Queries.get_instrument_id(symbol_or_ric)
         with self.conn.cursor() as cur:
-            cur.execute(sql, params)
+            cur.execute(
+                "SELECT id FROM instruments WHERE symbol = %s OR lseg_ric = %s "
+                "ORDER BY (symbol = %s) DESC, id LIMIT 1",
+                [symbol_or_ric] * 3,
+            )
             result = cur.fetchone()
 
         if not result:
@@ -88,25 +89,6 @@ class SymbolResolver:
             if symbol not in self._cache:
                 raise StorageError(f"Unknown symbol/RIC: {symbol}")
         return {symbol: self._cache[symbol] for symbol in symbols}
-
-    def try_resolve(self, symbol_or_ric: str) -> int | None:
-        """
-        Try to resolve symbol, returning None if not found.
-
-        Args:
-            symbol_or_ric: Internal symbol or LSEG RIC.
-
-        Returns:
-            Instrument ID or None if not found.
-        """
-        try:
-            return self.resolve(symbol_or_ric)
-        except StorageError:
-            return None
-
-    def clear_cache(self) -> None:
-        """Clear the resolution cache."""
-        self._cache.clear()
 
     def preload(self, symbols: list[str] | None = None) -> int:
         """

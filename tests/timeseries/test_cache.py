@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import date
+from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
@@ -13,6 +15,7 @@ from lseg_toolkit.timeseries.cache import (
     FetchStatus,
     InstrumentNotFoundError,
 )
+from lseg_toolkit.timeseries.enums import Granularity
 
 
 @pytest.fixture
@@ -576,10 +579,9 @@ def test_auto_registration_and_fetch_use_canonical_ric(
 def test_eurex_historical_schedule_resolved_once(cache, monkeypatch):
     from unittest.mock import Mock
 
-    import lseg_toolkit.timeseries.cache as module
-    from lseg_toolkit.timeseries.calendars import resolve_exchange_alias
+    from lseg_toolkit.timeseries import calendars as module
 
-    assert resolve_exchange_alias("EUREX") == "XEUR"
+    assert module.resolve_exchange_alias("EUREX") == "XEUR"
     _mock_cache_storage(monkeypatch, pd.DataFrame())
     cache.config.exchange_calendars["FGBL"] = "EUREX"
     schedule = Mock(wraps=module.sessions_in_range)
@@ -1034,3 +1036,33 @@ def test_mixed_batch_separates_ff_ranks_and_clamps_hourly_history():
         assert call.kwargs["raise_on_none"]
         assert call.kwargs["start"] == "2025-12-01T00:00:00Z"
         assert call.kwargs["end"] == "2025-12-01T23:59:59Z"
+
+
+@pytest.mark.parametrize("interval", list(Granularity))
+def test_single_history_requests_entire_utc_day_and_excludes_neighbors(
+    monkeypatch, interval
+):
+    from lseg_toolkit.timeseries.cache import fetch_single_history
+    from lseg_toolkit.timeseries.client import LSEGDataClient
+
+    day = date(2025, 12, 1)
+    client = LSEGDataClient()
+    monkeypatch.setattr(client, "_ensure_session", lambda: None)
+    monkeypatch.setattr(client, "_rate_limit", lambda: None)
+    calendar = interval in (Granularity.DAILY, Granularity.WEEKLY, Granularity.MONTHLY)
+    index = (
+        pd.date_range("2025-11-30", periods=3)
+        if calendar
+        else pd.date_range("2025-11-30 23:00", periods=26, freq="h")
+    )
+    sdk = MagicMock(return_value=pd.DataFrame({"BID": 1.0}, index=index))
+    monkeypatch.setattr("lseg_toolkit.timeseries.client.rd.get_history", sdk)
+    result = fetch_single_history(client, "EUR=", day, day, interval)
+    sdk.assert_called_once_with(
+        universe=["EUR="],
+        fields=None,
+        interval=interval.value,
+        start="2025-11-30" if calendar else "2025-12-01T00:00:00Z",
+        end="2025-12-01" if calendar else "2025-12-01T23:59:59Z",
+    )
+    assert result.index.equals(index[1:-1].tz_localize("UTC"))

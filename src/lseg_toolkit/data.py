@@ -4,15 +4,9 @@ Data processing utilities for LSEG financial data.
 Common transformations and calculations used across projects.
 """
 
-import logging
-from collections.abc import Sequence
-
-import numpy as np
 import pandas as pd
 
 from .exceptions import ConfigurationError
-
-logger = logging.getLogger(__name__)
 
 
 class DataProcessor:
@@ -23,7 +17,6 @@ class DataProcessor:
     - Data cleaning and validation
     - Common calculations (growth rates, averages)
     - Timezone conversions
-    - Data aggregation and grouping
     """
 
     @staticmethod
@@ -81,31 +74,3 @@ class DataProcessor:
             return utc.dt.tz_convert(target_tz)
         except (KeyError, TypeError, ValueError) as e:
             raise ConfigurationError(f"Invalid timezone '{target_tz}': {e}") from e
-
-    @staticmethod
-    def aggregate_by_sector(
-        df: pd.DataFrame,
-        sector_col: str = "sector",
-        value_cols: Sequence[str] | None = None,
-        agg_funcs: list[str] | None = None,
-    ) -> pd.DataFrame:
-        """
-        Aggregate data by sector.
-
-        Args:
-            df: Input DataFrame
-            sector_col: Name of sector column
-            value_cols: Columns to aggregate
-            agg_funcs: Aggregation functions (e.g., ['mean', 'median', 'count'])
-
-        Returns:
-            DataFrame with sector-level aggregations
-        """
-        if agg_funcs is None:
-            agg_funcs = ["mean", "median", "count"]
-
-        if value_cols is None:
-            value_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-
-        # pandas.DataFrame.agg accepts list[str] but mypy expects AggFuncType
-        return df.groupby(sector_col)[value_cols].agg(agg_funcs)  # type: ignore[arg-type]

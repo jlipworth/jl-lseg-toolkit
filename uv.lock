@@ -553,41 +553,12 @@ wheels = [
 ]
 
 [[package]]
-name = "fake-useragent"
-version = "2.2.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/41/43/948d10bf42735709edb5ae51e23297d034086f17fc7279fef385a7acb473/fake_useragent-2.2.0.tar.gz", hash = "sha256:4e6ab6571e40cc086d788523cf9e018f618d07f9050f822ff409a4dfe17c16b2", size = 158898, upload-time = "2025-04-14T15:32:19.238Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/51/37/b3ea9cd5558ff4cb51957caca2193981c6b0ff30bd0d2630ac62505d99d0/fake_useragent-2.2.0-py3-none-any.whl", hash = "sha256:67f35ca4d847b0d298187443aaf020413746e56acd985a611908c73dba2daa24", size = 161695, upload-time = "2025-04-14T15:32:17.732Z" },
-]
-
-[[package]]
 name = "fastjsonschema"
 version = "2.21.2"
 source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/20/b5/23b216d9d985a956623b6bd12d4086b60f0059b27799f23016af04a74ea1/fastjsonschema-2.21.2.tar.gz", hash = "sha256:b1eb43748041c880796cd077f1a07c3d94e93ae84bba5ed36800a33554ae05de", size = 374130, upload-time = "2025-08-14T18:49:36.666Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cb/a8/20d0723294217e47de6d9e2e40fd4a9d2f7c4b6ef974babd482a59743694/fastjsonschema-2.21.2-py3-none-any.whl", hash = "sha256:1c797122d0a86c5cace2e54bf4e819c36223b552017172f32c5c024a6b77e463", size = 24024, upload-time = "2025-08-14T18:49:34.776Z" },
-]
-
-[[package]]
-name = "fedtools"
-version = "0.0.7"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "beautifulsoup4" },
-    { name = "fake-useragent" },
-    { name = "numpy" },
-    { name = "pandas" },
-    { name = "python-dateutil" },
-    { name = "pytz" },
-    { name = "requests" },
-    { name = "six" },
-    { name = "soupsieve" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/3b/25/dec08164bb5d4e4323793b7af519b51a003d624a6a8e8636051330f6ab25/Fedtools-0.0.7.tar.gz", hash = "sha256:8df92e1629795075f2b665e44e05ff2eec00d19e16cd01c66e8e0cad42b9ed43", size = 6847, upload-time = "2022-07-05T19:51:16.499Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/90/33/1ae370b3b16f5dda84412b3847e6f40f213d47641df2e5a28199fe0baa66/Fedtools-0.0.7-py3-none-any.whl", hash = "sha256:c78475e0cfa0272bd0bef269505dece75c6dc1a82dc56c395c1658dc8b9103fe", size = 13333, upload-time = "2022-07-05T19:51:14.122Z" },
 ]
 
 [[package]]
@@ -789,7 +760,6 @@ source = { editable = "." }
 dependencies = [
     { name = "apscheduler" },
     { name = "exchange-calendars" },
-    { name = "fedtools" },
     { name = "httpx" },
     { name = "lseg-data" },
     { name = "numpy" },
@@ -799,7 +769,6 @@ dependencies = [
     { name = "pyarrow" },
     { name = "pydantic" },
     { name = "python-dateutil" },
-    { name = "pytreasurydirect" },
     { name = "pytz" },
     { name = "xlrd" },
     { name = "xlsxwriter" },
@@ -858,7 +827,6 @@ test = [
 requires-dist = [
     { name = "apscheduler", specifier = ">=3.10" },
     { name = "exchange-calendars", specifier = ">=4.13.2" },
-    { name = "fedtools", specifier = ">=0.0.7" },
     { name = "httpx", specifier = "<0.30" },
     { name = "lseg-data" },
     { name = "numpy", specifier = ">=1.24.0" },
@@ -868,7 +836,6 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=14.0.0" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "python-dateutil", specifier = ">=2.8.0" },
-    { name = "pytreasurydirect", specifier = ">=0.1.1" },
     { name = "pytz", specifier = ">=2024.1" },
     { name = "xlrd", specifier = ">=2.0.2" },
     { name = "xlsxwriter", specifier = ">=3.1.0" },
@@ -2223,15 +2190,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/29/bf/eca6a3d43db1dae70
 wheels = [
     { url = "https://files.pythonhosted.org/packages/51/e5/fecf13f06e5e5f67e8837d777d1bc43fac0ed2b77a676804df5c34744727/python_json_logger-4.0.0-py3-none-any.whl", hash = "sha256:af09c9daf6a813aa4cc7180395f50f2a9e5fa056034c9953aec92e381c5ba1e2", size = 15548, upload-time = "2025-10-06T04:15:17.553Z" },
 ]
-
-[[package]]
-name = "pytreasurydirect"
-version = "0.1.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "requests" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/c4/31/bee2ce904642ae1914cac2cf163635ce659093786a4b94a8449606e97ed7/PyTreasuryDirect-0.1.1.tar.gz", hash = "sha256:1cffd816b1fb2999cb1c0a8656941a77ba877df8570a4d629a8e0ca08298104c", size = 2576, upload-time = "2017-12-01T02:05:19.412Z" }
 
 [[package]]
 name = "pytz"

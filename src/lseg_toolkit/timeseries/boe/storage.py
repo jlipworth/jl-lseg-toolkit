@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import date
 
 from lseg_toolkit.timeseries._meetings import storage
 from lseg_toolkit.timeseries.boe.models import BoEMeeting
 
-logger = logging.getLogger(__name__)
 _TABLE = "boe_meetings"
 
 
@@ -27,12 +25,14 @@ def sync_boe_meetings(
 ) -> int:
     from lseg_toolkit.timeseries.boe.fetcher import fetch_boe_meetings
 
-    meetings = fetch_boe_meetings(
-        api_key=api_key, allow_missing_rate_history=allow_missing_rate_history
+    return storage.sync_meetings(
+        conn,
+        _TABLE,
+        lambda: fetch_boe_meetings(
+            api_key=api_key, allow_missing_rate_history=allow_missing_rate_history
+        ),
+        "BoE",
     )
-    count = upsert_boe_meetings(conn, meetings)
-    logger.info("Upserted %d BoE meetings", count)
-    return count
 
 
 def get_boe_meetings(

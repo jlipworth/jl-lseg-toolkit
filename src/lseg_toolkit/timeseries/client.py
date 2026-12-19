@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import wraps
+from itertools import batched
 from typing import TypeVar
 
 import lseg.data as rd
@@ -139,7 +140,6 @@ class LSEGDataClient:
     """
 
     config: ClientConfig = field(default_factory=ClientConfig)
-    _last_request_time: float = field(default=0.0, init=False, repr=False)
     _session: SessionManager | None = field(default=None, init=False, repr=False)
 
     @_serialized
@@ -150,7 +150,6 @@ class LSEGDataClient:
         if elapsed < self.config.rate_limit_delay:
             time.sleep(self.config.rate_limit_delay - elapsed)
         _last_request_time = time.monotonic()
-        self._last_request_time = _last_request_time
 
     @_serialized
     def _request(self, fetch: Callable[[], T]) -> T:
@@ -422,10 +421,10 @@ class LSEGDataClient:
         batch_size = self.config.max_rics_per_request
         all_results: list[pd.DataFrame] = []
 
-        for i in range(0, len(rics), batch_size):
-            batch = rics[i : i + batch_size]
+        for number, chunk in enumerate(batched(rics, batch_size), 1):
+            batch = list(chunk)
             logger.info(
-                f"Fetching batch {i // batch_size + 1}/{(len(rics) + batch_size - 1) // batch_size}: "
+                f"Fetching batch {number}/{(len(rics) + batch_size - 1) // batch_size}: "
                 f"{len(batch)} RICs"
             )
 
@@ -519,10 +518,10 @@ class LSEGDataClient:
         batch_size = self.config.max_rics_per_request
         all_results: list[pd.DataFrame] = []
 
-        for i in range(0, len(rics), batch_size):
-            batch = rics[i : i + batch_size]
+        for number, chunk in enumerate(batched(rics, batch_size), 1):
+            batch = list(chunk)
             logger.info(
-                f"Fetching snapshot batch {i // batch_size + 1}/{(len(rics) + batch_size - 1) // batch_size}"
+                f"Fetching snapshot batch {number}/{(len(rics) + batch_size - 1) // batch_size}"
             )
 
             df = self.get_data(rics=batch, fields=fields)

@@ -6,7 +6,9 @@ from datetime import date
 from .constants import FUTURES_MONTH_CODES, FUTURES_MONTH_TO_INT
 
 CONTINUOUS_RIC_PATTERN = re.compile(r"^[A-Za-z0-9]+c[1-9]\d*$")
-DELIVERY_PATTERN = re.compile(rf".+?([{FUTURES_MONTH_CODES}])(\d{{1,2}})(?:\^(\d))?")
+DELIVERY_PATTERN = re.compile(
+    rf"(.+?)([{FUTURES_MONTH_CODES}])(\d{{1,2}}|\d{{4}})(?:\^(\d))?"
+)
 
 
 def delivery_month(
@@ -16,7 +18,9 @@ def delivery_month(
     match = DELIVERY_PATTERN.fullmatch(ric)
     if not match:
         return None
-    code, digits, decade = match.groups()
+    _, code, digits, decade = match.groups()
+    if len(digits) == 4:
+        return int(digits), FUTURES_MONTH_TO_INT[code]
     reference = reference_year or date.today().year
     if len(digits) == 1 and decade is not None:
         digits = decade + digits
@@ -30,9 +34,13 @@ def month_code(year: int, month: int) -> tuple[str, str]:
     return FUTURES_MONTH_CODES[month - 1], f"{year % 100:02d}"
 
 
-def delivery_ric(root: str, year: int, month: int) -> str:
+def delivery_ric(root: str, year: int, month: int, *, as_of: date | None = None) -> str:
+    """Append the archive suffix only for delivery months before an explicit as-of date."""
     code, suffix = month_code(year, month)
-    return f"{root}{code}{suffix}"
+    ric = f"{root}{code}{suffix}"
+    if as_of is not None and (year, month) < (as_of.year, as_of.month):
+        ric += f"^{year // 10 % 10}"
+    return ric
 
 
 def validate_ff_rank(rank: int) -> int:

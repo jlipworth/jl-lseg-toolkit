@@ -1,6 +1,11 @@
 """Tests for earnings configuration."""
 
+from datetime import datetime
+
+import pytest
+
 from lseg_toolkit.earnings.config import EarningsConfig
+from lseg_toolkit.exceptions import ConfigurationError
 
 
 class TestEarningsConfig:
@@ -37,3 +42,18 @@ class TestEarningsConfig:
         result = config.to_dict()
         assert "Index" in result
         assert result["Index"] == "SPX"
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"min_market_cap": float("nan")},
+            {"max_market_cap": float("inf")},
+            {"min_market_cap": 0},
+            {"min_market_cap": 10, "max_market_cap": 10},
+            {"start_date": datetime(2020, 1, 2), "end_date": datetime(2020, 1, 1)},
+            {"timezone": "Not/Real"},
+        ],
+    )
+    def test_invalid_config(self, options):
+        with pytest.raises(ConfigurationError):
+            EarningsConfig(**options)

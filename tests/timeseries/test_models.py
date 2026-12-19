@@ -1,6 +1,6 @@
 """Tests for timeseries models and config."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -28,6 +28,9 @@ class TestTimeSeriesConfig:
     def test_default_config(self):
         """Test default configuration."""
         config = TimeSeriesConfig()
+        today = date.today()
+        assert abs((config.start_date - (today - timedelta(days=365))).days) <= 7
+        assert abs((config.end_date - today).days) <= 1
         assert config.symbols == []
         assert config.asset_class is None
         assert config.granularity == Granularity.DAILY
@@ -100,39 +103,29 @@ class TestTimeSeriesConfig:
         assert d["end_date"] == "2024-12-31"
 
 
-class TestEnums:
-    """Tests for enums."""
-
-    def test_asset_class_values(self):
-        """Test asset class enum values."""
-        assert AssetClass.BOND_FUTURES.value == "bond_futures"
-        assert AssetClass.FX_SPOT.value == "fx_spot"
-        assert AssetClass.OIS.value == "ois"
-
-    def test_granularity_values(self):
-        """Test granularity enum values."""
-        assert Granularity.DAILY.value == "daily"
-        assert Granularity.HOURLY.value == "hourly"
-        assert Granularity.MINUTE_1.value == "1min"
-
-    def test_continuous_type_values(self):
-        """Test continuous type enum values."""
-        assert ContinuousType.DISCRETE.value == "discrete"
-        assert ContinuousType.UNADJUSTED.value == "unadjusted"
-        assert ContinuousType.RATIO_ADJUSTED.value == "ratio_adjusted"
-
-    def test_roll_method_values(self):
-        """Test roll method enum values."""
-        assert RollMethod.VOLUME_SWITCH.value == "volume_switch"
-        assert RollMethod.FIRST_NOTICE.value == "first_notice"
-        assert RollMethod.FIXED_DAYS.value == "fixed_days"
-
-    def test_futures_month_values(self):
-        """Test futures month enum values."""
-        assert FuturesMonth.H.value == "H"  # March
-        assert FuturesMonth.M.value == "M"  # June
-        assert FuturesMonth.U.value == "U"  # September
-        assert FuturesMonth.Z.value == "Z"  # December
+@pytest.mark.parametrize(
+    "member, value",
+    [
+        (AssetClass.BOND_FUTURES, "bond_futures"),
+        (AssetClass.FX_SPOT, "fx_spot"),
+        (AssetClass.OIS, "ois"),
+        (Granularity.DAILY, "daily"),
+        (Granularity.HOURLY, "hourly"),
+        (Granularity.MINUTE_1, "1min"),
+        (ContinuousType.DISCRETE, "discrete"),
+        (ContinuousType.UNADJUSTED, "unadjusted"),
+        (ContinuousType.RATIO_ADJUSTED, "ratio_adjusted"),
+        (RollMethod.VOLUME_SWITCH, "volume_switch"),
+        (RollMethod.FIRST_NOTICE, "first_notice"),
+        (RollMethod.FIXED_DAYS, "fixed_days"),
+        (FuturesMonth.H, "H"),
+        (FuturesMonth.M, "M"),
+        (FuturesMonth.U, "U"),
+        (FuturesMonth.Z, "Z"),
+    ],
+)
+def test_enum_serialization(member, value):
+    assert member.value == value
 
 
 class TestInstrumentModels:

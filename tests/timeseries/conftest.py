@@ -1,0 +1,151 @@
+"""Shared offline doubles and opt-in disposable PostgreSQL fixtures."""
+
+from contextlib import contextmanager
+from unittest.mock import MagicMock
+
+import httpx
+import pandas as pd
+import pytest
+
+from lseg_toolkit.timeseries.enums import AssetClass, DataShape
+from lseg_toolkit.timeseries.prediction_markets.models import Market
+from lseg_toolkit.timeseries.scheduler.models import InstrumentSpec
+
+
+def make_mock_conn(*, fetchone=None, fetchall=None, rowcount=0):
+    """Return a connection and the cursor used by its context manager."""
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = fetchone
+    cursor.fetchall.return_value = [] if fetchall is None else fetchall
+    cursor.rowcount = rowcount
+    return conn, cursor
+
+
+@pytest.fixture
+def mock_db():
+    return make_mock_conn()
+
+
+def mock_json_response(payload, status_code=200):
+    return httpx.Response(
+        status_code,
+        json=payload,
+        request=httpx.Request("GET", "https://example.invalid"),
+    )
+
+
+def make_ohlcv(index, *, price, volume, **overrides):
+    """Build daily bars with a one-point spread on each side of the open."""
+    opening = pd.Series(price, index=index)
+    return pd.DataFrame(
+        {
+            "open": opening,
+            "high": opening + 1,
+            "low": opening - 1,
+            "close": opening,
+            "volume": volume,
+            **overrides,
+        },
+        index=index,
+    )
+
+
+def make_market(**overrides):
+    return Market(
+        **{
+            "platform_id": 1,
+            "market_ticker": "TEST",
+            "platform_market_id": "test",
+            "title": "Test",
+            **overrides,
+        }
+    )
+
+
+@pytest.fixture
+def fx_spec():
+    return InstrumentSpec("EURUSD", "EUR=", AssetClass.FX_SPOT, DataShape.QUOTE)
+
+
+@pytest.fixture
+def treasury_spec():
+    return InstrumentSpec("ZN", "TYc1", AssetClass.BOND_FUTURES, DataShape.OHLCV)
+
+
+def _job_row(**overrides):
+    return {
+        "id": 1,
+        "name": "daily",
+        "enabled": True,
+        "schedule_cron": "0 18 * * mon-fri",
+        "instrument_group": "benchmark_fixings",
+        "granularity": "daily",
+        "lookback_days": 5,
+        "max_chunk_days": 30,
+        **overrides,
+    }
+
+
+def tracking_transaction(conn):
+    """Record transaction boundaries alongside caller events and reject nesting."""
+    events = []
+    active = False
+
+    @contextmanager
+    def transaction():
+        nonlocal active
+        assert not active
+        active = True
+        events.append("begin")
+        try:
+            yield
+        except Exception:
+            events.append("rollback")
+            raise
+        else:
+            events.append("commit")
+        finally:
+            active = False
+
+    conn.transaction = transaction
+    return events
+
+
+@pytest.fixture
+def postgres_dsn():
+    """One isolated database per test, even for callers that commit."""
+    import psycopg
+    from testcontainers.postgres import PostgresContainer
+
+    from lseg_toolkit.timeseries.storage.connection import close_pool
+    from lseg_toolkit.timeseries.storage.pg_schema import SCHEMA_SQL
+
+    # Explicit values prevent testcontainers inheriting POSTGRES_* secrets.
+    with PostgresContainer(
+        "postgres:16-alpine",
+        username="scheduler_test",
+        password="scheduler_test",
+        dbname="scheduler_test",
+        driver=None,
+    ) as postgres:
+        dsn = postgres.get_connection_url()
+        with psycopg.connect(dsn) as conn:
+            conn.execute(
+                SCHEMA_SQL.replace(
+                    "CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;", ""
+                )
+            )
+        try:
+            yield dsn
+        finally:
+            close_pool()
+
+
+@pytest.fixture
+def db_conn(postgres_dsn):
+    import psycopg
+    from psycopg.rows import dict_row
+
+    with psycopg.connect(postgres_dsn, row_factory=dict_row) as conn:
+        yield conn

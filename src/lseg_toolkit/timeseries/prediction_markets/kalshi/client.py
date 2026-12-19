@@ -8,13 +8,11 @@ from datetime import datetime
 import httpx
 
 from .._http import HTTPTransport, cursor_rows, validate_limits
+from .._normalize import parse_utc_timestamp
 
 logger = logging.getLogger(__name__)
 
 KALSHI_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
-DEFAULT_TIMEOUT = 30.0
-MAX_RETRIES = 3  # Number of retries after initial attempt (4 total attempts max)
-THROTTLE_INTERVAL = 0.06  # ~16 req/sec, under the 20/sec limit
 
 _STATUS_ALIASES = {
     "active": "open",
@@ -41,11 +39,8 @@ class KalshiClient(HTTPTransport):
     ) -> None:
         super().__init__(
             http_client=http_client,
-            sleep=sleep or time.sleep,
-            clock=clock or time.monotonic,
-            timeout=DEFAULT_TIMEOUT,
-            interval=THROTTLE_INTERVAL,
-            retries=MAX_RETRIES,
+            sleep=sleep,
+            clock=clock,
         )
         self.base_url = base_url
 
@@ -150,7 +145,4 @@ class KalshiClient(HTTPTransport):
         trades = self.get_trades(market_ticker=market_ticker, limit=1)
         if not trades:
             return None
-        created_time = trades[0].get("created_time")
-        if not created_time:
-            return None
-        return datetime.fromisoformat(created_time.replace("Z", "+00:00"))
+        return parse_utc_timestamp(trades[0].get("created_time"))

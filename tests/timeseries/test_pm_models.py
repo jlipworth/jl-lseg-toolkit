@@ -9,6 +9,8 @@ from lseg_toolkit.timeseries.prediction_markets.models import (
     Series,
 )
 
+from .conftest import make_market
+
 
 class TestPlatformModel:
     """Tests for Platform model."""
@@ -50,11 +52,6 @@ class TestSeriesModel:
         assert s.series_ticker == "KXFED"
         assert s.category == "economics"
 
-    def test_series_default_category(self):
-        """Default category should be 'economics'."""
-        s = Series(platform_id=1, series_ticker="TEST", title="Test")
-        assert s.category == "economics"
-
 
 class TestMarketModel:
     """Tests for Market model."""
@@ -74,14 +71,9 @@ class TestMarketModel:
         assert m.strike_value == 4.50
         assert m.fomc_meeting_id is None
 
-    def test_market_nullable_fields(self):
-        """Optional fields should default to None."""
-        m = Market(
-            platform_id=1,
-            market_ticker="TEST",
-            platform_market_id="test-id",
-            title="Test",
-        )
+    def test_market_defaults(self):
+        """A partial market starts active with no enrichment."""
+        m = make_market(platform_market_id="test-id")
         assert m.series_id is None
         assert m.event_ticker is None
         assert m.condition_id is None
@@ -99,15 +91,6 @@ class TestMarketModel:
         assert m.volume is None
         assert m.open_interest is None
         assert m.fomc_meeting_id is None
-
-    def test_market_default_status(self):
-        """Default status should be 'active'."""
-        m = Market(
-            platform_id=1,
-            market_ticker="TEST",
-            platform_market_id="test-id",
-            title="Test",
-        )
         assert m.status == "active"
 
     def test_market_supports_polymarket_identity_fields(self):

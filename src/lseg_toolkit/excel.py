@@ -17,7 +17,14 @@ from typing import Any
 import pandas as pd
 import xlsxwriter
 
-from .constants import EXCEL_MAX_SHEET_NAME_LENGTH, MARKET_CAP_DIVISOR_MILLIONS
+from .constants import (
+    EXCEL_DECIMAL_PLACES,
+    EXCEL_DEFAULT_FONT,
+    EXCEL_DEFAULT_FONT_SIZE,
+    EXCEL_MAX_SHEET_NAME_LENGTH,
+    MARKET_CAP_DIVISOR_MILLIONS,
+)
+from .shared.statistics import normalize_sector_series
 
 MILLIONS = MARKET_CAP_DIVISOR_MILLIONS
 MAIN_METRICS = (
@@ -101,9 +108,9 @@ class ExcelExporter:
     - Number formatting for financial data
     """
 
-    DEFAULT_FONT = "Book Antiqua"
-    DEFAULT_FONT_SIZE = 10
-    DECIMAL_PLACES = 2
+    DEFAULT_FONT = EXCEL_DEFAULT_FONT
+    DEFAULT_FONT_SIZE = EXCEL_DEFAULT_FONT_SIZE
+    DECIMAL_PLACES = EXCEL_DECIMAL_PLACES
 
     def __init__(self, output_path: Path):
         """
@@ -252,8 +259,6 @@ class ExcelExporter:
         currency = self.get_standard_format(num_format="$#,##0.00")
         integer = self.get_standard_format(num_format="0")
         for key, raw in statistics.items():
-            if key.startswith("  "):
-                continue
             sheet.write_string(row, 0, key, cell)
             value = _cell(raw)
             fmt = cell
@@ -324,11 +329,7 @@ class ExcelExporter:
         if df.empty:
             return
         groups = (
-            df[sector_col]
-            .astype("string")
-            .str.strip()
-            .replace("", "Unknown")
-            .fillna("Unknown")
+            normalize_sector_series(df[sector_col])
             if sector_col in df
             else pd.Series("Unknown", index=df.index)
         )

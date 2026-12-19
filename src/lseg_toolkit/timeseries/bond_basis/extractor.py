@@ -10,28 +10,26 @@ Extracts prerequisite data for bond basis analysis:
 
 from __future__ import annotations
 
-import inspect
 import logging
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from lseg_toolkit.timeseries._contracts import delivery_ric
 from lseg_toolkit.timeseries.client import LSEGDataClient
-
-if TYPE_CHECKING:
-    from typing import Any
-
-    import psycopg
-
 from lseg_toolkit.timeseries.constants import (
     FUTURES_MONTH_TO_INT,
     QUARTERLY_MONTH_CODES,
     USD_REPO_RICS,
 )
-from lseg_toolkit.timeseries.fetch import _fetch_raw_histories
+from lseg_toolkit.timeseries.fetch import _call_get_history, _fetch_raw_histories
+
+if TYPE_CHECKING:
+    from typing import Any
+
+    import psycopg
 
 logger = logging.getLogger(__name__)
 
@@ -109,20 +107,16 @@ class BondBasisExtractor:
         end: date,
         interval: str = "daily",
     ) -> pd.DataFrame:
-        kwargs: dict[str, Any] = {
-            "fields": fields,
-            "start": start.isoformat(),
-            "end": end.isoformat(),
-            "interval": interval,
-        }
-        if isinstance(ric, list) and len(ric) > 1:
-            with suppress(TypeError, ValueError):
-                if (
-                    "raise_on_none"
-                    in inspect.signature(self.client.get_history).parameters
-                ):
-                    kwargs["raise_on_none"] = True
-        frame = self.client.get_history(ric, **kwargs)
+        frame = _call_get_history(
+            self.client,
+            rics=ric,
+            fields=fields,
+            start=start.isoformat(),
+            end=end.isoformat(),
+            interval=interval,
+            raise_on_none=isinstance(ric, list) and len(ric) > 1,
+            positional_ric=True,
+        )
         return frame if frame is not None else pd.DataFrame()
 
     def get_continuous_futures_history(
@@ -168,10 +162,7 @@ class BondBasisExtractor:
 
         Archived contracts retain two year digits, e.g. TYZ25^2.
         """
-        today = date.today()
-        ric = f"{root}{month_code}{year % 100:02d}"
-        if (year, MONTH_CODE_MAP[month_code]) < (today.year, today.month):
-            ric += f"^{year // 10 % 10}"
+        ric = delivery_ric(root, year, MONTH_CODE_MAP[month_code], as_of=date.today())
         return self._history(
             ric,
             ["OPEN_PRC", "HIGH_1", "LOW_1", "SETTLE", "ACVOL_1", "OPINT_1"],

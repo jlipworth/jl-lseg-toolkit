@@ -23,6 +23,7 @@ Example:
 
 from lseg_toolkit.exceptions import InstrumentNotFoundError
 from lseg_toolkit.timeseries import storage
+from lseg_toolkit.timeseries._registry import InstrumentRegistry, get_registry
 from lseg_toolkit.timeseries.cache import (
     CacheConfig,
     CacheError,
@@ -30,9 +31,7 @@ from lseg_toolkit.timeseries.cache import (
     DateGap,
     FetchResult,
     FetchStatus,
-    InstrumentRegistry,
     detect_gaps,
-    get_registry,
 )
 from lseg_toolkit.timeseries.client import ClientConfig, LSEGDataClient, get_client
 from lseg_toolkit.timeseries.config import TimeSeriesConfig

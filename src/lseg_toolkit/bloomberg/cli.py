@@ -6,12 +6,11 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from lseg_toolkit.bloomberg.connection import BloombergError
-from lseg_toolkit.bloomberg.export import export_csv
 from lseg_toolkit.bloomberg.fx_atm_vol import (
     DEFAULT_PAIRS,
     DEFAULT_TENORS,
@@ -20,6 +19,7 @@ from lseg_toolkit.bloomberg.fx_atm_vol import (
 )
 from lseg_toolkit.bloomberg.jgb import extract_jgb_historical, extract_jgb_snapshot
 from lseg_toolkit.exceptions import ConfigurationError
+from lseg_toolkit.shared.cli import parse_date as parse_datetime
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -27,20 +27,18 @@ if TYPE_CHECKING:
     import pandas as pd
 
 
-def parse_date(value: str):
-    """Parse YYYY-MM-DD dates for CLI use."""
-    try:
-        return datetime.strptime(value, "%Y-%m-%d").date()
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"Invalid date format: {value}. Use YYYY-MM-DD"
-        ) from exc
+def parse_date(value: str) -> date:
+    return parse_datetime(value).date()
+
+
+def _historical(args: argparse.Namespace) -> bool:
+    if args.historical and args.start_date is None:
+        raise SystemExit("--start-date is required with --historical")
+    return args.historical
 
 
 def cmd_jgb(args: argparse.Namespace) -> int:
-    if args.historical:
-        if args.start_date is None:
-            raise SystemExit("--start-date is required with --historical")
+    if _historical(args):
         df = extract_jgb_historical(
             start_date=args.start_date,
             end_date=args.end_date,
@@ -53,9 +51,7 @@ def cmd_jgb(args: argparse.Namespace) -> int:
 
 
 def cmd_fx_atm_vol(args: argparse.Namespace) -> int:
-    if args.historical:
-        if args.start_date is None:
-            raise SystemExit("--start-date is required with --historical")
+    if _historical(args):
         df = extract_fx_atm_vol_historical(
             start_date=args.start_date,
             end_date=args.end_date,
@@ -84,8 +80,9 @@ def _output(df: pd.DataFrame, output: Path | None) -> int:
     if df.empty:
         print("No data returned")
     elif output:
-        path = export_csv(df, output)
-        print(f"Saved to {path}")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(output, index=False)
+        print(f"Saved to {output}")
     else:
         print(df.to_string(index=False))
     return 1 if errors else 0

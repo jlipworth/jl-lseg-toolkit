@@ -16,7 +16,6 @@ from typing import Any
 import lseg.data as rd
 import pandas as pd
 
-from ..client import LsegEquityClient
 from ..client._calculations import (
     ESTIMATE_FIELDS,
     NUMERIC_FIELDS,
@@ -28,39 +27,26 @@ from ..client.constituents import filter_universe
 from ..client.financial import NTM_FIELDS, SNAPSHOT_FIELDS
 from ..constants import MARKET_CAP_DIVISOR_MILLIONS
 from ..excel import ExcelExporter
-from ..exceptions import ConfigurationError, DataRetrievalError, DataValidationError
+from ..exceptions import DataRetrievalError, DataValidationError
 from ..shared import calculate_sector_breakdown, calculate_summary_statistics
+from ..shared.pipeline import ReportPipeline
 from .config import EquityScreenerConfig
 
 logger = logging.getLogger(__name__)
 
 
-class EquityScreenerPipeline:
+class EquityScreenerPipeline(ReportPipeline[EquityScreenerConfig]):
     """
     Main pipeline for equity screening workflow.
 
     Orchestrates screening, data fetching, processing, and export.
     """
 
-    def __init__(
-        self, config: EquityScreenerConfig, client: LsegEquityClient | None = None
-    ):
-        """
-        Initialize pipeline with configuration.
-
-        Args:
-            config: EquityScreenerConfig with screening parameters
-        """
-        self.config = config
-        self._owns_client = client is None
-        self.client = LsegEquityClient(auto_open=False) if client is None else client
-
-    def run(self) -> Path:
-        """Own a session only for the duration of a self-managed run."""
-        if self._owns_client:
-            with self.client:
-                return self._run()
-        return self._run()
+    @property
+    def _screen_date(self) -> str:
+        """The config resolves an omitted date to today's date during initialization."""
+        assert self.config.screen_date is not None
+        return self.config.screen_date
 
     def _run(self) -> Path:
         """
@@ -130,30 +116,15 @@ class EquityScreenerPipeline:
         Returns:
             List of RICs (ticker symbols)
         """
-        # If index is specified, use index constituents
         if self.config.index is not None:
-            return self._get_index_constituents()
+            return self.client.get_index_constituents(
+                index=self.config.index,
+                min_market_cap=self.config.min_mkt_cap,
+                max_market_cap=self.config.max_mkt_cap,
+                country=self.config.country,
+                as_of_date=self._screen_date,
+            )
 
-        # Otherwise, use country-based screening
-        return self._get_country_based_universe()
-
-    def _get_index_constituents(self) -> list[str]:
-        """
-        Get index constituents, optionally filtered by market cap.
-
-        Returns:
-            List of RICs from index
-        """
-        assert self.config.index is not None
-        return self.client.get_index_constituents(
-            index=self.config.index,
-            min_market_cap=self.config.min_mkt_cap,
-            max_market_cap=self.config.max_mkt_cap,
-            country=self.config.country,
-            as_of_date=self.config.screen_date,
-        )
-
-    def _get_country_based_universe(self) -> list[str]:
         # Discovery.Screener expands to RICs only. Request the filter values
         # at the screen date instead of embedding current values in SCREEN.
         return filter_universe(
@@ -161,7 +132,7 @@ class EquityScreenerPipeline:
             self.config.min_mkt_cap,
             self.config.max_mkt_cap,
             country=self.config.country,
-            as_of_date=self.config.screen_date,
+            as_of_date=self._screen_date,
         )
 
     def _fetch_financial_data(self, rics: list[str]) -> pd.DataFrame:
@@ -185,7 +156,7 @@ class EquityScreenerPipeline:
             df = rd.get_data(
                 universe=rics,
                 fields=fields,
-                parameters=snapshot_parameters(self.config.screen_date),
+                parameters=snapshot_parameters(self._screen_date),
             )
 
             if df is None or df.empty:
@@ -220,7 +191,7 @@ class EquityScreenerPipeline:
             data = rd.get_data(
                 universe=rics,
                 fields=["TR.PFAnnDate"],
-                parameters={"EDate": self.config.screen_date},
+                parameters={"EDate": self._screen_date},
             )
             if data is None or data.empty:
                 return empty
@@ -234,8 +205,7 @@ class EquityScreenerPipeline:
                 .dt.tz_localize(None)
                 .dt.normalize()
             )
-            if self.config.screen_date is not None:
-                dates = dates.where(dates <= pd.Timestamp(self.config.screen_date))
+            dates = dates.where(dates <= pd.Timestamp(self._screen_date))
             return (
                 dates.groupby(data["Instrument"], sort=False)
                 .max()
@@ -330,11 +300,7 @@ class EquityScreenerPipeline:
         output_dir.mkdir(exist_ok=True)
 
         # Use a single YYYYMMDD date stamp in the filename.
-        if self.config.screen_date is None:
-            raise ConfigurationError(
-                "screen_date must be set (should be set in __post_init__)"
-            )
-        date_str = self.config.screen_date.replace("-", "")
+        date_str = self._screen_date.replace("-", "")
         filename = f"equity_screener_{date_str}.xlsx"
         output_path = output_dir / filename
 

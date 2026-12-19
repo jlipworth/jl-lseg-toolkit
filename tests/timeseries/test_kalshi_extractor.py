@@ -14,21 +14,12 @@ from lseg_toolkit.timeseries.prediction_markets.kalshi.extractor import (
     parse_market,
 )
 
+from .conftest import make_mock_conn
 
-class TestSeriesTickers:
-    """Verify configured series."""
 
-    def test_has_three_series(self):
-        assert len(SERIES_TICKERS) == 3
-
-    def test_includes_kxfed(self):
-        assert "KXFED" in SERIES_TICKERS
-
-    def test_includes_kxfeddecision(self):
-        assert "KXFEDDECISION" in SERIES_TICKERS
-
-    def test_includes_kxratecutcount(self):
-        assert "KXRATECUTCOUNT" in SERIES_TICKERS
+def test_series_tickers():
+    assert len(SERIES_TICKERS) == 3
+    assert set(SERIES_TICKERS) == {"KXFED", "KXFEDDECISION", "KXRATECUTCOUNT"}
 
 
 class TestParseMarket:
@@ -138,24 +129,16 @@ class TestLinkFOMCMeeting:
 
     def test_links_by_close_time_date(self):
         """Should match close_time date to fomc_meetings.meeting_date."""
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = {"id": 10}
+        mock_conn, _ = make_mock_conn(fetchone={"id": 10})
 
         close_time = datetime(2026, 1, 29, 18, 55, 0, tzinfo=UTC)
         meeting_id = link_fomc_meeting(mock_conn, close_time)
 
         assert meeting_id == 10
 
-    def test_returns_none_when_no_match(self):
+    def test_returns_none_when_no_match(self, mock_db):
         """Should return None for non-FOMC dates (e.g., Dec 31)."""
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = None
+        mock_conn, _ = mock_db
 
         close_time = datetime(2026, 12, 31, 23, 59, 0, tzinfo=UTC)
         meeting_id = link_fomc_meeting(mock_conn, close_time)
@@ -206,11 +189,8 @@ class TestFetchCandlesticksForMarkets:
 class TestFilterMarketsMissingCandlesticks:
     """Tests for resumable backfill filtering."""
 
-    def test_filters_out_markets_with_existing_candles(self):
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+    def test_filters_out_markets_with_existing_candles(self, mock_db):
+        mock_conn, mock_cursor = mock_db
         mock_cursor.fetchall.return_value = [
             {"market_id": 2, "latest_ts": datetime(2025, 1, 1, tzinfo=UTC)}
         ]
@@ -234,11 +214,7 @@ class TestBackfill:
     @patch("lseg_toolkit.timeseries.prediction_markets.kalshi.extractor.KalshiClient")
     def test_backfill_seeds_platform(self, mock_client_cls, mock_sync_fomc):
         """Backfill should seed the Kalshi platform first."""
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = {"id": 1}
+        mock_conn, mock_cursor = make_mock_conn(fetchone={"id": 1})
 
         mock_client = MagicMock()
         mock_client.list_markets.return_value = []
@@ -263,11 +239,7 @@ class TestDailyRefresh:
         self, mock_client_cls, mock_sync_fomc
     ):
         """Daily refresh should fetch active (not settled) markets."""
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = {"id": 1}
+        mock_conn, _ = make_mock_conn(fetchone={"id": 1})
 
         mock_client = MagicMock()
         mock_client.list_markets.return_value = []
@@ -288,11 +260,7 @@ class TestDailyRefresh:
     def test_daily_refresh_populates_last_trade_time(
         self, mock_client_cls, mock_sync_fomc, mock_upsert_markets
     ):
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-        mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = {"id": 1}
+        mock_conn, _ = make_mock_conn(fetchone={"id": 1})
 
         mock_client = MagicMock()
         mock_client.list_markets.return_value = [
@@ -356,12 +324,11 @@ def test_candle_connection_follows_caller_dsn():
         connect.assert_called_once_with(dsn=conn.info.dsn)
 
 
-def test_incremental_sync_reconciles_settlement_and_reports_write_failure():
+def test_incremental_sync_reconciles_settlement_and_reports_write_failure(mock_db):
     from lseg_toolkit.timeseries.prediction_markets.kalshi import extractor
 
-    conn = MagicMock()
+    conn, cursor = mock_db
     latest = datetime(2025, 1, 1, tzinfo=UTC)
-    cursor = conn.cursor.return_value.__enter__.return_value
     cursor.fetchone.return_value = {"id": 1}
     cursor.fetchall.side_effect = [
         [{"market_ticker": "CLOSED", "id": 2}],
@@ -470,9 +437,8 @@ def test_delayed_final_candle_keeps_settlement_eligible_for_retry():
 def test_traded_finalization_without_trade_time_or_candles_defers_settlement():
     from lseg_toolkit.timeseries.prediction_markets.kalshi import extractor
 
-    conn, writer = MagicMock(), MagicMock()
-    cursor = conn.cursor.return_value.__enter__.return_value
-    cursor.fetchone.return_value = {"id": 1}
+    conn, cursor = make_mock_conn(fetchone={"id": 1})
+    writer = MagicMock()
     cursor.fetchall.side_effect = [[{"market_ticker": "LAG", "id": 1}], []]
     with (
         patch.object(extractor, "SERIES_TICKERS", ["FED"]),
@@ -498,3 +464,57 @@ def test_traded_finalization_without_trade_time_or_candles_defers_settlement():
     client.get_candlesticks.assert_called_once()
     save.assert_not_called()
     writer.assert_not_called()
+
+
+def test_parse_market_compact_iso_date_and_tz_offset_fomc_linkage():
+    from datetime import date
+
+    from lseg_toolkit.timeseries.prediction_markets.kalshi import extractor
+
+    market = parse_market(
+        {
+            "ticker": "KXFEDDECISION-25JAN",
+            "open_time": "20250129",
+            "close_time": "2025-01-29T23:00:00-05:00",
+            "status": "open",
+        },
+        platform_id=1,
+        series_id=10,
+    )
+    assert market.open_time is not None
+    assert market.open_time.date() == date(2025, 1, 29)
+    assert market.close_time is not None
+    assert market.close_time.date() == date(2025, 1, 29)
+
+    conn, cursor = make_mock_conn(fetchone={"id": 10})
+    cursor.fetchall.side_effect = [[], []]
+    captured = []
+
+    def capture_upsert(_conn, markets):
+        captured.extend(markets)
+        return {m.market_ticker: 1 for m in markets}
+
+    with (
+        patch.object(extractor, "SERIES_TICKERS", ["KXFEDDECISION"]),
+        patch.object(extractor, "sync_fomc_meetings"),
+        patch.object(
+            extractor,
+            "get_fomc_meetings",
+            return_value=[{"meeting_date": date(2025, 1, 29), "id": 77}],
+        ),
+        patch.object(extractor, "KalshiClient") as cls,
+        patch.object(extractor, "upsert_markets", side_effect=capture_upsert),
+    ):
+        client = cls.return_value
+        client.list_markets.return_value = [
+            {
+                "ticker": "KXFEDDECISION-25JAN",
+                "close_time": "2025-01-29T23:00:00-05:00",
+                "status": "open",
+            }
+        ]
+        client.get_candlesticks.return_value = []
+        daily_refresh(conn)
+
+    assert len(captured) == 1
+    assert captured[0].fomc_meeting_id == 77

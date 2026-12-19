@@ -4,13 +4,10 @@ from __future__ import annotations
 
 from datetime import date
 
-import httpx
-
 from lseg_toolkit.timeseries._meetings import fred, history
-from lseg_toolkit.timeseries._meetings.fred import FRED_BASE_URL, get_fred_api_key
+from lseg_toolkit.timeseries._meetings.fred import get_fred_api_key
 from lseg_toolkit.timeseries.ecb.calendar_scraper import fetch_future_ecb_meetings
 from lseg_toolkit.timeseries.ecb.models import ECBMeeting
-from lseg_toolkit.timeseries.ecb.models import RateDecision as RateDecision
 
 FRED_DFR_SERIES = "ECBDFR"
 
@@ -26,8 +23,6 @@ def fetch_dfr_history(
         get_fred_api_key() if api_key is None else api_key,
         start_date,
         end_date,
-        base_url=FRED_BASE_URL,
-        client_factory=httpx.Client,
     )
     return series[FRED_DFR_SERIES]
 
@@ -50,6 +45,6 @@ def fetch_ecb_meetings(
 ) -> list[ECBMeeting]:
     """Fetch ECB monetary-policy meetings: future from calendar, history from DFR."""
     rates = fred.fetch_history(fetch_dfr_history, api_key, allow_missing_rate_history)
-    dates = history.derive_decision_dates(rates) if rates else []
-    historical = build_ecb_meetings_from_dates(dates, rates)
-    return history.with_schedule(historical, fetch_future_ecb_meetings)
+    return history.fetch_rate_derived_meetings(
+        rates, build_ecb_meetings_from_dates, fetch_future_ecb_meetings
+    )

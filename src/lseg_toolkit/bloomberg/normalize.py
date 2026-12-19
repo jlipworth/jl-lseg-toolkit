@@ -80,3 +80,18 @@ def add_extraction_metadata(
     result = df.copy()
     result["extract_date"] = extraction_date.isoformat()
     return result
+
+
+def normalize_prices(
+    df: pd.DataFrame, value_column: str, *, historical: bool
+) -> pd.DataFrame:
+    """Standardize Bloomberg fields and date-stamp snapshots."""
+    result = df.rename(
+        columns={
+            "security": "ticker",
+            "PX_LAST": value_column,
+            "NAME": "name",
+            "LAST_UPDATE": "last_update",
+        }
+    )
+    return result if historical else add_extraction_metadata(result)

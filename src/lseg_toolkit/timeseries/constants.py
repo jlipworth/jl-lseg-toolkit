@@ -122,9 +122,6 @@ ALL_FUTURES_MAPPING: dict[str, str] = {
     **COMMODITY_FUTURES_MAPPING,
 }
 
-# Reverse mapping: LSEG RIC root → CME symbol
-LSEG_TO_CME_MAPPING: dict[str, str] = {v: k for k, v in ALL_FUTURES_MAPPING.items()}
-
 
 # =============================================================================
 # Equity Index (Spot) RICs (Validated 2026-01-07)
@@ -249,34 +246,11 @@ def get_eur_ois_ric(tenor: str) -> str:
     return f"EUREST{tenor}="
 
 
-# Validated fields for OIS rates
-USD_OIS_FIELDS: list[str] = [
-    "BID",
-    "ASK",
-    "HST_CLOSE",
-    "PRIMACT_1",  # Primary rate value
-]
-
-USD_OIS_META_FIELDS: list[str] = [
-    "VALUE_TS1",
-    "VALUE_DT1",
-    "CF_NAME",
-    "DSPLY_NAME",
-    "CURRENCY",
-    "CF_CURR",
-]
-
 # SOFR Fixing RICs (validated)
 SOFR_FIXING_RICS: dict[str, str] = {
     "DAILY": "USDSOFR=",  # Daily SOFR fixing - WORKS
     "30D_AVG": "SOFR1MAVG=",  # 30-day compounded SOFR - WORKS
 }
-
-SOFR_FIXING_FIELDS: list[str] = [
-    "PRIMACT_1",  # Fixing rate value
-    "VALUE_DT1",
-    "VALUE_TS1",
-]
 
 
 # =============================================================================
@@ -288,22 +262,6 @@ SOFR_FIXING_FIELDS: list[str] = [
 USD_REPO_RICS: dict[str, str] = _tenor_rics(
     "US", ["ON", "1W", "2W", "3W", "1M", "2M", "3M", "6M"], "RP="
 )
-
-USD_REPO_FIELDS: list[str] = [
-    "BID",
-    "ASK",
-    "PRIMACT_1",
-    "HST_CLOSE",
-    "VALUE_DT1",
-    "VALUE_TS1",
-    "CF_NAME",
-    "DSPLY_NAME",
-]
-
-
-def get_repo_ric(tenor: str) -> str:
-    """Get Treasury repo RIC for tenor."""
-    return USD_REPO_RICS.get(tenor, f"US{tenor}RP=")
 
 
 # =============================================================================
@@ -369,40 +327,6 @@ def get_treasury_yield_ric(tenor: str) -> str:
     return f"US{tenor}T=RRPS"
 
 
-# Validated fields for Treasury yields (=RRPS pattern)
-UST_YIELD_FIELDS: list[str] = [
-    "BID",
-    "ASK",
-    "HIGH_1",
-    "LOW_1",
-    "OPEN_PRC",
-    "HST_CLOSE",
-    "PRIMACT_1",
-    "MID_YLD_1",  # Primary yield field
-    "SEC_YLD_1",
-    "B_YLD_1",
-    "A_YLD_1",
-    "OPEN_YLD",
-    "HIGH_YLD",
-    "LOW_YLD",
-]
-
-UST_YIELD_RISK_FIELDS: list[str] = [
-    "MOD_DURTN",
-    "BPV",
-    "DURATION",
-    "CONVEXITY",
-]
-
-UST_YIELD_META_FIELDS: list[str] = [
-    "VALUE_TS1",
-    "VALUE_DT1",
-    "CF_NAME",
-    "DSPLY_NAME",
-    "CURRENCY",
-]
-
-
 # =============================================================================
 # FRA Patterns
 # =============================================================================
@@ -424,12 +348,6 @@ def get_fra_ric(currency: str, tenor: str) -> str:
 USD_DEPOSIT_TENORS: list[str] = ["ON", "TN", "SW", *_months(1, 3, 6, 9), "1Y"]
 
 
-# Deposit RIC pattern: USD{tenor}D=
-def get_deposit_ric(currency: str, tenor: str) -> str:
-    """Get deposit rate RIC for currency and tenor."""
-    return f"{currency}{tenor}D="
-
-
 # =============================================================================
 # LSEG API Intervals
 # =============================================================================
@@ -444,25 +362,6 @@ INTRADAY_RETENTION_DAYS: int = 365
 # =============================================================================
 # LSEG Field Mappings
 # =============================================================================
-
-# Standard OHLCV fields for futures
-FUTURES_OHLCV_FIELDS: list[str] = [
-    "OPEN_PRC",  # Open
-    "HIGH_1",  # High
-    "LOW_1",  # Low
-    "TRDPRC_1",  # Last/Close
-    "SETTLE",  # Settlement price
-    "ACVOL_UNS",  # Volume
-    "OPINT_1",  # Open interest
-]
-
-# FX spot fields
-FX_SPOT_FIELDS: list[str] = [
-    "BID",
-    "ASK",
-    "BID_HIGH_1",
-    "BID_LOW_1",
-]
 
 # Column name normalization: LSEG OHLCV → Standard
 OHLCV_COLUMN_MAPPING: dict[str, str] = {
@@ -540,29 +439,6 @@ _LONG_CURVE = _years(*range(1, 11), 12, 15, 20, 25, 30, 40, 50)
 EUR_IRS_TENORS: list[str] = _LONG_CURVE.copy()
 
 
-def get_eur_irs_ric(tenor: str) -> str:
-    """Get EUR IRS RIC for tenor."""
-    return get_g7_irs_ric("EUR", tenor)
-
-
-EUR_IRS_FIELDS: list[str] = USD_OIS_FIELDS.copy()
-
-
-# =============================================================================
-# EUR Benchmark Rates (Validated 2026-01-06)
-# =============================================================================
-
-# ESTR Fixing
-ESTR_FIXING_RIC: str = "EUROSTR="
-
-ESTR_FIELDS: list[str] = [
-    "PRIMACT_1",
-    "VALUE_DT1",
-    "VALUE_TS1",
-    "DSPLY_NAME",
-]
-
-
 # =============================================================================
 # EURIBOR Fixings (Validated 2026-01-06)
 # =============================================================================
@@ -573,8 +449,6 @@ EURIBOR_RICS: dict[str, str] = {
     **_tenor_rics("EURIBOR", _months(1, 3, 6), "D="),
     "12M": "EURIBOR1YD=",
 }
-
-EURIBOR_FIELDS: list[str] = ESTR_FIELDS.copy()
 
 
 # =============================================================================
@@ -604,36 +478,12 @@ SOVEREIGN_YIELD_RICS: dict[str, dict[str, str]] = {
     for country, tenors in _SOVEREIGN_TENORS.items()
 }
 
-# For backwards compatibility - German Bund
-DE_YIELD_TENORS: list[str] = list(SOVEREIGN_YIELD_RICS["DE"])
-
-
-def get_de_yield_ric(tenor: str) -> str:
-    """Get German Bund yield RIC for tenor."""
-    return get_sovereign_yield_ric("DE", tenor)
-
 
 def get_sovereign_yield_ric(country_code: str, tenor: str) -> str:
     """Get sovereign yield RIC for any supported country and tenor."""
     return SOVEREIGN_YIELD_RICS.get(country_code, {}).get(
         tenor, f"{country_code}{tenor}T=RR"
     )
-
-
-def get_sovereign_tenors(country_code: str) -> list[str]:
-    """Get available tenors for a country's sovereign yield curve."""
-    return list(SOVEREIGN_YIELD_RICS.get(country_code, {}))
-
-
-SOVEREIGN_YIELD_FIELDS: list[str] = [
-    "BID",
-    "ASK",
-    "HIGH_1",
-    "LOW_1",
-    "HST_CLOSE",
-    "PRIMACT_1",
-    "MID_YLD_1",
-]
 
 
 # =============================================================================
@@ -656,63 +506,12 @@ GBP_OIS_TENORS: list[str] = [
 ]
 
 
-def get_gbp_ois_ric(tenor: str) -> str:
-    """Get GBP OIS RIC for tenor."""
-    return get_ois_ric("GBP", tenor)
-
-
-GBP_OIS_FIELDS: list[str] = USD_OIS_FIELDS.copy()
-
-
-# =============================================================================
-# UK Gilt Yields (Validated 2026-01-06)
-# =============================================================================
-
-# Pattern: GB{tenor}T=RR - Full curve (9 tenors)
-GB_YIELD_TENORS: list[str] = list(SOVEREIGN_YIELD_RICS["GB"])
-
-
-def get_gb_yield_ric(tenor: str) -> str:
-    """Get UK Gilt yield RIC for tenor."""
-    return get_sovereign_yield_ric("GB", tenor)
-
-
 # =============================================================================
 # GBP FRAs (Validated 2026-01-06)
 # =============================================================================
 
 # Pattern: GBP{tenor}F=
 GBP_FRA_TENORS: list[str] = EUR_FRA_TENORS.copy()
-
-
-# =============================================================================
-# Eurozone Sovereign Yields (Validated 2026-01-06)
-# =============================================================================
-
-# Pattern: {cc}{tenor}T=RR (all countries use same pattern)
-EZ_YIELD_TENORS: list[str] = ["2Y", "5Y", "10Y", "30Y"]
-
-EZ_YIELD_COUNTRIES: dict[str, str] = {
-    "DE": "Germany (Bunds)",
-    "FR": "France (OATs)",
-    "IT": "Italy (BTPs)",
-    "ES": "Spain (Bonos)",
-    "NL": "Netherlands",
-    "BE": "Belgium",
-    "AT": "Austria",
-    "PT": "Portugal",
-    "IE": "Ireland",
-    "GR": "Greece",
-    "FI": "Finland",
-}
-
-
-def get_ez_yield_ric(country_code: str, tenor: str) -> str:
-    """Get Eurozone sovereign yield RIC for country and tenor."""
-    return f"{country_code}{tenor}T=RR"
-
-
-EZ_YIELD_FIELDS: list[str] = SOVEREIGN_YIELD_FIELDS.copy()
 
 
 # =============================================================================
@@ -765,37 +564,13 @@ def get_gbp_irs_ric(tenor: str) -> str:
 USD_IRS_TENORS: list[str] = _years(1, 2, 3, 4, 5, 7, 10, 15, 20, 30)
 
 
-def get_usd_irs_ric(tenor: str) -> str:
-    """Get USD IRS RIC for tenor."""
-    return get_g7_irs_ric("USD", tenor)
-
-
 # =============================================================================
 # G7+ Government Yields (Validated 2026-01-06)
 # =============================================================================
 
+
 # Pattern: {cc}{tenor}T=RR works for all G7 countries
 # See SOVEREIGN_YIELD_RICS for complete tenor coverage per country
-G7_GOVT_YIELD_COUNTRIES: dict[str, str] = {
-    "US": "United States (13 tenors: 1M-30Y)",
-    "GB": "United Kingdom Gilts (9 tenors: 1Y-30Y)",
-    "JP": "Japan JGBs (access_denied - requires JGB data package)",
-    "DE": "Germany Bunds (9 tenors: 1Y-30Y)",
-    "FR": "France OATs (9 tenors: 1Y-30Y)",
-    "IT": "Italy BTPs (9 tenors: 1Y-30Y)",
-    "ES": "Spain Bonos (4 tenors: 2Y-30Y)",
-    "CA": "Canada (8 tenors: 1Y-30Y)",
-    "CH": "Switzerland (4 tenors: 2Y-30Y)",
-    "AU": "Australia (6 tenors: 2Y-30Y)",
-    "NL": "Netherlands DSL (4 tenors: 2Y-30Y)",
-    "BE": "Belgium OLO (4 tenors: 2Y-30Y)",
-    "AT": "Austria (4 tenors: 2Y-30Y)",
-}
-
-# Standard benchmark tenors (minimum coverage)
-G7_GOVT_YIELD_TENORS: list[str] = EZ_YIELD_TENORS.copy()
-
-
 def get_govt_yield_ric(country_code: str, tenor: str) -> str:
     """Get government yield RIC for country and tenor.
 
@@ -813,11 +588,6 @@ def get_govt_yield_ric(country_code: str, tenor: str) -> str:
 FRA_CURRENCIES: list[str] = ["USD", "EUR", "GBP", "JPY"]
 
 FRA_TENORS: list[str] = ["1X4", "3X6", "6X9", "6X12"]
-
-
-def get_g7_fra_ric(currency: str, tenor: str) -> str:
-    """Get FRA RIC for currency and tenor."""
-    return get_fra_ric(currency, tenor)
 
 
 # =============================================================================

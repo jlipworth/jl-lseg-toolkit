@@ -33,10 +33,6 @@ _ROW_RE = re.compile(
 )
 
 
-def fetch_boc_calendar_html(url: str = BOC_CALENDAR_URL) -> str:
-    return fetch_html(url)
-
-
 def _is_rate_announcement(desc: str) -> bool:
     """Filter rule: only 'Interest Rate Announcement' rows are decisions.
 
@@ -72,4 +68,4 @@ def parse_future_boc_meetings(
 def fetch_future_boc_meetings(
     *, today: date | None = None, url: str = BOC_CALENDAR_URL
 ) -> list[BoCMeeting]:
-    return parse_future_boc_meetings(fetch_boc_calendar_html(url), today=today)
+    return parse_future_boc_meetings(fetch_html(url), today=today)

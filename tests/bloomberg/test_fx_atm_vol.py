@@ -7,8 +7,9 @@ from lseg_toolkit.bloomberg import fx_atm_vol as fx_module
 from lseg_toolkit.exceptions import ConfigurationError
 
 
-def test_generate_fx_atm_vol_tickers_uses_validated_pattern():
-    tickers = fx_module.generate_fx_atm_vol_tickers(["EURUSD"], ["1M"])
+@pytest.mark.parametrize(("pair", "tenor"), [("EURUSD", "1M"), ("eurusd", "1m")])
+def test_generate_fx_atm_vol_tickers_uses_validated_pattern(pair, tenor):
+    tickers = fx_module.generate_fx_atm_vol_tickers([pair], [tenor])
 
     assert tickers == [
         {
@@ -24,22 +25,13 @@ def test_generate_fx_atm_vol_tickers_builds_grid():
     assert len(tickers) == 4
 
 
-def test_generate_fx_atm_vol_tickers_normalizes_case():
-    tickers = fx_module.generate_fx_atm_vol_tickers(["eurusd"], ["1m"])
-    assert tickers[0]["ticker"] == "EURUSDV1M BGN Curncy"
-
-
-def test_generate_fx_atm_vol_tickers_rejects_unknown_pairs():
+@pytest.mark.parametrize(("pair", "tenor"), [("EURGBP", "1M"), ("EURUSD", "18M")])
+def test_generate_fx_atm_vol_tickers_rejects_unknown_inputs(pair, tenor):
     with pytest.raises(ConfigurationError):
-        fx_module.generate_fx_atm_vol_tickers(["EURGBP"], ["1M"])
+        fx_module.generate_fx_atm_vol_tickers([pair], [tenor])
 
 
-def test_generate_fx_atm_vol_tickers_rejects_unknown_tenors():
-    with pytest.raises(ConfigurationError):
-        fx_module.generate_fx_atm_vol_tickers(["EURUSD"], ["18M"])
-
-
-def test_extract_fx_atm_vol_snapshot_normalizes_supported_schema(monkeypatch):
+def test_extract_fx_atm_vol_snapshot_normalizes_supported_schema(bloomberg_session):
     snapshot_df = pd.DataFrame(
         [
             {
@@ -66,30 +58,22 @@ def test_extract_fx_atm_vol_snapshot_normalizes_supported_schema(monkeypatch):
         ]
     )
 
-    class FakeSession:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return None
-
-        def get_reference_data(self, securities, fields):
-            assert securities == [
-                "USDJPYV1M BGN Curncy",
-                "USDJPYV3M BGN Curncy",
-                "EURUSDV1M BGN Curncy",
-                "EURUSDV3M BGN Curncy",
-            ]
-            assert fields == fx_module.FX_ATM_VOL_FIELDS
-            return snapshot_df
-
-    monkeypatch.setattr(fx_module, "BloombergSession", FakeSession)
+    bloomberg_session.get_reference_data.return_value = snapshot_df
 
     result = fx_module.extract_fx_atm_vol_snapshot(
         pairs=["USDJPY", "EURUSD"],
         tenors=["1M", "3M"],
     )
 
+    bloomberg_session.get_reference_data.assert_called_once_with(
+        [
+            "USDJPYV1M BGN Curncy",
+            "USDJPYV3M BGN Curncy",
+            "EURUSDV1M BGN Curncy",
+            "EURUSDV3M BGN Curncy",
+        ],
+        fx_module.FX_ATM_VOL_FIELDS,
+    )
     assert list(result.columns) == [
         "pair",
         "tenor",
@@ -109,7 +93,7 @@ def test_extract_fx_atm_vol_snapshot_normalizes_supported_schema(monkeypatch):
     assert set(result["quote_type"]) == {"atm_vol"}
 
 
-def test_extract_fx_atm_vol_historical_normalizes_supported_schema(monkeypatch):
+def test_extract_fx_atm_vol_historical_normalizes_supported_schema(bloomberg_session):
     historical_df = pd.DataFrame(
         [
             {
@@ -127,21 +111,7 @@ def test_extract_fx_atm_vol_historical_normalizes_supported_schema(monkeypatch):
         ]
     )
 
-    class FakeSession:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return None
-
-        def get_historical_data(self, securities, fields, start_date, end_date):
-            assert securities == ["USDJPYV1M BGN Curncy", "EURUSDV1M BGN Curncy"]
-            assert fields == ["PX_LAST"]
-            assert start_date == date(2026, 3, 1)
-            assert end_date == date(2026, 3, 24)
-            return historical_df
-
-    monkeypatch.setattr(fx_module, "BloombergSession", FakeSession)
+    bloomberg_session.get_historical_data.return_value = historical_df
 
     result = fx_module.extract_fx_atm_vol_historical(
         start_date=date(2026, 3, 1),
@@ -150,6 +120,12 @@ def test_extract_fx_atm_vol_historical_normalizes_supported_schema(monkeypatch):
         tenors=["1M"],
     )
 
+    bloomberg_session.get_historical_data.assert_called_once_with(
+        ["USDJPYV1M BGN Curncy", "EURUSDV1M BGN Curncy"],
+        ["PX_LAST"],
+        start_date=date(2026, 3, 1),
+        end_date=date(2026, 3, 24),
+    )
     assert list(result.columns) == [
         "date",
         "pair",

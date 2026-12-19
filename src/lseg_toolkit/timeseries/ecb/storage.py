@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import date
 
 from lseg_toolkit.timeseries._meetings import storage
 from lseg_toolkit.timeseries.ecb.models import ECBMeeting
 
-logger = logging.getLogger(__name__)
 _TABLE = "ecb_meetings"
 
 
@@ -28,13 +26,14 @@ def sync_ecb_meetings(
     """Fetch ECB meetings and upsert them into PostgreSQL."""
     from lseg_toolkit.timeseries.ecb.fetcher import fetch_ecb_meetings
 
-    meetings = fetch_ecb_meetings(
-        api_key=api_key,
-        allow_missing_rate_history=allow_missing_rate_history,
+    return storage.sync_meetings(
+        conn,
+        _TABLE,
+        lambda: fetch_ecb_meetings(
+            api_key=api_key, allow_missing_rate_history=allow_missing_rate_history
+        ),
+        "ECB",
     )
-    count = upsert_ecb_meetings(conn, meetings)
-    logger.info("Upserted %d ECB meetings", count)
-    return count
 
 
 def get_ecb_meetings(

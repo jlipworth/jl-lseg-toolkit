@@ -2,6 +2,8 @@
 
 from datetime import datetime
 
+import pytest
+
 from lseg_toolkit.timeseries.prediction_markets.polymarket.resolution import (
     is_macro_resolution_candidate,
     resolve_market_family,
@@ -25,79 +27,77 @@ def _raw(
     }
 
 
-class TestResolveMarketFamily:
-    def test_resolves_fomc_decision(self):
-        raw = _raw(
-            slug="fed-decision-in-april",
-            title="Fed decision in April?",
-            description="FOMC decision market for the April meeting.",
-        )
-
-        resolution = resolve_market_family(raw)
-
-        assert resolution.family == "fomc_decision"
-        assert resolution.is_fomc_link_candidate is True
-
-    def test_resolves_powell_press_conference(self):
-        raw = _raw(
-            slug="what-will-powell-say-during-march-press-conference",
-            title="What will Powell say during March press conference?",
-            description="Powell press conference market after the FOMC meeting.",
-        )
-
-        resolution = resolve_market_family(raw)
-
-        assert resolution.family == "powell_press_conference"
-        assert resolution.is_fomc_link_candidate is True
-
-    def test_resolves_cut_count(self):
-        raw = _raw(
-            slug="how-many-fed-rate-cuts-in-2026",
-            title="How many Fed rate cuts in 2026?",
-            description="Cumulative number of rate cuts by year-end.",
-        )
-
-        resolution = resolve_market_family(raw)
-
-        assert resolution.family == "cut_count"
-        assert resolution.is_fomc_link_candidate is False
-
-    def test_resolves_year_end_rate(self):
-        raw = _raw(
-            slug="what-will-the-fed-rate-be-at-the-end-of-2026",
-            title="What will the fed rate be at the end of 2026?",
-            description="Year-end fed funds rate bucket market.",
-        )
-
-        resolution = resolve_market_family(raw)
-
-        assert resolution.family == "year_end_rate"
-        assert resolution.is_fomc_link_candidate is False
-
-    def test_marks_cpi_as_unresolved_macro(self):
-        raw = _raw(
-            slug="will-cpi-be-above-3-percent",
-            title="Will CPI be above 3% this month?",
-            description="Inflation threshold market.",
-            tags=[{"slug": "inflation", "label": "Inflation"}],
-        )
-
-        resolution = resolve_market_family(raw)
-
-        assert resolution.family == "unresolved_macro"
-        assert resolution.is_macro_candidate is True
-
-    def test_excludes_federal_charge_false_positive(self):
-        raw = _raw(
-            slug="will-trump-face-a-federal-charge",
-            title="Will Trump face a federal charge?",
-            description="This resolves on a federal criminal charge.",
-        )
-
-        resolution = resolve_market_family(raw)
-
-        assert resolution.family == "exclude"
-        assert resolution.is_macro_candidate is False
+@pytest.mark.parametrize(
+    "raw,family,linkable,macro",
+    [
+        (
+            _raw(
+                slug="fed-decision-in-april",
+                title="Fed decision in April?",
+                description="FOMC decision market for the April meeting.",
+            ),
+            "fomc_decision",
+            True,
+            True,
+        ),
+        (
+            _raw(
+                slug="what-will-powell-say-during-march-press-conference",
+                title="What will Powell say during March press conference?",
+                description="Powell press conference market after the FOMC meeting.",
+            ),
+            "powell_press_conference",
+            True,
+            True,
+        ),
+        (
+            _raw(
+                slug="how-many-fed-rate-cuts-in-2026",
+                title="How many Fed rate cuts in 2026?",
+                description="Cumulative number of rate cuts by year-end.",
+            ),
+            "cut_count",
+            False,
+            True,
+        ),
+        (
+            _raw(
+                slug="what-will-the-fed-rate-be-at-the-end-of-2026",
+                title="What will the fed rate be at the end of 2026?",
+                description="Year-end fed funds rate bucket market.",
+            ),
+            "year_end_rate",
+            False,
+            True,
+        ),
+        (
+            _raw(
+                slug="will-cpi-be-above-3-percent",
+                title="Will CPI be above 3% this month?",
+                description="Inflation threshold market.",
+                tags=[{"slug": "inflation", "label": "Inflation"}],
+            ),
+            "unresolved_macro",
+            False,
+            True,
+        ),
+        (
+            _raw(
+                slug="will-trump-face-a-federal-charge",
+                title="Will Trump face a federal charge?",
+                description="This resolves on a federal criminal charge.",
+            ),
+            "exclude",
+            False,
+            False,
+        ),
+    ],
+)
+def test_resolve_market_family(raw, family, linkable, macro):
+    resolution = resolve_market_family(raw)
+    assert resolution.family == family
+    assert resolution.is_fomc_link_candidate is linkable
+    assert resolution.is_macro_candidate is macro
 
 
 class TestMacroResolutionCandidate:

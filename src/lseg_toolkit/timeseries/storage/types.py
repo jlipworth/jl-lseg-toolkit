@@ -117,19 +117,6 @@ class IndexDetails(TypedDict, total=False):
     base_value: float | None
 
 
-# Union type for any instrument details
-InstrumentDetails = (
-    FuturesDetails
-    | FXDetails
-    | RateDetails
-    | BondDetails
-    | FixingDetails
-    | EquityDetails
-    | ETFDetails
-    | IndexDetails
-)
-
-
 @dataclass(frozen=True)
 class ShapeSpec:
     """Allowlisted storage layout. Only the time key varies within one write."""

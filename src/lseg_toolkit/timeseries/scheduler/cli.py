@@ -9,8 +9,8 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from typing import TYPE_CHECKING, Any
 
-from lseg_toolkit.timeseries.config import DatabaseConfig
 from lseg_toolkit.timeseries.enums import Granularity
 from lseg_toolkit.timeseries.scheduler.config import SchedulerConfig
 from lseg_toolkit.timeseries.scheduler.default_jobs import (
@@ -32,6 +32,9 @@ from lseg_toolkit.timeseries.scheduler.state import (
 )
 from lseg_toolkit.timeseries.scheduler.universes import get_available_groups
 from lseg_toolkit.timeseries.storage import get_connection, get_instrument_id
+
+if TYPE_CHECKING:
+    import psycopg
 
 logger = logging.getLogger(__name__)
 
@@ -228,11 +231,39 @@ def cmd_start(_args) -> int:
     return 0
 
 
+def _require_job(conn: psycopg.Connection[dict[str, Any]], name: str) -> dict | None:
+    job = get_job_by_name(conn, name)
+    if job is None:
+        print(f"Error: Job '{name}' not found")
+    return job
+
+
+def _print_runs(runs: list[dict], *, show_rows: bool) -> None:
+    if not runs:
+        print("No run history." if show_rows else "No recent runs.")
+        return
+
+    header = f"{'Job':<20} {'Started':<20} {'Status':<10} {'Success':<8}"
+    if show_rows:
+        header = f"\n{header} {'Rows':<10}"
+    print(header)
+    print("-" * (75 if show_rows else 60))
+    for run in runs:
+        started = (
+            run["started_at"].strftime("%Y-%m-%d %H:%M") if run["started_at"] else "N/A"
+        )
+        line = (
+            f"{run['job_name']:<20} {started:<20} {run['status']:<10} "
+            f"{run['instruments_success'] or 0:<8}"
+        )
+        if show_rows:
+            line += f" {run['rows_extracted'] or 0:<10}"
+        print(line)
+
+
 def cmd_status(_args) -> int:
     """Show daemon status and scheduled jobs."""
-    db_config = DatabaseConfig.from_env()
-
-    with get_connection(config=db_config) as conn:
+    with get_connection() as conn:
         jobs = get_enabled_jobs(conn)
         runs = get_recent_runs(conn, limit=5)
 
@@ -253,30 +284,13 @@ def cmd_status(_args) -> int:
     print("\nRecent runs:")
     print("-" * 60)
 
-    if runs:
-        print(f"{'Job':<20} {'Started':<20} {'Status':<10} {'Success':<8}")
-        print("-" * 60)
-        for run in runs:
-            started = (
-                run["started_at"].strftime("%Y-%m-%d %H:%M")
-                if run["started_at"]
-                else "N/A"
-            )
-            print(
-                f"{run['job_name']:<20} {started:<20} {run['status']:<10} "
-                f"{run['instruments_success'] or 0:<8}"
-            )
-    else:
-        print("No recent runs.")
-
+    _print_runs(runs, show_rows=False)
     return 0
 
 
 def cmd_jobs(args) -> int:
     """List extraction jobs."""
-    db_config = DatabaseConfig.from_env()
-
-    with get_connection(config=db_config) as conn:
+    with get_connection() as conn:
         rows = get_all_jobs(conn, enabled_only=not args.all)
 
     if not rows:
@@ -325,8 +339,7 @@ def cmd_add_job(args) -> int:
         lookback_days=args.lookback,
         max_chunk_days=args.chunk_days,
     )
-    db_config = DatabaseConfig.from_env()
-    with get_connection(config=db_config) as conn:
+    with get_connection() as conn:
         # Check if job already exists
         existing = get_job_by_name(conn, args.name)
         if existing:
@@ -334,7 +347,6 @@ def cmd_add_job(args) -> int:
             return 1
 
         job_id = insert_job(conn, job)
-        conn.commit()
 
     print(f"Created job '{args.name}' (id={job_id})")
     print(f"  Group: {args.group}")
@@ -347,11 +359,8 @@ def cmd_add_job(args) -> int:
 
 def cmd_seed_ff_strip(_args) -> int:
     """Create the default FF strip jobs if they do not exist."""
-    db_config = DatabaseConfig.from_env()
-
-    with get_connection(config=db_config) as conn:
+    with get_connection() as conn:
         results = ensure_ff_strip_jobs(conn)
-        conn.commit()
 
     for name, action in results.items():
         print(f"{name}: {action}")
@@ -365,8 +374,6 @@ def cmd_seed_ff_strip(_args) -> int:
 
 def cmd_seed_rate_decision_modeling(args) -> int:
     """Create the default rate-decision-modeling jobs if they do not exist."""
-    db_config = DatabaseConfig.from_env()
-
     if args.skip_eur_ois and args.include_eur_ois:
         print("Error: --skip-eur-ois and --include-eur-ois are mutually exclusive")
         return 1
@@ -377,9 +384,8 @@ def cmd_seed_rate_decision_modeling(args) -> int:
     else:
         skip = None
 
-    with get_connection(config=db_config) as conn:
+    with get_connection() as conn:
         results = ensure_rate_decision_jobs(conn, skip_eur_ois=skip)
-        conn.commit()
 
     for name, action in results.items():
         print(f"{name}: {action}")
@@ -396,16 +402,12 @@ def cmd_seed_rate_decision_modeling(args) -> int:
 
 def cmd_set_enabled(args) -> int:
     """Enable or disable a job."""
-    db_config = DatabaseConfig.from_env()
-
-    with get_connection(config=db_config) as conn:
-        job = get_job_by_name(conn, args.name)
-        if not job:
-            print(f"Error: Job '{args.name}' not found")
+    with get_connection() as conn:
+        job = _require_job(conn, args.name)
+        if job is None:
             return 1
 
         update_job_enabled(conn, job["id"], args.enabled)
-        conn.commit()
 
     action = "Enabled" if args.enabled else "Disabled"
     print(f"{action} job '{args.name}'")
@@ -414,12 +416,9 @@ def cmd_set_enabled(args) -> int:
 
 def cmd_delete_job(args) -> int:
     """Delete a job."""
-    db_config = DatabaseConfig.from_env()
-
-    with get_connection(config=db_config) as conn:
-        job = get_job_by_name(conn, args.name)
-        if not job:
-            print(f"Error: Job '{args.name}' not found")
+    with get_connection() as conn:
+        job = _require_job(conn, args.name)
+        if job is None:
             return 1
 
         if not args.force:
@@ -429,7 +428,6 @@ def cmd_delete_job(args) -> int:
                 return 0
 
         delete_job(conn, job["id"])
-        conn.commit()
 
     print(f"Deleted job '{args.name}'")
     return 0
@@ -440,13 +438,11 @@ def cmd_run(args) -> int:
     from lseg_toolkit.timeseries.client import LSEGDataClient
     from lseg_toolkit.timeseries.scheduler.jobs import run_job_now
 
-    db_config = DatabaseConfig.from_env()
     config = SchedulerConfig.from_env()
 
-    with get_connection(config=db_config) as conn:
-        job = get_job_by_name(conn, args.name)
-        if not job:
-            print(f"Error: Job '{args.name}' not found")
+    with get_connection() as conn:
+        job = _require_job(conn, args.name)
+        if job is None:
             return 1
 
         print(f"Running job '{args.name}'...")
@@ -472,14 +468,11 @@ def cmd_run(args) -> int:
 
 def cmd_state(args) -> int:
     """Show extraction state."""
-    db_config = DatabaseConfig.from_env()
-
-    with get_connection(config=db_config) as conn:
+    with get_connection() as conn:
         job = None
         if args.job:
-            job = get_job_by_name(conn, args.job)
-            if not job:
-                print(f"Error: Job '{args.job}' not found")
+            job = _require_job(conn, args.job)
+            if job is None:
                 return 1
 
         job_id = job["id"] if job else None
@@ -529,12 +522,9 @@ def cmd_state(args) -> int:
 
 def cmd_reset(args) -> int:
     """Reset failure count for an instrument."""
-    db_config = DatabaseConfig.from_env()
-
-    with get_connection(config=db_config) as conn:
-        job = get_job_by_name(conn, args.job)
-        if not job:
-            print(f"Error: Job '{args.job}' not found")
+    with get_connection() as conn:
+        job = _require_job(conn, args.job)
+        if job is None:
             return 1
 
         instrument_id = get_instrument_id(conn, args.symbol)
@@ -543,7 +533,6 @@ def cmd_reset(args) -> int:
             return 1
 
         reset_instrument_failures(conn, job["id"], instrument_id)
-        conn.commit()
 
     print(f"Reset failures for '{args.symbol}' in job '{args.job}'")
     return 0
@@ -551,35 +540,17 @@ def cmd_reset(args) -> int:
 
 def cmd_history(args) -> int:
     """Show job run history."""
-    db_config = DatabaseConfig.from_env()
-
-    with get_connection(config=db_config) as conn:
+    with get_connection() as conn:
         job_id = None
         if args.job:
-            job = get_job_by_name(conn, args.job)
-            if not job:
-                print(f"Error: Job '{args.job}' not found")
+            job = _require_job(conn, args.job)
+            if job is None:
                 return 1
             job_id = job["id"]
 
         runs = get_recent_runs(conn, job_id=job_id, limit=args.limit)
 
-    if not runs:
-        print("No run history.")
-        return 0
-
-    print(f"\n{'Job':<20} {'Started':<20} {'Status':<10} {'Success':<8} {'Rows':<10}")
-    print("-" * 75)
-
-    for run in runs:
-        started = (
-            run["started_at"].strftime("%Y-%m-%d %H:%M") if run["started_at"] else "N/A"
-        )
-        print(
-            f"{run['job_name']:<20} {started:<20} {run['status']:<10} "
-            f"{run['instruments_success'] or 0:<8} {run['rows_extracted'] or 0:<10}"
-        )
-
+    _print_runs(runs, show_rows=True)
     return 0
 
 

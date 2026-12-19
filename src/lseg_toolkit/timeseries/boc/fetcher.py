@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import date
-from math import isfinite
 
 import httpx
 
@@ -11,7 +10,6 @@ from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries._meetings import history
 from lseg_toolkit.timeseries.boc.calendar_scraper import fetch_future_boc_meetings
 from lseg_toolkit.timeseries.boc.models import BoCMeeting
-from lseg_toolkit.timeseries.boc.models import RateDecision as RateDecision
 
 VALET_BASE_URL = "https://www.bankofcanada.ca/valet"
 # V39079 = "Target for the overnight rate" — verified against the Valet API.
@@ -50,10 +48,7 @@ def fetch_target_rate_history(
             value = row[BOC_TARGET_RATE_SERIES]["v"]
             if value in ("", ".", None):
                 continue
-            rate = float(value)
-            if isinstance(value, bool) or not isfinite(rate):
-                raise ValueError
-            rates[date.fromisoformat(row["d"])] = rate
+            rates[date.fromisoformat(row["d"])] = history.parse_rate(value)
         return rates
     except httpx.HTTPError as exc:
         raise DataRetrievalError("BoC Valet request failed") from exc
@@ -78,6 +73,6 @@ def fetch_boc_meetings(
     rates = history.fetch_bank_history(
         fetch_target_rate_history, allow_missing_rate_history
     )
-    dates = history.derive_decision_dates(rates) if rates else []
-    historical = build_boc_meetings_from_dates(dates, rates)
-    return history.with_schedule(historical, fetch_future_boc_meetings)
+    return history.fetch_rate_derived_meetings(
+        rates, build_boc_meetings_from_dates, fetch_future_boc_meetings
+    )

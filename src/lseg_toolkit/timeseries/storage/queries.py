@@ -19,30 +19,6 @@ class Queries:
     """Common SQL query patterns."""
 
     @staticmethod
-    def instrument_exists(symbol: str) -> tuple[str, list]:
-        """Check if instrument exists by symbol."""
-        return "SELECT id FROM instruments WHERE symbol = %s", [symbol]
-
-    @staticmethod
-    def get_instrument_id(symbol_or_ric: str) -> tuple[str, list]:
-        """Get instrument ID by symbol or RIC."""
-        return (
-            "SELECT id FROM instruments WHERE symbol = %s OR lseg_ric = %s "
-            "ORDER BY (symbol = %s) DESC, id LIMIT 1",
-            [symbol_or_ric] * 3,
-        )
-
-    @staticmethod
-    def get_instrument_with_shape(symbol: str) -> tuple[str, list]:
-        """Get instrument ID and data_shape by symbol."""
-        return "SELECT id, data_shape FROM instruments WHERE symbol = %s", [symbol]
-
-    @staticmethod
-    def get_data_shape(instrument_id: int) -> tuple[str, list]:
-        """Get data_shape for an instrument."""
-        return "SELECT data_shape FROM instruments WHERE id = %s", [instrument_id]
-
-    @staticmethod
     @cache
     def _source(shape: DataShape) -> str:
         spec = SHAPES[shape]
@@ -97,7 +73,3 @@ class Queries:
 
         bounds = ", ".join(map(aggregate, ("MIN", "MAX")))
         return f"SELECT {bounds} {Queries._source(data_shape)}"
-
-    @staticmethod
-    def count_rows(data_shape: DataShape) -> str:
-        return f"SELECT COUNT(*) AS count {Queries._source(data_shape)}"

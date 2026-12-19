@@ -32,11 +32,6 @@ class RollDiscontinuity:
     days_from_expected: int | None
     is_validated: bool
 
-    @property
-    def price_gap(self) -> float:
-        """Alias for price_change."""
-        return self.price_change
-
 
 def _session_dates(df: pd.DataFrame) -> pd.Series:
     """Keep stored labels and derive missing ones using the CME 22:00 UTC cutover.

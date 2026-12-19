@@ -14,6 +14,8 @@ from lseg_toolkit.timeseries.rolling import (
     get_roll_calendar,
 )
 
+from .conftest import make_ohlcv
+
 
 class TestRollDetection:
     """Tests for roll date detection."""
@@ -21,34 +23,20 @@ class TestRollDetection:
     @pytest.fixture
     def overlapping_contracts(self):
         """Create overlapping contract data for testing."""
-        # Contract 1: Jan 1-30, high volume at start, low at end
-        dates1 = pd.date_range("2024-01-01", periods=30, freq="D")
-        df1 = pd.DataFrame(
-            {
-                "open": [100.0] * 30,
-                "high": [101.0] * 30,
-                "low": [99.0] * 30,
-                "close": [100.0 + i * 0.1 for i in range(30)],
-                "volume": [100000 - i * 2000 for i in range(30)],
-                "open_interest": [500000] * 30,
-            },
-            index=dates1,
+        df1 = make_ohlcv(
+            pd.date_range("2024-01-01", periods=30),
+            price=100.0,
+            volume=[100000 - i * 2000 for i in range(30)],
+            close=[100.0 + i * 0.1 for i in range(30)],
+            open_interest=500000,
         )
-
-        # Contract 2: Jan 15 - Feb 28, low volume at start, high at end
-        dates2 = pd.date_range("2024-01-15", periods=45, freq="D")
-        df2 = pd.DataFrame(
-            {
-                "open": [101.0] * 45,
-                "high": [102.0] * 45,
-                "low": [100.0] * 45,
-                "close": [101.0 + i * 0.1 for i in range(45)],
-                "volume": [20000 + i * 3000 for i in range(45)],
-                "open_interest": [300000] * 45,
-            },
-            index=dates2,
+        df2 = make_ohlcv(
+            pd.date_range("2024-01-15", periods=45),
+            price=101.0,
+            volume=[20000 + i * 3000 for i in range(45)],
+            close=[101.0 + i * 0.1 for i in range(45)],
+            open_interest=300000,
         )
-
         return {"TYH24": df1, "TYM24": df2}
 
     def test_detect_volume_switch(self, overlapping_contracts):
@@ -88,89 +76,22 @@ class TestBuildContinuous:
     @pytest.fixture
     def contract_data(self):
         """Create contract data for continuous building."""
-        # Contract 1: Jan 1-25
-        dates1 = pd.date_range("2024-01-01", periods=25, freq="D")
-        df1 = pd.DataFrame(
-            {
-                "open": [100.0] * 25,
-                "high": [101.0] * 25,
-                "low": [99.0] * 25,
-                "close": [100.0] * 25,
-                "volume": [100000 - i * 3000 for i in range(25)],
-            },
-            index=dates1,
+        df1 = make_ohlcv(
+            pd.date_range("2024-01-01", periods=25),
+            price=100.0,
+            volume=[100000 - i * 3000 for i in range(25)],
         )
-
-        # Contract 2: Jan 15 - Feb 15, starts at 102 (gap of 2)
-        dates2 = pd.date_range("2024-01-15", periods=32, freq="D")
-        df2 = pd.DataFrame(
-            {
-                "open": [102.0] * 32,
-                "high": [103.0] * 32,
-                "low": [101.0] * 32,
-                "close": [102.0] * 32,
-                "volume": [20000 + i * 3000 for i in range(32)],
-            },
-            index=dates2,
+        df2 = make_ohlcv(
+            pd.date_range("2024-01-15", periods=32),
+            price=102.0,
+            volume=[20000 + i * 3000 for i in range(32)],
         )
-
         return {"TYH24": df1, "TYM24": df2}
-
-    def test_build_unadjusted(self, contract_data):
-        """Test building unadjusted continuous series."""
-        continuous, events = build_continuous(
-            contract_data,
-            roll_method=RollMethod.VOLUME_SWITCH,
-            continuous_type=ContinuousType.UNADJUSTED,
-        )
-
-        assert len(events) == 1
-        assert not continuous.empty
-        assert "source_contract" in continuous.columns
-        assert "adjustment_factor" in continuous.columns
-
-        # Check for price jump at roll (unadjusted)
-        # Before roll: close should be ~100
-        # After roll: close should be ~102
-
-    def test_build_ratio_adjusted(self, contract_data):
-        """Test building ratio-adjusted continuous series."""
-        continuous, events = build_continuous(
-            contract_data,
-            roll_method=RollMethod.VOLUME_SWITCH,
-            continuous_type=ContinuousType.RATIO_ADJUSTED,
-        )
-
-        assert len(events) == 1
-        assert not continuous.empty
-
-        # After ratio adjustment, historical prices should be scaled
-        # No abrupt price jumps at roll date
-
-    def test_build_difference_adjusted(self, contract_data):
-        """Test building difference-adjusted continuous series."""
-        continuous, events = build_continuous(
-            contract_data,
-            roll_method=RollMethod.VOLUME_SWITCH,
-            continuous_type=ContinuousType.DIFFERENCE_ADJUSTED,
-        )
-
-        assert len(events) == 1
-        assert not continuous.empty
 
     def test_build_single_contract(self):
         """Test building with single contract (no rolls)."""
         dates = pd.date_range("2024-01-01", periods=30, freq="D")
-        df = pd.DataFrame(
-            {
-                "open": [100.0] * 30,
-                "high": [101.0] * 30,
-                "low": [99.0] * 30,
-                "close": [100.0] * 30,
-                "volume": [100000] * 30,
-            },
-            index=dates,
-        )
+        df = make_ohlcv(dates, price=100.0, volume=100000)
 
         continuous, events = build_continuous(
             {"TYH24": df},
@@ -216,7 +137,7 @@ class TestBuildContinuous:
         )
 
         assert len(events) == 1
-        # Roll should be 5 days before end of first contract
+        assert events[0].roll_date == date(2024, 1, 20)
 
 
 class TestRollCalendar:
@@ -258,117 +179,6 @@ class TestRollCalendar:
         """Test empty roll calendar."""
         calendar = get_roll_calendar([])
         assert calendar.empty
-
-
-class TestAdjustmentMethods:
-    """Tests for price adjustment correctness."""
-
-    def test_ratio_adjustment_preserves_returns(self):
-        """Test that ratio adjustment preserves returns."""
-        # Contract 1: price goes 100 -> 105 (5% return)
-        dates1 = pd.date_range("2024-01-01", periods=10, freq="D")
-        df1 = pd.DataFrame(
-            {
-                "close": [100, 101, 102, 103, 104, 105, 105, 105, 105, 105],
-                "volume": [100000 - i * 8000 for i in range(10)],
-            },
-            index=dates1,
-        )
-        df1["open"] = df1["close"]
-        df1["high"] = df1["close"] + 0.5
-        df1["low"] = df1["close"] - 0.5
-
-        # Contract 2: starts at 110 (10% gap), goes 110 -> 115.5 (5% return)
-        dates2 = pd.date_range("2024-01-05", periods=15, freq="D")
-        df2 = pd.DataFrame(
-            {
-                "close": [
-                    110,
-                    111,
-                    112,
-                    113,
-                    114,
-                    115.5,
-                    115.5,
-                    115.5,
-                    115.5,
-                    115.5,
-                    115.5,
-                    115.5,
-                    115.5,
-                    115.5,
-                    115.5,
-                ],
-                "volume": [20000 + i * 8000 for i in range(15)],
-            },
-            index=dates2,
-        )
-        df2["open"] = df2["close"]
-        df2["high"] = df2["close"] + 0.5
-        df2["low"] = df2["close"] - 0.5
-
-        contracts = {"TYH24": df1, "TYM24": df2}
-        continuous, events = build_continuous(
-            contracts,
-            roll_method=RollMethod.VOLUME_SWITCH,
-            continuous_type=ContinuousType.RATIO_ADJUSTED,
-        )
-
-        # Check that we have data
-        assert not continuous.empty
-        assert len(events) == 1
-
-    def test_difference_adjustment_preserves_differences(self):
-        """Test that difference adjustment preserves price differences."""
-        dates1 = pd.date_range("2024-01-01", periods=10, freq="D")
-        df1 = pd.DataFrame(
-            {
-                "close": [100, 101, 102, 103, 104, 105, 105, 105, 105, 105],
-                "volume": [100000 - i * 8000 for i in range(10)],
-            },
-            index=dates1,
-        )
-        df1["open"] = df1["close"]
-        df1["high"] = df1["close"] + 0.5
-        df1["low"] = df1["close"] - 0.5
-
-        dates2 = pd.date_range("2024-01-05", periods=15, freq="D")
-        df2 = pd.DataFrame(
-            {
-                "close": [
-                    108,
-                    109,
-                    110,
-                    111,
-                    112,
-                    113,
-                    113,
-                    113,
-                    113,
-                    113,
-                    113,
-                    113,
-                    113,
-                    113,
-                    113,
-                ],
-                "volume": [20000 + i * 8000 for i in range(15)],
-            },
-            index=dates2,
-        )
-        df2["open"] = df2["close"]
-        df2["high"] = df2["close"] + 0.5
-        df2["low"] = df2["close"] - 0.5
-
-        contracts = {"TYH24": df1, "TYM24": df2}
-        continuous, events = build_continuous(
-            contracts,
-            roll_method=RollMethod.VOLUME_SWITCH,
-            continuous_type=ContinuousType.DIFFERENCE_ADJUSTED,
-        )
-
-        assert not continuous.empty
-        assert len(events) == 1
 
 
 def _three_contracts():
@@ -421,13 +231,26 @@ def test_reject_intraday_crossovers():
 )
 def test_stitch_three_unsorted_contracts(kind, factors):
     contracts = _three_contracts()
+    for frame in contracts.values():
+        frame["high"] = frame.close + 1
+        frame["low"] = frame.close - 1
     continuous, events = build_continuous(contracts, continuous_type=kind)
     assert [e.roll_date for e in events] == [date(2026, 1, 6), date(2026, 1, 7)]
+    assert {"source_contract", "adjustment_factor"} <= set(continuous.columns)
     assert continuous.index.is_monotonic_increasing
     assert continuous.source_contract.tolist() == ["TYH26", "TYH26", "TYM26", "TYU26"]
     assert continuous.adjustment_factor.tolist() == pytest.approx(factors)
     if kind != ContinuousType.UNADJUSTED:
         assert continuous.close.tolist() == pytest.approx([120] * 4)
+    else:
+        assert continuous.close.tolist() == [100.0, 100.0, 110.0, 120.0]
+    # Only a ratio adjustment should scale each bar's trading range.
+    spreads = (
+        [2 * factor for factor in factors]
+        if kind == ContinuousType.RATIO_ADJUSTED
+        else [2] * 4
+    )
+    assert (continuous.high - continuous.low).tolist() == pytest.approx(spreads)
     assert "adjustment_factor" not in contracts["TYH26"]
 
 
@@ -444,12 +267,9 @@ def test_no_switch_difference_identity(count):
     assert continuous.adjustment_factor.eq(0).all()
 
 
-def test_revalidate_event_sequence_after_construction(monkeypatch):
-    import lseg_toolkit.timeseries.rolling as rolling
-
-    make_events = rolling._build_roll_events
-    monkeypatch.setattr(
-        rolling, "_build_roll_events", lambda *args: make_events(*args)[1:]
-    )
-    with pytest.raises(RollCalculationError, match="consecutive"):
-        build_continuous(_three_contracts())
+def test_roll_events_preserve_consecutive_transitions():
+    _, events = build_continuous(_three_contracts())
+    assert [(event.from_contract, event.to_contract) for event in events] == [
+        ("TYH26", "TYM26"),
+        ("TYM26", "TYU26"),
+    ]

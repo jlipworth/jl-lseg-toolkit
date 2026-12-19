@@ -18,7 +18,6 @@ from lseg_toolkit.exceptions import StorageError
 from lseg_toolkit.timeseries.enums import DataShape, Granularity
 
 from .field_mapping import FieldMapper
-from .queries import Queries
 from .types import SHAPES, ShapeSpec
 
 # Default batch size for COPY operations (matches DatabaseConfig)
@@ -68,7 +67,9 @@ class SaveContext:
         """
         if data_shape is None:
             with conn.cursor() as cur:
-                cur.execute(*Queries.get_data_shape(instrument_id))
+                cur.execute(
+                    "SELECT data_shape FROM instruments WHERE id = %s", [instrument_id]
+                )
                 result = cur.fetchone()
             data_shape = DataShape(result["data_shape"]) if result else DataShape.OHLCV
         SHAPES[data_shape].validate(granularity)

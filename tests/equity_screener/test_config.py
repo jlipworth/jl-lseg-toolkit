@@ -42,24 +42,39 @@ class TestEquityScreenerConfig:
         assert config.max_mkt_cap == 15000.0
         assert config.output_dir == "my_screens"
 
-    def test_invalid_date_format(self):
-        """Test that invalid date format raises ConfigurationError."""
-        with pytest.raises(ConfigurationError, match="Invalid date format"):
-            EquityScreenerConfig(screen_date="12/31/2024")
+    @pytest.mark.parametrize(
+        ("options", "message"),
+        [
+            ({"screen_date": "12/31/2024"}, "Invalid date format"),
+            ({"min_mkt_cap": -100.0}, "Minimum market cap must be positive"),
+            (
+                {"min_mkt_cap": float("nan")},
+                "Minimum market cap must be positive and finite",
+            ),
+            (
+                {"max_mkt_cap": float("inf")},
+                "Maximum market cap must be positive and finite",
+            ),
+            (
+                {"max_mkt_cap": float("-inf")},
+                "Maximum market cap must be positive and finite",
+            ),
+            (
+                {"min_mkt_cap": 10000.0, "max_mkt_cap": 5000.0},
+                "Minimum market cap must be less than",
+            ),
+        ],
+    )
+    def test_invalid_config(self, options, message):
+        with pytest.raises(ConfigurationError, match=message):
+            EquityScreenerConfig(**options)
 
-    def test_negative_market_cap(self):
-        """Test that negative market cap raises ConfigurationError."""
-        with pytest.raises(
-            ConfigurationError, match="Minimum market cap must be positive"
-        ):
-            EquityScreenerConfig(min_mkt_cap=-100.0)
-
-    def test_invalid_market_cap_range(self):
-        """Test that min >= max raises ConfigurationError."""
-        with pytest.raises(
-            ConfigurationError, match="Minimum market cap must be less than"
-        ):
-            EquityScreenerConfig(min_mkt_cap=10000.0, max_mkt_cap=5000.0)
+    @pytest.mark.parametrize(
+        ("screen_date", "expected"),
+        [("2999-01-01", date.today().isoformat()), ("2020-1-2", "2020-01-02")],
+    )
+    def test_date_clamp(self, screen_date, expected):
+        assert EquityScreenerConfig(screen_date=screen_date).screen_date == expected
 
     def test_to_dict(self):
         """Test config to dictionary conversion."""
@@ -85,20 +100,12 @@ class TestEquityScreenerConfig:
         assert min_cap == 2_000_000_000
         assert max_cap == 20_000_000_000
 
-    def test_market_cap_formatting_billions(self):
-        """Test market cap formatting for values >= $1B."""
-        config = EquityScreenerConfig(min_mkt_cap=5000.0, max_mkt_cap=50000.0)
-
+    @pytest.mark.parametrize(
+        ("minimum", "maximum", "expected_min", "expected_max"),
+        [(5000, 50000, "$5.0B", "$50.0B"), (500, 900, "$500M", "$900M")],
+    )
+    def test_market_cap_formatting(self, minimum, maximum, expected_min, expected_max):
+        config = EquityScreenerConfig(min_mkt_cap=minimum, max_mkt_cap=maximum)
         result = config.to_dict()
-
-        assert result["Min Market Cap"] == "$5.0B"
-        assert result["Max Market Cap"] == "$50.0B"
-
-    def test_market_cap_formatting_millions(self):
-        """Test market cap formatting for values < $1B."""
-        config = EquityScreenerConfig(min_mkt_cap=500.0, max_mkt_cap=900.0)
-
-        result = config.to_dict()
-
-        assert result["Min Market Cap"] == "$500M"
-        assert result["Max Market Cap"] == "$900M"
+        assert result["Min Market Cap"] == expected_min
+        assert result["Max Market Cap"] == expected_max

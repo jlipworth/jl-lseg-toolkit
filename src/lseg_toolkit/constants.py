@@ -35,19 +35,6 @@ EARNINGS_LOOKBACK_DAYS = 180
 # so we calculate it manually using TR.TotalReturn with date range.
 TWO_YEARS_DAYS = 730
 
-# Return period thresholds for validation (in days).
-# Stocks that IPO'd more recently than these periods have their returns
-# set to NaN as the metric is not meaningful.
-RETURN_PERIODS = {
-    "1_month": 30,
-    "3_months": 90,
-    "6_months": 180,
-    "1_year": 365,
-    "2_years": 730,
-    "3_years": 1095,
-    "5_years": 1825,
-}
-
 
 # =============================================================================
 # Excel Formatting

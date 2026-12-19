@@ -1,25 +1,11 @@
 """
 LSEG API Client - Modular wrapper for accessing LSEG/Refinitiv data.
-
-This package provides a modular client for financial data retrieval.
-
-Refactored Structure:
-- session.py: Session management
-- constituents.py: Index constituent retrieval
-- company.py: Company data
-- _legacy.py: Legacy methods (earnings, financial, consensus) - to be extracted later
-
-The LsegEquityClient class provides the same interface as before, ensuring backwards compatibility.
 """
 
 import pandas as pd
 
 from .company import get_company_data
-from .consensus import (
-    _calculate_fiscal_period_label_simple,
-    get_consensus_estimates,
-    get_consensus_estimates_multi,
-)
+from .consensus import get_consensus_estimates, get_consensus_estimates_multi
 from .constituents import (
     AVAILABLE_INDICES,
     get_available_indices,
@@ -40,23 +26,7 @@ class LsegEquityClient(SessionManager):
     - Retrieving market data (prices, market caps)
     - Getting earnings data and estimates
     - Accessing financial ratios and analyst targets
-
-    The client is modular - refactored methods use focused submodules,
-    while some methods remain in legacy code temporarily.
     """
-
-    def __init__(self, auto_open: bool = True):
-        """
-        Initialize LSEG client.
-
-        Args:
-            auto_open: Automatically open LSEG session (default: True)
-        """
-        super().__init__(auto_open=auto_open)
-
-    # ========================================================================
-    # REFACTORED METHODS - Using new modular structure
-    # ========================================================================
 
     @staticmethod
     def get_available_indices() -> dict[str, dict[str, str]]:
@@ -89,10 +59,6 @@ class LsegEquityClient(SessionManager):
     ) -> pd.DataFrame:
         """Fetch basic company data for given tickers."""
         return get_company_data(tickers, fields, as_of_date)
-
-    # ========================================================================
-    # REFACTORED METHODS - Using new modular functions
-    # ========================================================================
 
     def get_earnings_data(
         self,
@@ -157,12 +123,6 @@ class LsegEquityClient(SessionManager):
         return get_consensus_estimates_multi(
             tickers, periods, as_of_date, include_company_name=include_company_name
         )
-
-    def _calculate_fiscal_period_label_simple(
-        self, period_end_date: pd.Timestamp, period_type: str | None = None
-    ) -> str:
-        """Calculate fiscal period label from period end date."""
-        return _calculate_fiscal_period_label_simple(period_end_date, period_type)
 
 
 # Backwards compatibility alias

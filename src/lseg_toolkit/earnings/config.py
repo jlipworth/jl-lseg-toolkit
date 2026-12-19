@@ -2,6 +2,7 @@
 Configuration for earnings report generation.
 """
 
+from calendar import monthrange
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
@@ -11,17 +12,24 @@ from ..client.config import validate_market_caps
 from ..exceptions import ConfigurationError
 
 
-def _default_start_date() -> datetime:
-    """Get default start date (Monday of current week)."""
-    today = datetime.now()
-    return today - timedelta(days=today.weekday())
+def get_date_range_for_timeframe(timeframe: str) -> tuple[datetime, datetime]:
+    """Return the inclusive calendar dates for a predefined report period."""
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
 
-
-def _default_end_date() -> datetime:
-    """Get default end date (Sunday of current week)."""
-    today = datetime.now()
-    start = today - timedelta(days=today.weekday())
-    return start + timedelta(days=6)
+    if timeframe == "today":
+        return (today, today)
+    if timeframe == "tomorrow":
+        tomorrow = today + timedelta(days=1)
+        return (tomorrow, tomorrow)
+    if timeframe in {"week", "next-week"}:
+        monday = today - timedelta(days=today.weekday())
+        if timeframe == "next-week":
+            monday += timedelta(days=7)
+        return monday, monday + timedelta(days=6)
+    if timeframe == "month":
+        last_day = monthrange(today.year, today.month)[1]
+        return today.replace(day=1), today.replace(day=last_day)
+    raise ConfigurationError(f"Unknown timeframe: {timeframe}")
 
 
 @dataclass
@@ -43,8 +51,12 @@ class EarningsConfig:
     index: str = "SPX"
     min_market_cap: float | None = None
     max_market_cap: float | None = None
-    start_date: datetime = field(default_factory=_default_start_date)
-    end_date: datetime = field(default_factory=_default_end_date)
+    start_date: datetime = field(
+        default_factory=lambda: get_date_range_for_timeframe("week")[0]
+    )
+    end_date: datetime = field(
+        default_factory=lambda: get_date_range_for_timeframe("week")[1]
+    )
     timezone: str = "US/Eastern"
     output_dir: str = "exports"
     consensus_date: datetime = field(init=False)

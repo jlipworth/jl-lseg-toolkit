@@ -19,7 +19,7 @@ from lseg_toolkit.timeseries.pipeline import (
     TimeSeriesExtractionPipeline,
 )
 from lseg_toolkit.timeseries.rolling import (
-    _detect_roll_dates_expiry,
+    _detect_roll_dates_fixed,
     _ordered_contracts,
 )
 
@@ -136,7 +136,7 @@ def test_roll_order_is_chronological_not_month_code_order():
             ("TYM26", "2026-06-19"),
         ]
     }
-    events = _detect_roll_dates_expiry(data)
+    events = _detect_roll_dates_fixed(data, days_before=0)
     assert [(e[1], e[2]) for e in events] == [("TYZ25", "TYH26"), ("TYH26", "TYM26")]
     assert _ordered_contracts({"TYH6": frame(), "TYZ5^2": frame()}) == [
         "TYZ5^2",
@@ -470,7 +470,7 @@ def test_one_bad_rank_does_not_abort_strip():
     with (
         patch("lseg_toolkit.timeseries.pipeline.get_client"),
         patch(
-            "lseg_toolkit.timeseries.pipeline.fetch_fed_funds_daily",
+            "lseg_toolkit.timeseries.fed_funds.fetch_fed_funds_daily",
             side_effect=[frame(), DataRetrievalError("bad rank"), frame()],
         ),
         patch.object(

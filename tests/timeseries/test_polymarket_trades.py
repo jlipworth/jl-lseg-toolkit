@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import httpx
+import pytest
 
 from lseg_toolkit.timeseries.prediction_markets.polymarket.trades import (
     aggregate_daily_candles,
@@ -43,6 +44,12 @@ class TestParseTrade:
     def test_parse_trade_from_iso_timestamp(self):
         trade = parse_trade(sample_trade(timestamp="2026-03-21T16:18:07Z"))
         assert trade.timestamp == datetime(2026, 3, 21, 16, 18, 7, tzinfo=UTC)
+
+    def test_trade_timestamp_normalizes_offset_and_naive_values(self):
+        for value in ("2026-03-22T01:00:00+02:00", "2026-03-21T23:00:00", "1774134000"):
+            trade = parse_trade(sample_trade(timestamp=value))
+            assert trade.timestamp == datetime(2026, 3, 21, 23, tzinfo=UTC)
+            assert trade.timestamp.tzinfo is UTC
 
 
 class TestConditionTradeFetch:
@@ -113,12 +120,9 @@ class TestConditionTradeFetch:
             response=response,
         )
 
-        try:
+        with pytest.raises(httpx.HTTPStatusError) as error:
             get_condition_trades(client, condition_id="cond-1", limit=1)
-        except httpx.HTTPStatusError as exc:
-            assert exc.response.status_code == 400
-        else:
-            raise AssertionError("Expected HTTPStatusError on initial page")
+        assert error.value.response.status_code == 400
 
     def test_get_last_trade_times_by_token_tolerates_deep_offset_400(self):
         client = MagicMock()

@@ -23,14 +23,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
-from itertools import batched
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -38,57 +35,25 @@ import pandas as pd
 from lseg_toolkit.exceptions import DataRetrievalError, InstrumentNotFoundError
 from lseg_toolkit.timeseries import storage
 from lseg_toolkit.timeseries._registry import InstrumentRegistry as InstrumentRegistry
-from lseg_toolkit.timeseries.calendars import sessions_in_range
+from lseg_toolkit.timeseries._registry import get_registry as get_registry
+from lseg_toolkit.timeseries.calendars import _schedule as _schedule
 from lseg_toolkit.timeseries.client import LSEGDataClient, get_client
-
-# Preserve the original cache module's constants for callers importing them here.
-from lseg_toolkit.timeseries.constants import (  # noqa: F401
-    ASIAN_BOND_FUTURES_MAPPING,
-    BENCHMARK_FIXINGS,
-    COMMODITY_FUTURES_MAPPING,
-    EQUITY_INDEX_RICS,
-    EUR_FRA_TENORS,
-    EUR_IRS_TENORS,
-    EUR_OIS_TENORS,
-    EURIBOR_RICS,
-    EUROPEAN_FUTURES_MAPPING,
-    FRA_CURRENCIES,
-    FRA_TENORS,
-    FX_FUTURES_MAPPING,
-    FX_SPOT_RICS,
-    G7_IRS_CURRENCIES,
-    G7_IRS_TENORS,
-    G7_OIS_CURRENCIES,
-    G7_OIS_TENORS,
-    GBP_FRA_TENORS,
-    GBP_IRS_TENORS,
-    GBP_OIS_TENORS,
-    INDEX_FUTURES_MAPPING,
-    SOFR_FIXING_RICS,
-    SOVEREIGN_YIELD_RICS,
-    STIR_CME_TO_LSEG,
-    STIR_FUTURES_RICS,
-    TREASURY_FUTURES_MAPPING,
-    USD_DEPOSIT_TENORS,
-    USD_FRA_TENORS,
-    USD_IRS_TENORS,
-    USD_OIS_TENORS,
-    USD_REPO_RICS,
-    VOLATILITY_INDEX_RICS,
-    get_eur_ois_ric,
+from lseg_toolkit.timeseries.constants import (
+    TREASURY_FUTURES_MAPPING as TREASURY_FUTURES_MAPPING,
 )
 from lseg_toolkit.timeseries.enums import AssetClass, DataShape, Granularity
-from lseg_toolkit.timeseries.fed_funds import (
-    fetch_fed_funds_daily,
-    fetch_fed_funds_hourly,
-    fetch_fed_funds_strip,
-    parse_ff_continuous_rank,
+from lseg_toolkit.timeseries.fetch import (
+    _clamp_frame,
+    fetch_grouped_history,
 )
 from lseg_toolkit.timeseries.fetch import (
-    _call_get_history,
-    _clamp_frame,
-    _lseg_history_bounds,
-    _split_multi_ric_response,
+    _fetch_ff_batch as _fetch_ff_batch,
+)
+from lseg_toolkit.timeseries.fetch import (
+    fetch_batch_history as fetch_batch_history,
+)
+from lseg_toolkit.timeseries.fetch import (
+    fetch_single_history as fetch_single_history,
 )
 from lseg_toolkit.timeseries.storage import (
     FieldMapper,
@@ -197,170 +162,6 @@ class CacheConfig:
     ) = None
 
 
-# Module-level singleton registry
-_registry: InstrumentRegistry | None = None
-
-
-def get_registry() -> InstrumentRegistry:
-    """Get the instrument registry singleton."""
-    global _registry
-    if _registry is None:
-        _registry = InstrumentRegistry()
-    return _registry
-
-
-def _single_frame(raw: pd.DataFrame, ric: str, start: date, end: date) -> pd.DataFrame:
-    if isinstance(raw.index, pd.MultiIndex) or "Instrument" in raw:
-        frames = _split_multi_ric_response(raw, {ric: ric})
-        if not raw.empty and ric not in frames:
-            raise DataRetrievalError(f"No usable history for {ric}")
-        raw = frames.get(ric, pd.DataFrame())
-    return _clamp_frame(FieldMapper.single_instrument(raw, ric), start, end)
-
-
-def fetch_single_history(
-    client: LSEGDataClient, ric: str, start: date, end: date, granularity: Granularity
-) -> pd.DataFrame:
-    """Fetch one cache or scheduler chunk with strict provider response handling."""
-    req_start, req_end = _lseg_history_bounds(start, end, granularity)
-    rank = parse_ff_continuous_rank(ric)
-    if rank is None:
-        raw = _call_get_history(
-            client,
-            rics=ric,
-            start=req_start,
-            end=req_end,
-            fields=None,
-            interval=granularity.value,
-            raise_on_none=True,
-        )
-        return _single_frame(raw, ric, start, end)
-
-    fetch = {
-        Granularity.DAILY: fetch_fed_funds_daily,
-        Granularity.HOURLY: fetch_fed_funds_hourly,
-    }.get(granularity)
-    if fetch is None:
-        raise DataRetrievalError(f"{ric} supports only daily/hourly extraction")
-    had_rows = False
-
-    def get_history(**kwargs: Any) -> pd.DataFrame:
-        nonlocal had_rows
-        kwargs["raise_on_none"] = True
-        raw = _call_get_history(client, **kwargs)
-        frame = _single_frame(raw, kwargs["rics"], start, end)
-        had_rows = not frame.empty
-        return frame
-
-    view: Any = SimpleNamespace(get_history=get_history)
-    result = fetch(view, start, end, rank=rank)
-    if had_rows and result.empty:
-        raise DataRetrievalError(f"No usable Fed Funds prices for {ric}")
-    return _clamp_frame(result, start, end)
-
-
-def _fetch_ff_batch(
-    client: LSEGDataClient,
-    ranks: list[int],
-    start: date,
-    end: date,
-    interval: str,
-    fetch_strip: Callable[..., dict[str, pd.DataFrame]],
-) -> dict[str, pd.DataFrame | Exception]:
-    """Keep successful strip members when the strip's own single-RIC retry fails."""
-    errors: dict[str, Exception] = {}
-
-    def get_history(**kwargs: Any) -> pd.DataFrame:
-        kwargs["raise_on_none"] = True
-        try:
-            return _call_get_history(client, **kwargs)
-        except Exception as exc:
-            ric = kwargs["rics"]
-            if not isinstance(ric, str):
-                raise
-            # Let the strip finish normalizing the other ranks, then restore this error.
-            errors[ric] = exc
-            return pd.DataFrame()
-
-    view = SimpleNamespace(get_history=get_history)
-    frames = fetch_strip(view, start, end, ranks=ranks, interval=interval)
-    return {**frames, **errors}
-
-
-def fetch_batch_history(
-    client: LSEGDataClient,
-    rics: list[str],
-    start: date,
-    end: date,
-    granularity: Granularity,
-    *,
-    max_batch_size: int | None = None,
-) -> dict[str, pd.DataFrame | Exception]:
-    """Fetch compatible histories, isolating SDK failures to individual RICs."""
-    if max_batch_size is None:
-        limit = getattr(getattr(client, "config", None), "max_rics_per_request", None)
-        max_batch_size = limit if isinstance(limit, int) else 100
-    req_start, req_end = _lseg_history_bounds(start, end, granularity)
-    regular: list[str] = []
-    funds: dict[str, int] = {}
-    for ric in dict.fromkeys(rics):
-        rank = parse_ff_continuous_rank(ric)
-        if rank is None:
-            regular.append(ric)
-        else:
-            funds[ric] = rank
-
-    results: dict[str, pd.DataFrame | Exception] = {}
-    for group in (regular, list(funds)):
-        for chunk in batched(group, max_batch_size):
-            if len(chunk) == 1:
-                continue
-            try:
-                if chunk[0] in funds:
-                    strip = _fetch_ff_batch(
-                        client,
-                        [funds[ric] for ric in chunk],
-                        start,
-                        end,
-                        granularity.value,
-                        fetch_fed_funds_strip,
-                    )
-                    frames = {ric: strip.get(f"FFc{funds[ric]}") for ric in chunk}
-                else:
-                    raw = _call_get_history(
-                        client,
-                        rics=list(chunk),
-                        start=req_start,
-                        end=req_end,
-                        fields=None,
-                        interval=granularity.value,
-                        raise_on_none=True,
-                    )
-                    frames = dict(
-                        _split_multi_ric_response(raw, {ric: ric for ric in chunk})
-                    )
-                for ric, frame in frames.items():
-                    if isinstance(frame, Exception):
-                        results[ric] = frame
-                    elif frame is not None:
-                        frame = _single_frame(frame, ric, start, end)
-                        if not frame.empty:
-                            results[ric] = frame
-            except Exception as exc:
-                # A single invalid RIC can crash the SDK's whole frame builder.
-                logger.warning("Retrying unresolved histories individually: %s", exc)
-
-    for ric in rics:
-        if ric not in results:
-            try:
-                results[ric] = fetch_single_history(
-                    client, ric, start, end, granularity
-                )
-            except Exception as exc:
-                results[ric] = exc
-    return {ric: results[ric] for ric in rics}
-
-
 @dataclass
 class DateGap:
     """Represents a gap in stored data."""
@@ -372,19 +173,6 @@ class DateGap:
     def days(self) -> int:
         """Number of days in the gap."""
         return (self.end - self.start).days + 1
-
-
-def _schedule(
-    symbol: str, start: date, end: date, granularity: Granularity, exchange: str | None
-) -> pd.DatetimeIndex | None:
-    if granularity != Granularity.DAILY:
-        return None
-    if exchange is None and (
-        symbol in TREASURY_FUTURES_MAPPING
-        or re.sub(r"c\d+$", "", symbol) in TREASURY_FUTURES_MAPPING.values()
-    ):
-        exchange = "CME"
-    return sessions_in_range(exchange, start, end) if exchange else None
 
 
 def _scheduled_gaps(
@@ -660,7 +448,6 @@ class DataCache:
         end_date = date.fromisoformat(end) if isinstance(end, str) else end
         results: dict[str, FetchResult] = {}
         states: list[_CacheState] = []
-        groups: dict[tuple[date, date, bool], list[tuple[_CacheState, DateGap]]] = {}
         for ric in dict.fromkeys(rics):
             if self.config.validate_instruments:
                 try:
@@ -672,35 +459,35 @@ class DataCache:
                     continue
             state = self._read_cache_state(ric, start_date, end_date, granularity)
             states.append(state)
-            is_ff = parse_ff_continuous_rank(state.provider) is not None
-            for gap in state.gaps:
-                groups.setdefault((gap.start, gap.end, is_ff), []).append((state, gap))
 
-        for (first, last, _), tasks in groups.items():
-            providers = list(dict.fromkeys(state.provider for state, _ in tasks))
-            batch = {}
-            if len(providers) > 1 and "_fetch_from_lseg" not in vars(self):
-                batch = fetch_batch_history(
-                    self.client, providers, first, last, granularity
-                )
-            for state, gap in tasks:
-                try:
-                    raw = (
-                        batch[state.provider]
-                        if batch
-                        else self._fetch_from_lseg(
-                            state.provider, first, last, granularity
-                        )
-                    )
-                    if isinstance(raw, Exception):
-                        raise raw
-                    frame = FieldMapper.provider_frame(raw, state.shape, state.provider)
-                    state.fetched.append((gap, _clamp_frame(frame, first, last)))
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to fetch %s for gap %s: %s", state.ric, gap, exc
-                    )
-                    state.errors.append(f"{first}..{last}: {exc}")
+        requests = (
+            (state, state.provider, gap.start, gap.end)
+            for state in states
+            for gap in state.gaps
+        )
+
+        def fetch_one(
+            state: _CacheState, first: date, last: date, interval: Granularity
+        ) -> pd.DataFrame:
+            return self._fetch_from_lseg(state.provider, first, last, interval)
+
+        for state, first, last, raw in fetch_grouped_history(
+            self.client,
+            requests,
+            granularity,
+            fetch_one=fetch_one,
+            # A custom fetcher must handle every request, including grouped gaps.
+            max_batch_size=1 if "_fetch_from_lseg" in vars(self) else None,
+        ):
+            gap = DateGap(first, last)
+            try:
+                if isinstance(raw, Exception):
+                    raise raw
+                frame = FieldMapper.provider_frame(raw, state.shape, state.provider)
+                state.fetched.append((gap, _clamp_frame(frame, first, last)))
+            except Exception as exc:
+                logger.warning("Failed to fetch %s for gap %s: %s", state.ric, gap, exc)
+                state.errors.append(f"{first}..{last}: {exc}")
 
         for state in states:
             results[state.ric] = self._finish_fetch(state)

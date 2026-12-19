@@ -25,11 +25,6 @@ _ROW_RE = re.compile(
 )
 
 
-def fetch_fomc_calendar_html(url: str = FED_FOMC_CALENDAR_URL) -> str:
-    """Fetch the official Federal Reserve FOMC calendar page."""
-    return fetch_html(url)
-
-
 def _parse_month_range(month_text: str) -> tuple[int, int]:
     parts = [
         part.strip().lower() for part in month_text.replace("&nbsp;", " ").split("/")
@@ -101,5 +96,5 @@ def fetch_future_fomc_meetings(
     url: str = FED_FOMC_CALENDAR_URL,
 ) -> list[FOMCMeeting]:
     """Fetch and parse future scheduled FOMC meetings from the Fed website."""
-    html = fetch_fomc_calendar_html(url)
+    html = fetch_html(url)
     return parse_future_fomc_meetings(html, today=today)

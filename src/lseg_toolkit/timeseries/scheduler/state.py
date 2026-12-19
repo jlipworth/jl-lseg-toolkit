@@ -16,6 +16,16 @@ if TYPE_CHECKING:
 
     import psycopg
 
+_JOB_COLUMNS = (
+    "id, name, description, instrument_group, granularity, "
+    "schedule_cron, priority, enabled, lookback_days, max_chunk_days"
+)
+_STATE_COLUMNS = (
+    "id, job_id, instrument_id, last_success_date, "
+    "last_attempt_at, last_success_at, consecutive_failures, "
+    "next_retry_at, error_message"
+)
+
 # =============================================================================
 # Job Operations
 # =============================================================================
@@ -27,9 +37,8 @@ def get_all_jobs(
     """List job definitions, optionally filtering out disabled jobs."""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT id, name, description, instrument_group, granularity,
-                   schedule_cron, priority, enabled, lookback_days, max_chunk_days
+            f"""
+            SELECT {_JOB_COLUMNS}
             FROM scheduler_jobs
             WHERE NOT %s OR enabled
             ORDER BY priority, name
@@ -48,9 +57,8 @@ def get_job_by_name(conn: psycopg.Connection[dict[str, Any]], name: str) -> dict
     """Get job definition by name."""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT id, name, description, instrument_group, granularity,
-                   schedule_cron, priority, enabled, lookback_days, max_chunk_days
+            f"""
+            SELECT {_JOB_COLUMNS}
             FROM scheduler_jobs
             WHERE name = %s
         """,
@@ -63,9 +71,8 @@ def get_job_by_id(conn: psycopg.Connection[dict[str, Any]], job_id: int) -> dict
     """Get job definition by ID."""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT id, name, description, instrument_group, granularity,
-                   schedule_cron, priority, enabled, lookback_days, max_chunk_days
+            f"""
+            SELECT {_JOB_COLUMNS}
             FROM scheduler_jobs
             WHERE id = %s
         """,
@@ -162,10 +169,8 @@ def get_instrument_state(
     """Get extraction state for a specific instrument in a job."""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT id, job_id, instrument_id, last_success_date,
-                   last_attempt_at, last_success_at, consecutive_failures,
-                   next_retry_at, error_message
+            f"""
+            SELECT {_STATE_COLUMNS}
             FROM scheduler_state
             WHERE job_id = %s AND instrument_id = %s
         """,
@@ -182,10 +187,8 @@ def get_instrument_states_batch(
         return {}
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT id, job_id, instrument_id, last_success_date,
-                   last_attempt_at, last_success_at, consecutive_failures,
-                   next_retry_at, error_message
+            f"""
+            SELECT {_STATE_COLUMNS}
             FROM scheduler_state
             WHERE job_id = %s AND instrument_id = ANY(%s)
             """,
@@ -317,26 +320,6 @@ def get_state_summary(
         return list(cur.fetchall())
 
 
-def get_instruments_ready_for_retry(
-    conn: psycopg.Connection[dict[str, Any]], job_id: int
-) -> list[dict]:
-    """Get instruments that are past their retry time."""
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT s.*, i.symbol
-            FROM scheduler_state s
-            JOIN instruments i ON s.instrument_id = i.id
-            WHERE s.job_id = %s
-              AND s.consecutive_failures > 0
-              AND s.next_retry_at <= NOW()
-            ORDER BY s.next_retry_at
-        """,
-            [job_id],
-        )
-        return list(cur.fetchall())
-
-
 def reset_instrument_failures(
     conn: psycopg.Connection[dict[str, Any]], job_id: int, instrument_id: int
 ) -> None:
@@ -461,17 +444,4 @@ def get_recent_runs(
         """,
             [job_id, job_id, limit],
         )
-        return list(cur.fetchall())
-
-
-def get_running_jobs(conn: psycopg.Connection[dict[str, Any]]) -> list[dict]:
-    """Get currently running jobs."""
-    with conn.cursor() as cur:
-        cur.execute("""
-            SELECT r.*, j.name as job_name
-            FROM scheduler_runs r
-            JOIN scheduler_jobs j ON r.job_id = j.id
-            WHERE r.status = 'running'
-            ORDER BY r.started_at
-        """)
         return list(cur.fetchall())

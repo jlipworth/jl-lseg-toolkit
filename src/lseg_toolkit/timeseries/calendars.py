@@ -1,18 +1,22 @@
 """
 Exchange calendar utilities for trading day calculations.
 
-Provides helpers for determining trading days, LSEG continuous
-contract roll dates, and LSEG/CME session dates for intraday data.
+Provides helpers for determining trading days, expected schedules, and
+LSEG/CME session dates for intraday data.
 """
 
 from __future__ import annotations
 
+import re
 from datetime import date, timedelta
 from functools import lru_cache
 from typing import Literal
 
 import exchange_calendars as xcals
 import pandas as pd
+
+from .constants import TREASURY_FUTURES_MAPPING
+from .enums import Granularity
 
 # Supported exchange codes
 ExchangeCode = Literal["CME", "NYSE", "EUREX", "ICE"]
@@ -135,41 +139,14 @@ def get_lseg_cme_session_dates(index: pd.Index) -> pd.Series:
     return pd.Series((timestamps + pd.Timedelta(hours=2)).date, index=index)
 
 
-def get_lseg_continuous_roll_dates(
-    start_year: int,
-    end_year: int,
-    frequency: Literal["monthly", "quarterly"] = "monthly",
-    exchange: ExchangeCode = "CME",
-) -> list[date]:
-    """
-    Get LSEG continuous contract roll dates for a range of years.
-
-    LSEG continuous contracts (e.g., FFc1, SRAc1) switch to the new
-    front contract on the first trading day of each roll period.
-    This is NOT the same as actual exchange roll conventions.
-
-    Monthly products (Fed Funds) roll every month.
-    Quarterly products (SOFR, Euribor) roll in Mar, Jun, Sep, Dec.
-
-    Args:
-        start_year: First year
-        end_year: Last year (inclusive)
-        frequency: 'monthly' or 'quarterly'
-        exchange: Exchange code (default: CME)
-
-    Returns:
-        List of roll dates in chronological order
-
-    Example:
-        >>> get_lseg_continuous_roll_dates(2024, 2024, "monthly", "CME")
-        [date(2024, 1, 2), date(2024, 2, 1), ...]  # 12 dates
-    """
-    months = [3, 6, 9, 12] if frequency == "quarterly" else list(range(1, 13))
-
-    roll_dates = []
-    for year in range(start_year, end_year + 1):
-        for month in months:
-            roll_date = first_trading_day_of_month(year, month, exchange)
-            roll_dates.append(roll_date)
-
-    return roll_dates
+def _schedule(
+    symbol: str, start: date, end: date, granularity: Granularity, exchange: str | None
+) -> pd.DatetimeIndex | None:
+    if granularity != Granularity.DAILY:
+        return None
+    if exchange is None and (
+        symbol in TREASURY_FUTURES_MAPPING
+        or re.sub(r"c\d+$", "", symbol) in TREASURY_FUTURES_MAPPING.values()
+    ):
+        exchange = "CME"
+    return sessions_in_range(exchange, start, end) if exchange else None

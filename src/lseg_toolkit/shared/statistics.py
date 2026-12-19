@@ -10,6 +10,14 @@ from typing import Any
 import pandas as pd
 
 
+def normalize_sector_series(
+    series: pd.Series, default: str | None = "Unknown"
+) -> pd.Series:
+    """Trim sector names and group missing labels, optionally retaining nulls."""
+    sectors = series.astype("string").str.strip().fillna("")
+    return sectors.mask(sectors.str.lower().isin(["", "nan"]), default)
+
+
 def calculate_summary_statistics(
     df: pd.DataFrame,
     sector_col: str | None = None,
@@ -42,7 +50,7 @@ def calculate_summary_statistics(
     }
 
     if sector_col and sector_col in df.columns:
-        stats["Total Sectors"] = df[sector_col].nunique()
+        stats["Total Sectors"] = normalize_sector_series(df[sector_col]).nunique()
 
     if market_cap_col and market_cap_col in df.columns:
         market_caps = df[market_cap_col].dropna()
@@ -83,8 +91,7 @@ def calculate_sector_breakdown(
         return {}
 
     total = len(df)
-    sectors = df[sector_col].astype("string").str.strip().fillna("")
-    sectors = sectors.mask(sectors.str.lower().isin(["", "nan"]), "Unknown")
+    sectors = normalize_sector_series(df[sector_col])
     has_caps = market_cap_col is not None and market_cap_col in df.columns
     if has_caps:
         caps = df[market_cap_col] / market_cap_divisor

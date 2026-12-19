@@ -4,14 +4,13 @@ Supported Bloomberg JGB yields workflow.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from datetime import date
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from .connection import BloombergSession
-from .normalize import add_extraction_metadata, rank_rows, supported_values
+from .connection import BloombergSession, _fetch_dataset
+from .normalize import normalize_prices, rank_rows, supported_values
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -66,22 +65,13 @@ def _normalize(
     columns = _HISTORY if historical else _SNAPSHOT
     if df.empty:
         return df.reindex(columns=columns)
-    result = df.rename(
-        columns={
-            "security": "ticker",
-            "PX_LAST": "yield",
-            "NAME": "name",
-            "LAST_UPDATE": "last_update",
-        }
-    )
+    result = normalize_prices(df, "yield", historical=historical)
     result["tenor"] = result["ticker"].map(
         {ticker: tenor for tenor, ticker in tickers.items()}
     )
     result["currency"] = JGB_CURRENCY
     result["instrument"] = JGB_INSTRUMENT
     result["source"] = JGB_SOURCE
-    if not historical:
-        result = add_extraction_metadata(result)
     return rank_rows(result.reindex(columns=columns), tenor=JGB_TENOR_ORDER)
 
 
@@ -90,8 +80,7 @@ def extract_jgb_snapshot(
 ) -> pd.DataFrame:
     """Fetch current JGB yields from Bloomberg."""
     tickers = get_jgb_tickers(tenors)
-    with BloombergSession() if session is None else nullcontext(session) as client:
-        frame = client.get_reference_data(list(tickers.values()), JGB_FIELDS)
+    frame = _fetch_dataset(session, list(tickers.values()), JGB_FIELDS)
     return _normalize(frame, tickers, historical=False)
 
 
@@ -104,11 +93,11 @@ def extract_jgb_historical(
 ) -> pd.DataFrame:
     """Fetch historical JGB yields from Bloomberg."""
     tickers = get_jgb_tickers(tenors)
-    with BloombergSession() if session is None else nullcontext(session) as client:
-        frame = client.get_historical_data(
-            list(tickers.values()),
-            ["PX_LAST"],
-            start_date=start_date,
-            end_date=end_date,
-        )
+    frame = _fetch_dataset(
+        session,
+        list(tickers.values()),
+        JGB_FIELDS,
+        start_date=start_date,
+        end_date=end_date,
+    )
     return _normalize(frame, tickers, historical=True)

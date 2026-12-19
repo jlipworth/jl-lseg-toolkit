@@ -44,10 +44,6 @@ _DATE_FULL_RE = re.compile(
 )
 
 
-def fetch_boe_calendar_html(url: str = BOE_CALENDAR_URL) -> str:
-    return fetch_html(url)
-
-
 def parse_future_boe_meetings(
     html: str,
     *,
@@ -86,4 +82,4 @@ def parse_future_boe_meetings(
 def fetch_future_boe_meetings(
     *, today: date | None = None, url: str = BOE_CALENDAR_URL
 ) -> list[BoEMeeting]:
-    return parse_future_boe_meetings(fetch_boe_calendar_html(url), today=today)
+    return parse_future_boe_meetings(fetch_html(url), today=today)

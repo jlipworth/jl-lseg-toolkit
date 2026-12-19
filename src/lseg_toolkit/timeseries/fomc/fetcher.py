@@ -11,13 +11,12 @@ import httpx
 from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries._meetings import fred, history
 from lseg_toolkit.timeseries._meetings.calendar import calendar_client, calendar_text
-from lseg_toolkit.timeseries._meetings.fred import FRED_BASE_URL, get_fred_api_key
+from lseg_toolkit.timeseries._meetings.fred import get_fred_api_key
 from lseg_toolkit.timeseries.fomc.calendar_scraper import (
     FED_FOMC_CALENDAR_URL,
     fetch_future_fomc_meetings,
 )
 from lseg_toolkit.timeseries.fomc.models import FOMCMeeting
-from lseg_toolkit.timeseries.fomc.models import RateDecision as RateDecision
 
 
 def fetch_fed_funds_rate_history(
@@ -35,8 +34,6 @@ def fetch_fed_funds_rate_history(
         get_fred_api_key() if api_key is None else api_key,
         start_date,
         end_date,
-        base_url=FRED_BASE_URL,
-        client_factory=httpx.Client,
     )
     upper, lower = series["DFEDTARU"], series["DFEDTARL"]
     return [
@@ -140,7 +137,4 @@ def fetch_fomc_meetings(
 
 def fetch_all_fomc_meetings(api_key: str | None = None) -> list[FOMCMeeting]:
     """Fetch complete FOMC meeting history plus future scheduled meetings."""
-    return fetch_fomc_meetings(
-        api_key=api_key,
-        allow_missing_rate_history=False,
-    )
+    return fetch_fomc_meetings(api_key=api_key)

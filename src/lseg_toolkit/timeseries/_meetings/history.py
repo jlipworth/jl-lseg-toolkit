@@ -4,6 +4,7 @@ import logging
 from bisect import bisect_left
 from collections.abc import Callable, Mapping
 from datetime import date, timedelta
+from math import isfinite
 
 import httpx
 
@@ -14,6 +15,14 @@ from .models import BaseMeeting, RateDecision
 logger = logging.getLogger(__name__)
 # Allow publication delays over weekends and holidays.
 _MAX_DELAY = timedelta(days=7)
+
+
+def parse_rate(value: str | float) -> float:
+    """Reject boolean and non-finite observations from rate providers."""
+    rate = float(value)
+    if isinstance(value, bool) or not isfinite(rate):
+        raise ValueError("Invalid policy rate")
+    return rate
 
 
 def derive_decision_dates(rate_history: dict[date, float]) -> list[date]:
@@ -100,3 +109,13 @@ def fetch_bank_history(
     if not history and not allow_missing:
         raise DataRetrievalError("Empty rate history")
     return history
+
+
+def fetch_rate_derived_meetings[M: BaseMeeting](
+    rates: dict[date, float] | None,
+    build: Callable[[list[date], dict[date, float] | None], list[M]],
+    fetch_schedule: Callable[[], list[M]],
+) -> list[M]:
+    """Combine observed changes in a single rate with upcoming meetings."""
+    dates = derive_decision_dates(rates) if rates else []
+    return with_schedule(build(dates, rates), fetch_schedule)

@@ -14,46 +14,17 @@ from lseg_toolkit.excel import ExcelExporter
 class TestExcelExporter:
     """Test cases for ExcelExporter."""
 
-    def test_generate_filename_with_date(self):
-        """Test filename generation with date stamp."""
-        filename = ExcelExporter.generate_filename("test_report")
-        assert filename.startswith("test_report_")
-        assert filename.endswith(".xlsx")
-
-    def test_generate_filename_without_date(self):
-        """Test filename generation without date stamp."""
-        filename = ExcelExporter.generate_filename("test_report", include_date=False)
-        assert filename == "test_report.xlsx"
-
-    def test_summary_sheet_basic(self, tmp_path):
-        """Test basic summary sheet creation."""
-        output_file = tmp_path / "test_summary.xlsx"
-
-        params = {
-            "Index": "SPX",
-            "Start Date": "2025-10-27",
-            "End Date": "2025-11-03",
-            "Timezone": "US/Eastern",
-        }
-
-        stats = {
-            "Total Companies": 50,
-            "Total Sectors": 5,
-            "Avg Market Cap (M)": 150000.0,
-            "Median Market Cap (M)": 120000.0,
-        }
-
-        with ExcelExporter(output_file) as exporter:
-            exporter.write_summary_sheet(
-                sheet_name="Summary", params=params, statistics=stats
-            )
-
-        # Verify file was created
-        assert output_file.exists()
-
-        # Verify we can read it back
-        df = pd.read_excel(output_file, sheet_name="Summary", header=None)
-        assert len(df) > 0
+    @pytest.mark.parametrize(
+        ("options", "expected"),
+        [
+            ({}, "test_report_20251027.xlsx"),
+            ({"include_date": False}, "test_report.xlsx"),
+        ],
+    )
+    def test_generate_filename(self, options, expected):
+        with patch("lseg_toolkit.excel.datetime") as clock:
+            clock.now.return_value = datetime(2025, 10, 27)
+            assert ExcelExporter.generate_filename("test_report", **options) == expected
 
     def test_summary_sheet_with_sector_breakdown(self, tmp_path):
         """Test summary sheet with sector breakdown."""
@@ -77,92 +48,46 @@ class TestExcelExporter:
                 sector_breakdown=sector_breakdown,
             )
 
-        # Verify file was created
-        assert output_file.exists()
+        sheet = load_workbook(output_file)["Summary"]
+        values = {row[0]: row[1] for row in sheet.values}
+        assert values["Index"] == "NDX"
+        assert values["Total Companies"] == 30
+        for sector, stats in sector_breakdown.items():
+            assert values[sector] == stats["count"]
 
-        # Verify we can read it back
-        df = pd.read_excel(output_file, sheet_name="Summary", header=None)
-        assert len(df) > 0
-
-        # Check that sector breakdown is present (should find "Technology" somewhere)
-        content = df.to_string()
-        assert "Technology" in content
-        assert "Healthcare" in content
-
-    def test_write_dataframe_basic(self, tmp_path):
-        """Test basic DataFrame writing with formatting."""
-        output_file = tmp_path / "test_dataframe.xlsx"
-
-        # Create sample data
-        data = {
-            "Company": ["Apple Inc", "Microsoft Corp", "Alphabet Inc"],
-            "Ticker": ["AAPL.O", "MSFT.O", "GOOGL.O"],
-            "Market Cap (M)": [3000000.50, 2800000.75, 2000000.25],
-            "P/E Ratio": [35.5, 38.2, 28.9],
-        }
-        df = pd.DataFrame(data)
-
-        with ExcelExporter(output_file) as exporter:
-            exporter.write_dataframe(
-                df=df, sheet_name="Data", include_index=False, auto_width=True
-            )
-
-        # Verify file was created
-        assert output_file.exists()
-
-        # Read back and verify data
-        result_df = pd.read_excel(output_file, sheet_name="Data")
-        assert len(result_df) == 3
-        assert list(result_df.columns) == [
-            "Company",
-            "Ticker",
-            "Market Cap (M)",
-            "P/E Ratio",
-        ]
-        assert result_df["Company"].iloc[0] == "Apple Inc"
-
-    def test_write_dataframe_with_index(self, tmp_path):
-        """Test DataFrame writing with index included."""
-        output_file = tmp_path / "test_dataframe_index.xlsx"
-
-        data = {"Value": [100, 200, 300]}
-        df = pd.DataFrame(data, index=["A", "B", "C"])
-
-        with ExcelExporter(output_file) as exporter:
-            exporter.write_dataframe(df=df, sheet_name="WithIndex", include_index=True)
-
-        # Verify file was created
-        assert output_file.exists()
-
-        # Read back with index
-        result_df = pd.read_excel(output_file, sheet_name="WithIndex", index_col=0)
-        assert len(result_df) == 3
-        assert list(result_df.index) == ["A", "B", "C"]
+    @pytest.mark.parametrize("include_index", [False, True])
+    def test_write_dataframe(self, tmp_path, include_index):
+        path = tmp_path / "data.xlsx"
+        df = pd.DataFrame(
+            {
+                "Company": ["Apple Inc", "Microsoft Corp", "Alphabet Inc"],
+                "Ticker": ["AAPL.O", "MSFT.O", "GOOGL.O"],
+                "Market Cap (M)": [3000000.50, 2800000.75, 2000000.25],
+                "P/E Ratio": [35.5, 38.2, 28.9],
+            }
+        )
+        if include_index:
+            df.index = ["A", "B", "C"]
+        with ExcelExporter(path) as exporter:
+            exporter.write_dataframe(df, sheet_name="Data", include_index=include_index)
+        result = pd.read_excel(
+            path, sheet_name="Data", index_col=0 if include_index else None
+        )
+        pd.testing.assert_frame_equal(result, df)
 
     def test_write_multiple_sheets(self, tmp_path):
-        """Test writing multiple DataFrames to different sheets."""
-        output_file = tmp_path / "test_multi_sheet.xlsx"
-
-        df1 = pd.DataFrame({"A": [1, 2, 3], "B": [4, 5, 6]})
-        df2 = pd.DataFrame({"X": [10, 20], "Y": [30, 40]})
-
-        with ExcelExporter(output_file) as exporter:
-            exporter.write_dataframe(df1, sheet_name="Sheet1")
-            exporter.write_dataframe(df2, sheet_name="Sheet2")
-
-        # Verify file was created
-        assert output_file.exists()
-
-        # Verify both sheets exist
-        xl_file = pd.ExcelFile(output_file)
-        assert "Sheet1" in xl_file.sheet_names
-        assert "Sheet2" in xl_file.sheet_names
-
-        # Verify data in each sheet
-        result_df1 = pd.read_excel(output_file, sheet_name="Sheet1")
-        result_df2 = pd.read_excel(output_file, sheet_name="Sheet2")
-        assert len(result_df1) == 3
-        assert len(result_df2) == 2
+        path = tmp_path / "sheets.xlsx"
+        sheets = {
+            "Sheet1": pd.DataFrame({"A": [1, 2, 3], "B": [4, 5, 6]}),
+            "Sheet2": pd.DataFrame({"X": [10, 20], "Y": [30, 40]}),
+        }
+        with ExcelExporter(path) as exporter:
+            for name, df in sheets.items():
+                exporter.write_dataframe(df, sheet_name=name)
+        result = pd.read_excel(path, sheet_name=None)
+        assert list(result) == list(sheets)
+        for name, df in sheets.items():
+            pd.testing.assert_frame_equal(result[name], df)
 
 
 def test_event_local_date_and_missing_metrics(tmp_path):
@@ -351,3 +276,33 @@ def test_write_dataframe_reuses_sheet_for_positioned_tables(tmp_path):
         2,
     ]
     assert book["Data (2)"]["A2"].value == "A"
+
+
+def test_sector_worksheets_match_summary_for_nan_labels(tmp_path):
+    from lseg_toolkit.shared import (
+        calculate_sector_breakdown,
+        calculate_summary_statistics,
+    )
+
+    frame = pd.DataFrame(
+        {
+            "Sector": ["nan", " NaN ", None, " ", "Unknown", " Tech "],
+            "RIC": list("ABCDEF"),
+        }
+    )
+    stats = calculate_summary_statistics(frame, sector_col="Sector")
+    breakdown = calculate_sector_breakdown(frame, "Sector")
+    path = tmp_path / "sectors.xlsx"
+    with ExcelExporter(path) as exporter:
+        exporter.write_report(
+            frame,
+            sector_col="Sector",
+            params={},
+            statistics=stats,
+            sector_breakdown=breakdown,
+            screener_columns=["RIC"],
+        )
+    book = load_workbook(path)
+    assert book.sheetnames == ["Summary", "Unknown", "Tech"]
+    assert stats["Total Sectors"] == 2
+    assert book["Unknown"].max_row - 1 == breakdown["Unknown"]["count"] == 5

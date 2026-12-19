@@ -8,7 +8,7 @@ import logging
 import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -31,6 +31,8 @@ from lseg_toolkit.timeseries.prediction_markets.storage import (
     upsert_series,
 )
 from lseg_toolkit.timeseries.storage import get_connection
+
+from .._normalize import fomc_meeting_ids, parse_timestamp, parse_utc_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -61,24 +63,6 @@ def parse_market(
     strike_match = _STRIKE_RE.search(ticker)
     strike_value = float(strike_match.group(1)) if strike_match else None
 
-    # Parse timestamps
-    open_time = None
-    if raw.get("open_time"):
-        open_time = datetime.fromisoformat(raw["open_time"].replace("Z", "+00:00"))
-
-    close_time = None
-    if raw.get("close_time"):
-        close_time = datetime.fromisoformat(raw["close_time"].replace("Z", "+00:00"))
-
-    last_trade_time = None
-    last_trade_time_raw = raw.get("last_trade_time")
-    if isinstance(last_trade_time_raw, datetime):
-        last_trade_time = last_trade_time_raw
-    elif isinstance(last_trade_time_raw, str):
-        last_trade_time = datetime.fromisoformat(
-            last_trade_time_raw.replace("Z", "+00:00")
-        )
-
     # Kalshi API v2 uses _dollars/_fp suffixes; fall back to legacy names
     last_price = _field(raw, "last_price", "dollars")
     volume = _field(raw, "volume", "fp")
@@ -101,13 +85,13 @@ def parse_market(
         title=raw.get("title", ""),
         subtitle=raw.get("subtitle"),
         strike_value=strike_value,
-        open_time=open_time,
-        close_time=close_time,
+        open_time=parse_timestamp(raw.get("open_time")),
+        close_time=parse_timestamp(raw.get("close_time")),
         **({"status": status} if status else {}),
         result=raw.get("result") or None,
         settlement_value=_get_price(raw, "settlement_value"),
         last_price=float(last_price) if last_price is not None else None,
-        last_trade_time=last_trade_time,
+        last_trade_time=parse_timestamp(raw.get("last_trade_time")),
         volume=int(float(volume)) if volume is not None else None,
         open_interest=int(float(open_interest)) if open_interest is not None else None,
     )
@@ -122,7 +106,9 @@ def _get_price(d: dict, key: str) -> float | None:
 
 def parse_candlestick(raw: dict, market_id: int) -> Candlestick:
     """Parse a Kalshi API candlestick dict into a Candlestick model."""
-    ts = datetime.fromtimestamp(raw["end_period_ts"], tz=UTC)
+    ts = parse_utc_timestamp(raw["end_period_ts"])
+    if ts is None:
+        raise ValueError("Invalid candlestick end timestamp")
     price = raw.get("price", {})
     yes_bid = raw.get("yes_bid", {})
     yes_ask = raw.get("yes_ask", {})
@@ -297,7 +283,7 @@ def _sync(
     conn: Connection, *, daily: bool, connection_factory: ConnectionFactory | None
 ) -> dict:
     sync_fomc_meetings(conn)
-    meetings = {row["meeting_date"]: row["id"] for row in get_fomc_meetings(conn)}
+    meetings = fomc_meeting_ids(get_fomc_meetings(conn))
     platform_id = seed_kalshi_platform(conn)
     summary: dict = {"platform_id": platform_id, "series": {}, "failed_markets": []}
     client = KalshiClient()

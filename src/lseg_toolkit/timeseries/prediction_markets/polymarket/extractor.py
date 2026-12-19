@@ -10,7 +10,7 @@ import json
 import logging
 from collections.abc import Iterable, Iterator
 from contextlib import nullcontext
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -19,6 +19,7 @@ from psycopg.rows import dict_row
 from lseg_toolkit.timeseries.fomc.storage import get_fomc_meetings
 
 from .._http import Pagination
+from .._normalize import fomc_meeting_ids, parse_timestamp
 from ..models import Market, Series
 from ..schema import seed_polymarket_platform
 from ..storage import (
@@ -54,16 +55,6 @@ def _parse_json_list(value: str | list | None) -> list:
     except json.JSONDecodeError:
         return []
     return parsed if isinstance(parsed, list) else []
-
-
-def _parse_datetime(value: str | None) -> datetime | None:
-    """Parse ISO8601 timestamps used by Polymarket."""
-    if not value:
-        return None
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed
 
 
 def _coerce_int(value: Any) -> int | None:
@@ -230,17 +221,6 @@ def discover_fed_markets(
     return extract_event_markets(events)
 
 
-def _get_fomc_meeting_id_map(conn: psycopg.Connection[dict[str, Any]] | None) -> dict:
-    """Build a date -> meeting id lookup for dry-run linkage suggestions."""
-    if conn is None:
-        return {}
-    return {
-        row["meeting_date"]: row["id"]
-        for row in get_fomc_meetings(conn)
-        if row.get("meeting_date") is not None and row.get("id") is not None
-    }
-
-
 def discover_fed_event_summaries(
     conn: psycopg.Connection[dict[str, Any]] | None = None,
     client: PolymarketClient | None = None,
@@ -260,12 +240,14 @@ def discover_fed_event_summaries(
         active=active,
         closed=closed,
     )
-    fomc_ids_by_date = _get_fomc_meeting_id_map(conn)
+    fomc_ids_by_date = (
+        fomc_meeting_ids(get_fomc_meetings(conn)) if conn is not None else {}
+    )
 
     summaries: list[dict[str, Any]] = []
     for event in events:
         resolution = resolve_market_family(event)
-        close_time = _parse_datetime(event.get("endDate"))
+        close_time = parse_timestamp(event.get("endDate"))
         summaries.append(
             {
                 "event_slug": event.get("slug"),
@@ -367,10 +349,10 @@ def _market_fields(raw: dict, status: str) -> dict[str, Any]:
         "event_slug": event.get("slug") or raw.get("eventSlug"),
         "question_slug": slug,
         "title": raw.get("question") or raw.get("title") or slug or condition,
-        "open_time": _parse_datetime(
+        "open_time": parse_timestamp(
             event.get("startDate") or raw.get("startDate") or raw.get("startDateIso")
         ),
-        "close_time": _parse_datetime(
+        "close_time": parse_timestamp(
             event.get("endDate") or raw.get("endDate") or raw.get("endDateIso")
         ),
         "volume": volume if volume is not None else _coerce_int(raw.get("volume")),
@@ -434,23 +416,6 @@ def parse_market_tokens(
     return markets
 
 
-def parse_markets(
-    raw: dict,
-    platform_id: int,
-    series_id: int | None = None,
-    simplified: dict | None = None,
-    last_trade_times: dict[str, datetime | None] | None = None,
-) -> list[Market]:
-    """Compatibility wrapper naming the token-level output rows as markets."""
-    return parse_market_tokens(
-        raw,
-        platform_id=platform_id,
-        series_id=series_id,
-        simplified=simplified,
-        last_trade_times=last_trade_times,
-    )
-
-
 def _persist_markets(
     conn: psycopg.Connection[dict[str, Any]],
     raw_markets: list[dict],
@@ -489,9 +454,7 @@ def _persist_markets(
     return {
         "platform_id": platform_id,
         "series": len(series_ids),
-        "series_count": len(series_ids),
         "markets": market_count,
-        "market_count": market_count,
     }
 
 

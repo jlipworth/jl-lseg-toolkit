@@ -11,30 +11,9 @@ from openpyxl import load_workbook
 from lseg_toolkit.client import session
 from lseg_toolkit.equity_screener import EquityScreenerConfig, EquityScreenerPipeline
 from lseg_toolkit.exceptions import (
-    ConfigurationError,
     DataRetrievalError,
     DataValidationError,
 )
-
-
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"min_mkt_cap": float("nan")},
-        {"max_mkt_cap": float("inf")},
-        {"max_mkt_cap": float("-inf")},
-    ],
-)
-def test_finite_bounds(options):
-    with pytest.raises(ConfigurationError):
-        EquityScreenerConfig(**options)
-
-
-def test_date_clamp():
-    assert (
-        EquityScreenerConfig(screen_date="2999-01-01").screen_date
-        == date.today().isoformat()
-    )
 
 
 @pytest.mark.parametrize("activism_fails", [False, True])

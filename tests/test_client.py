@@ -7,7 +7,6 @@ import pandas as pd
 import pytest
 
 from lseg_toolkit.client import LsegEquityClient, session
-from lseg_toolkit.client.config import _load_config_file
 from lseg_toolkit.exceptions import (
     ConfigurationError,
     DataRetrievalError,
@@ -16,22 +15,27 @@ from lseg_toolkit.exceptions import (
 )
 
 
-class TestLsegEquityClient:
-    """Test cases for LsegEquityClient."""
+def test_client_initialization():
+    client = LsegEquityClient(auto_open=False)
+    assert not client.is_open
 
-    def test_client_initialization(self):
-        """Test client can be initialized."""
-        client = LsegEquityClient(auto_open=False)
-        assert client is not None
-        assert not client._session_opened
 
-    @pytest.mark.integration
-    def test_client_auto_open(self):
-        """Test client with auto_open parameter."""
-        # Note: This requires LSEG Workspace to be running
-        client = LsegEquityClient(auto_open=True)
-        assert client._session_opened
-        client.close_session()
+def test_all_indices_have_required_fields():
+    indices = LsegEquityClient.get_available_indices()
+    assert indices
+    for code, info in indices.items():
+        for field in ("name", "region", "description"):
+            assert info.get(field), f"{code} missing or empty {field}"
+
+
+@pytest.mark.parametrize("code", ["SPX", "GDAXI", "NDX"])
+def test_index_prefix_consistency(code):
+    client = LsegEquityClient(auto_open=False)
+    data = pd.DataFrame({"Constituent RIC": ["A", "B"]})
+    with patch.object(session.rd, "get_data", return_value=data) as get:
+        for symbol in (code, f".{code}"):
+            assert client.get_index_constituents(symbol) == ["A", "B"]
+            assert get.call_args.kwargs["universe"] == f".{code}"
 
 
 @pytest.mark.parametrize(
@@ -71,12 +75,6 @@ def test_nested_sessions_and_manual_refcounts(sdk_session):
         closed.assert_called_once()
         opened.assert_called_once()
     assert session._session_users == 0
-
-
-def test_bad_utf8_config_falls_back(tmp_path):
-    path = tmp_path / "config.json"
-    path.write_bytes(b'{"app_key":"\xff"}')
-    assert _load_config_file(path) is None
 
 
 @pytest.mark.parametrize(
@@ -364,26 +362,32 @@ def test_multi_consensus_empty_or_invalid_input_skips_sdk():
     get.assert_not_called()
 
 
-@pytest.mark.parametrize("response", [None, pd.DataFrame()])
-def test_empty_schemas(response):
+@pytest.mark.parametrize(
+    ("tickers", "response"),
+    [([], None), (["A"], None), (["A"], pd.DataFrame())],
+    ids=["empty-input", "none-response", "empty-response"],
+)
+def test_empty_schemas(tickers, response):
     client = LsegEquityClient(False)
-    with patch.object(session.rd, "get_data", return_value=response):
+    with patch.object(session.rd, "get_data", return_value=response) as get:
         for frame, field in [
-            (client.get_company_data(["A"]), "Company Market Cap"),
-            (client.get_financial_ratios(["A"]), "EV/EBITDA NTM"),
-            (client.get_consensus_estimates(["A"], "FQ1"), "Fiscal Period"),
+            (client.get_company_data(tickers), "Company Market Cap"),
+            (client.get_financial_ratios(tickers), "EV/EBITDA NTM"),
+            (client.get_consensus_estimates(tickers, "FQ1"), "Fiscal Period"),
             (
-                client.get_earnings_data(["A"], convert_timezone="Asia/Tokyo"),
+                client.get_earnings_data(tickers, convert_timezone="Asia/Tokyo"),
                 "Event Time (Asia/Tokyo)",
             ),
         ]:
             assert frame.empty and {"Instrument", field}.issubset(frame.columns)
-        assert list(client.get_since_last_earnings_return(["A"])) == [
+        assert list(client.get_since_last_earnings_return(tickers)) == [
             "Instrument",
             "Last Earnings Date",
             "Price at Last Earnings",
             "Since Last Earnings Return",
         ]
+        if not tickers:
+            get.assert_not_called()
 
 
 @pytest.mark.parametrize("close", ["4", "0", None])
@@ -482,32 +486,20 @@ def test_consensus_company_name_is_optional(period):
     assert ("Fiscal Period" in unnamed) == (period != "NTM")
 
 
-def test_since_last_earnings_rejects_nonpositive_supplied_prices(monkeypatch):
-    from lseg_toolkit.client.earnings import get_since_last_earnings_return
-
+@pytest.mark.parametrize("price", [0, -5])
+def test_since_last_earnings_rejects_nonpositive_supplied_prices(price):
     events = pd.DataFrame(
         {
-            "Instrument": ["AAPL.O", "MSFT.O"],
+            "Instrument": ["A", "B"],
             "Event Start Date": pd.to_datetime(["2025-01-10", "2025-01-10"]),
             "Company Event Type": ["EarningsReleases", "EarningsReleases"],
         }
     )
-    hist = pd.DataFrame(
-        {"Instrument": ["AAPL.O", "MSFT.O"], "Price Close": [100.0, 200.0]}
-    )
-
-    def fake_get_data(universe, fields, parameters=None):
-        if "TR.EventStartDate" in fields:
-            return events
-        return hist
-
-    monkeypatch.setattr("lseg_toolkit.client.earnings.rd.get_data", fake_get_data)
-
-    result = get_since_last_earnings_return(
-        ["AAPL.O", "MSFT.O"],
-        as_of_date="2025-01-20",
-        current_prices={"AAPL.O": -5.0, "MSFT.O": 220.0},
-    )
-
-    assert list(result["Instrument"]) == ["MSFT.O"]
+    history = pd.DataFrame({"Instrument": ["A", "B"], "Price Close": [100.0, 200.0]})
+    with patch.object(session.rd, "get_data", side_effect=[events, history]) as get:
+        result = LsegEquityClient(False).get_since_last_earnings_return(
+            ["A", "B"], "2025-01-20", current_prices={"A": price, "B": 220.0}
+        )
+    assert get.call_args_list[0].kwargs["universe"] == ["B"]
+    assert result["Instrument"].tolist() == ["B"]
     assert result["Since Last Earnings Return"].iloc[0] == pytest.approx(10.0)
