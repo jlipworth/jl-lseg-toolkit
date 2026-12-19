@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from lseg_toolkit.timeseries.client import ClientConfig
+
 
 @dataclass
 class SchedulerConfig:
@@ -47,6 +49,37 @@ class SchedulerConfig:
 
     # Session health check interval (seconds)
     session_check_interval: int = 300  # 5 minutes
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_workers",
+            "misfire_grace_time",
+            "max_rics_per_batch",
+            "consecutive_failure_threshold",
+            "intraday_retention_days",
+            "default_lookback_days",
+            "default_max_chunk_days",
+            "session_check_interval",
+        ):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive")
+        for name in (
+            "rate_limit_delay",
+            "max_retries",
+            "retry_base_delay",
+            "retry_max_delay",
+        ):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} cannot be negative")
+
+    def client_config(self) -> ClientConfig:
+        """The client counts total attempts, so zero retries still needs one attempt."""
+        return ClientConfig(
+            rate_limit_delay=self.rate_limit_delay,
+            max_rics_per_request=self.max_rics_per_batch,
+            max_retries=max(1, self.max_retries),
+            retry_delay=self.retry_base_delay,
+        )
 
     @classmethod
     def from_env(cls) -> SchedulerConfig:

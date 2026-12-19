@@ -2,9 +2,12 @@
 
 import logging
 import time
+from collections.abc import Callable
 from datetime import datetime
 
 import httpx
+
+from .._http import HTTPTransport, cursor_rows, validate_limits
 
 logger = logging.getLogger(__name__)
 
@@ -21,55 +24,37 @@ _STATUS_ALIASES = {
 }
 
 
-class KalshiClient:
+class KalshiClient(HTTPTransport):
     """Client for Kalshi public market data API.
 
     No authentication required for read endpoints.
     Rate limited to 20 reads/sec (basic tier).
     """
 
-    def __init__(self, base_url: str = KALSHI_BASE_URL) -> None:
+    def __init__(
+        self,
+        base_url: str = KALSHI_BASE_URL,
+        *,
+        http_client: httpx.Client | None = None,
+        sleep: Callable[[float], None] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        super().__init__(
+            http_client=http_client,
+            sleep=sleep or time.sleep,
+            clock=clock or time.monotonic,
+            timeout=DEFAULT_TIMEOUT,
+            interval=THROTTLE_INTERVAL,
+            retries=MAX_RETRIES,
+        )
         self.base_url = base_url
-        self._last_request_time: float = 0.0
-
-    def _throttle(self) -> None:
-        """Enforce minimum interval between requests."""
-        elapsed = time.monotonic() - self._last_request_time
-        if elapsed < THROTTLE_INTERVAL:
-            time.sleep(THROTTLE_INTERVAL - elapsed)
 
     def _request(self, path: str, params: dict | None = None) -> dict:
-        """Make a throttled GET request with retry on 429/5xx."""
-        url = f"{self.base_url}{path}"
+        return self._get_json(f"{self.base_url}{path}", params)
 
-        for attempt in range(MAX_RETRIES):
-            self._throttle()
-            self._last_request_time = time.monotonic()
-
-            resp = httpx.get(url, params=params, timeout=DEFAULT_TIMEOUT)
-
-            if resp.status_code == 429 or resp.status_code >= 500:
-                wait = 2**attempt
-                logger.warning(
-                    "Kalshi %s %s (attempt %d/%d), retrying in %ds",
-                    resp.status_code,
-                    path,
-                    attempt + 1,
-                    MAX_RETRIES,
-                    wait,
-                )
-                time.sleep(wait)
-                continue
-
-            resp.raise_for_status()
-            return resp.json()
-
-        # Final attempt — let it raise
-        self._throttle()
-        self._last_request_time = time.monotonic()
-        resp = httpx.get(url, params=params, timeout=DEFAULT_TIMEOUT)
-        resp.raise_for_status()
-        return resp.json()
+    def get_market(self, ticker: str) -> dict:
+        """Reconcile a known market that left the open-market listing."""
+        return self._request(f"/markets/{ticker}")["market"]
 
     def list_markets(
         self,
@@ -88,10 +73,9 @@ class KalshiClient:
         Returns:
             List of market dicts from Kalshi API.
         """
-        all_markets: list[dict] = []
-        cursor: str | None = None
+        validate_limits(limit)
 
-        while True:
+        def fetch(cursor: str | None) -> tuple[list[dict], str | None]:
             params: dict = {
                 "series_ticker": series_ticker,
                 "limit": limit,
@@ -102,20 +86,9 @@ class KalshiClient:
                 params["cursor"] = cursor
 
             data = self._request("/markets", params=params)
-            markets = data.get("markets", [])
-            all_markets.extend(markets)
+            return data.get("markets", []), data.get("cursor")
 
-            cursor = data.get("cursor", "")
-            if not cursor or not markets:
-                break
-
-        logger.info(
-            "Fetched %d markets for %s (status=%s)",
-            len(all_markets),
-            series_ticker,
-            status,
-        )
-        return all_markets
+        return cursor_rows(fetch)
 
     def get_candlesticks(
         self,
@@ -162,6 +135,7 @@ class KalshiClient:
 
     def get_trades(self, market_ticker: str, limit: int = 1) -> list[dict]:
         """Fetch recent trades for a market, newest first."""
+        validate_limits(limit)
         data = self._request(
             "/markets/trades",
             params={"ticker": market_ticker, "limit": limit},

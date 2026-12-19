@@ -6,13 +6,17 @@ Follows FK dependency order: platform → series → markets → candlesticks.
 
 import logging
 import re
-from datetime import UTC, datetime
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
 from lseg_toolkit.timeseries.fomc import sync_fomc_meetings
+from lseg_toolkit.timeseries.fomc.storage import get_fomc_meetings
 from lseg_toolkit.timeseries.prediction_markets.kalshi.client import KalshiClient
 from lseg_toolkit.timeseries.prediction_markets.models import (
     Candlestick,
@@ -23,6 +27,7 @@ from lseg_toolkit.timeseries.prediction_markets.schema import seed_kalshi_platfo
 from lseg_toolkit.timeseries.prediction_markets.storage import (
     upsert_candlesticks,
     upsert_market,
+    upsert_markets,
     upsert_series,
 )
 from lseg_toolkit.timeseries.storage import get_connection
@@ -33,6 +38,15 @@ SERIES_TICKERS = ["KXFED", "KXFEDDECISION", "KXRATECUTCOUNT"]
 
 # Regex to extract strike value from tickers like KXFED-26JAN-T4.50
 _STRIKE_RE = re.compile(r"-T(\d+\.?\d*)$")
+
+
+type Connection = psycopg.Connection[dict[str, Any]]
+type ConnectionFactory = Callable[[], AbstractContextManager[Connection]]
+
+
+def _field(raw: dict, name: str, suffix: str) -> Any:
+    value = raw.get(f"{name}_{suffix}")
+    return value if value is not None and value != "" else raw.get(name)
 
 
 def parse_market(
@@ -66,13 +80,13 @@ def parse_market(
         )
 
     # Kalshi API v2 uses _dollars/_fp suffixes; fall back to legacy names
-    last_price = raw.get("last_price_dollars") or raw.get("last_price")
-    volume = raw.get("volume_fp") or raw.get("volume")
-    open_interest = raw.get("open_interest_fp") or raw.get("open_interest")
+    last_price = _field(raw, "last_price", "dollars")
+    volume = _field(raw, "volume", "fp")
+    open_interest = _field(raw, "open_interest", "fp")
 
     # Normalize status: API currently uses "open" / "settled".
     # Older docs/examples referenced "active" / "finalized".
-    status = raw.get("status", "active")
+    status = raw.get("status")
     if status == "open":
         status = "active"
     elif status == "finalized":
@@ -89,8 +103,9 @@ def parse_market(
         strike_value=strike_value,
         open_time=open_time,
         close_time=close_time,
-        status=status,
-        result=raw.get("result"),
+        **({"status": status} if status else {}),
+        result=raw.get("result") or None,
+        settlement_value=_get_price(raw, "settlement_value"),
         last_price=float(last_price) if last_price is not None else None,
         last_trade_time=last_trade_time,
         volume=int(float(volume)) if volume is not None else None,
@@ -101,7 +116,7 @@ def parse_market(
 def _get_price(d: dict, key: str) -> float | None:
     """Extract a price value, handling both v1 and v2 API field names."""
     # v2 uses _dollars suffix, v1 uses plain names
-    val = d.get(f"{key}_dollars") or d.get(key)
+    val = _field(d, key, "dollars")
     return float(val) if val is not None else None
 
 
@@ -113,8 +128,8 @@ def parse_candlestick(raw: dict, market_id: int) -> Candlestick:
     yes_ask = raw.get("yes_ask", {})
 
     # v2 uses volume_fp/open_interest_fp (string), v1 uses volume/open_interest (int)
-    volume_raw = raw.get("volume_fp") or raw.get("volume")
-    oi_raw = raw.get("open_interest_fp") or raw.get("open_interest")
+    volume_raw = _field(raw, "volume", "fp")
+    oi_raw = _field(raw, "open_interest", "fp")
 
     return Candlestick(
         market_id=market_id,
@@ -150,245 +165,233 @@ def link_fomc_meeting(
         return result["id"] if result else None
 
 
-def _process_markets(
-    conn: psycopg.Connection[dict[str, Any]],
-    client: KalshiClient,
-    platform_id: int,
-    series_ticker: str,
-    series_id: int,
-    status: str | None = None,
-) -> list[int]:
-    """Fetch, parse, link, and store markets. Returns list of market IDs."""
-    raw_markets = client.list_markets(
-        series_ticker=series_ticker,
-        status=status,
-    )
+def _writer(conn: Connection) -> AbstractContextManager[Connection]:
+    """Open an independent transaction on the same database as the metadata."""
+    dsn = conn.info.dsn
+    # psycopg deliberately omits the password from ConnectionInfo.dsn.
+    password = getattr(conn.info, "password", None)
+    if isinstance(password, str) and password:
+        dsn = make_conninfo(dsn, password=password)
+    return get_connection(dsn=dsn)
 
-    market_ids: list[int] = []
-    for raw in raw_markets:
-        market = parse_market(raw, platform_id=platform_id, series_id=series_id)
 
-        # Link to FOMC meeting
-        if market.close_time:
-            market.fomc_meeting_id = link_fomc_meeting(conn, market.close_time)
-
-        market_id = upsert_market(conn, market)
-        market_ids.append(market_id)
-
-    conn.commit()
-    logger.info(
-        "Upserted %d markets for %s (status=%s)",
-        len(market_ids),
-        series_ticker,
-        status,
-    )
-    return market_ids
+def _latest_candles(conn: Connection, market_ids: list[int]) -> dict[int, datetime]:
+    if not market_ids:
+        return {}
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT market_id, MAX(ts) AS latest_ts FROM pm_candlesticks
+            WHERE market_id = ANY(%s) GROUP BY market_id
+            """,
+            (market_ids,),
+        )
+        return {row["market_id"]: row["latest_ts"] for row in cur.fetchall()}
 
 
 def _fetch_candlesticks_for_markets(
-    conn: psycopg.Connection[dict[str, Any]],
+    conn: Connection,
     client: KalshiClient,
     series_ticker: str,
     market_tickers: list[str],
     market_ids: list[int],
+    *,
+    connection_factory: ConnectionFactory | None = None,
+    start_times: dict[int, int] | None = None,
+    failed_markets: list[str] | None = None,
+    settlements: dict[int, Market] | None = None,
 ) -> int:
-    """Fetch and store candlesticks for a list of markets. Returns total count.
-
-    Partial failures are logged and skipped — the market can be re-fetched
-    on next run due to idempotent upserts (per design spec).
-
-    A fresh pooled DB connection is used per market write batch so a dropped
-    long-lived transaction doesn't poison the remainder of the series backfill.
-    """
+    """Commit each market separately so a failed write can be retried."""
     total = 0
     for ticker, market_id in zip(market_tickers, market_ids, strict=True):
         try:
-            raw_candles = client.get_candlesticks(
+            raw = client.get_candlesticks(
                 series_ticker=series_ticker,
                 market_ticker=ticker,
+                start_ts=(start_times or {}).get(market_id),
             )
-            if not raw_candles:
-                continue
-
-            candles = [parse_candlestick(c, market_id=market_id) for c in raw_candles]
-            with get_connection() as write_conn:
+            candles = [parse_candlestick(c, market_id) for c in raw]
+            settlement = (settlements or {}).get(market_id)
+            if settlement is not None and settlement.last_trade_time is not None:
+                # The candle endpoint can lag settlement. A successful HTTP
+                # response alone does not confirm coverage of the last trade.
+                final_trade = settlement.last_trade_time
+                if not any(c.ts >= final_trade for c in candles):
+                    raise ValueError("Candle history does not cover the final trade")
+            if not candles:
+                if settlement is None:
+                    continue
+                if (settlement.volume or 0) > 0:
+                    raise ValueError("No candles returned for a traded settlement")
+            with (
+                connection_factory() if connection_factory else _writer(conn)
+            ) as write_conn:
                 count = upsert_candlesticks(write_conn, candles)
+                if settlement is not None:
+                    # Leave the market on the next refresh's watch list if
+                    # either the fetch or the final candle transaction fails.
+                    upsert_market(write_conn, settlement)
             total += count
         except Exception:
-            logger.warning(
-                "Failed to fetch candlesticks for %s, skipping",
-                ticker,
-                exc_info=True,
-            )
-            continue
-
-    logger.info(
-        "Upserted %d candlesticks for %s (%d markets)",
-        total,
-        series_ticker,
-        len(market_tickers),
-    )
+            logger.exception("Failed to refresh Kalshi candles for %s", ticker)
+            if failed_markets is None:
+                raise
+            failed_markets.append(ticker)
     return total
 
 
 def _filter_markets_missing_candlesticks(
-    conn: psycopg.Connection[dict[str, Any]],
+    conn: Connection,
     market_tickers: list[str],
     market_ids: list[int],
+    *,
+    latest: dict[int, datetime] | None = None,
+    closed_at: dict[int, datetime] | None = None,
 ) -> tuple[list[str], list[int]]:
-    """
-    Return only markets that do not yet have stored candlesticks.
+    """Resume incomplete histories, including a missing final trading day."""
+    if latest is None:
+        latest = _latest_candles(conn, market_ids)
+    tickers, ids = [], []
+    for ticker, mid in zip(market_tickers, market_ids, strict=True):
+        close = (closed_at or {}).get(mid)
+        if mid not in latest or (close is not None and latest[mid] < close):
+            tickers.append(ticker)
+            ids.append(mid)
+    return tickers, ids
 
-    This makes historical backfill resumable/idempotent after interruptions:
-    once a market has at least one candlestick row, we assume that market's
-    historical batch completed successfully and skip re-fetching it.
-    """
-    if not market_ids:
-        return ([], [])
 
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            """
-            SELECT DISTINCT market_id
-            FROM pm_candlesticks
-            WHERE market_id = ANY(%(market_ids)s)
-            """,
-            {"market_ids": market_ids},
-        )
-        existing_ids = {row["market_id"] for row in cur.fetchall()}
+def _fetch_markets(
+    client: KalshiClient,
+    ticker: str,
+    tracked: dict[str, int],
+    failures: list[str],
+    *,
+    daily: bool,
+) -> list[dict]:
+    if not daily:
+        return client.list_markets(series_ticker=ticker)
 
-    missing_tickers: list[str] = []
-    missing_ids: list[int] = []
-    for ticker, market_id in zip(market_tickers, market_ids, strict=True):
-        if market_id in existing_ids:
+    rows = client.list_markets(series_ticker=ticker, status="active")
+    # Probe only known markets missing from today's open list.
+    for missing in sorted(tracked.keys() - {row["ticker"] for row in rows}):
+        try:
+            rows.append(client.get_market(missing))
+        except Exception:
+            logger.exception("Failed to reconcile Kalshi market %s", missing)
+            failures.append(missing)
+    refreshed = []
+    for row in rows:
+        try:
+            latest = client.get_last_trade_time(row["ticker"])
+        except Exception:
+            logger.exception("Failed to fetch last trade for %s", row["ticker"])
+            failures.append(row["ticker"])
             continue
-        missing_tickers.append(ticker)
-        missing_ids.append(market_id)
+        refreshed.append(
+            {**row, "last_trade_time": latest or row.get("last_trade_time")}
+        )
+    return refreshed
 
-    return (missing_tickers, missing_ids)
 
-
-def backfill(conn: psycopg.Connection[dict[str, Any]]) -> dict:
-    """
-    Historical backfill: fetch all settled markets and their candlesticks.
-
-    Order follows FK dependencies:
-    1. Seed platform
-    2. Upsert series
-    3. Fetch settled markets → upsert with FOMC linkage
-    4. Fetch candlesticks for each market
-
-    Returns:
-        Summary dict with counts.
-    """
+def _sync(
+    conn: Connection, *, daily: bool, connection_factory: ConnectionFactory | None
+) -> dict:
     sync_fomc_meetings(conn)
-    client = KalshiClient()
+    meetings = {row["meeting_date"]: row["id"] for row in get_fomc_meetings(conn)}
     platform_id = seed_kalshi_platform(conn)
+    summary: dict = {"platform_id": platform_id, "series": {}, "failed_markets": []}
+    client = KalshiClient()
+    with client:
+        for ticker in SERIES_TICKERS:
+            series_id = upsert_series(
+                conn,
+                Series(platform_id=platform_id, series_ticker=ticker, title=ticker),
+            )
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute(
+                    """SELECT market_ticker, id FROM pm_markets
+                       WHERE series_id = %s
+                         AND status IN ('active', 'closed', 'determined')""",
+                    (series_id,),
+                )
+                tracked = {row["market_ticker"]: row["id"] for row in cur.fetchall()}
+            conn.commit()
 
-    summary: dict = {"platform_id": platform_id, "series": {}}
+            failures: list[str] = []
+            raw = _fetch_markets(client, ticker, tracked, failures, daily=daily)
+            starts: dict[int, int] = {}
+            candidates: dict[int, str] = {}
+            closed_at: dict[int, datetime] = {}
+            settlements: dict[int, Market] = {}
+            markets = [parse_market(row, platform_id, series_id) for row in raw]
+            metadata = []
+            for market in markets:
+                if market.close_time:
+                    market.fomc_meeting_id = meetings.get(market.close_time.date())
+                if market.status == "settled" and market.market_ticker in tracked:
+                    # Publish the transition only with its final candles.
+                    settlements[tracked[market.market_ticker]] = market
+                else:
+                    metadata.append(market)
 
-    for series_ticker in SERIES_TICKERS:
-        series = Series(
-            platform_id=platform_id,
-            series_ticker=series_ticker,
-            title=series_ticker,
-        )
-        series_id = upsert_series(conn, series)
+            market_ids = tracked | upsert_markets(conn, metadata)
+            for market in markets:
+                if daily or market.status in {"closed", "settled"}:
+                    mid = market_ids[market.market_ticker]
+                    candidates[mid] = market.market_ticker
+                    if market.open_time:
+                        starts[mid] = int(market.open_time.timestamp())
+                    if market.close_time:
+                        closed_at[mid] = market.close_time
 
-        # Fetch all markets (settled + active) for complete picture
-        raw_markets = client.list_markets(series_ticker=series_ticker)
-
-        market_ids: list[int] = []
-        market_tickers: list[str] = []
-        for raw in raw_markets:
-            market = parse_market(raw, platform_id=platform_id, series_id=series_id)
-            if market.close_time:
-                market.fomc_meeting_id = link_fomc_meeting(conn, market.close_time)
-
-            market_id = upsert_market(conn, market)
-            market_ids.append(market_id)
-            market_tickers.append(market.market_ticker)
-
-        conn.commit()
-
-        # Fetch candlesticks for finalized/settled markets only (complete data)
-        # Kalshi API v2 uses "finalized" status for completed markets
-        done_statuses = {"settled", "finalized"}
-        settled_raw = [m for m in raw_markets if m.get("status") in done_statuses]
-        settled_tickers = [m["ticker"] for m in settled_raw]
-        settled_ids = [
-            mid
-            for mid, raw in zip(market_ids, raw_markets, strict=True)
-            if raw.get("status") in done_statuses
-        ]
-        settled_tickers, settled_ids = _filter_markets_missing_candlesticks(
-            conn,
-            settled_tickers,
-            settled_ids,
-        )
-
-        candle_count = _fetch_candlesticks_for_markets(
-            conn, client, series_ticker, settled_tickers, settled_ids
-        )
-
-        summary["series"][series_ticker] = {
-            "series_id": series_id,
-            "markets": len(market_ids),
-            "candlesticks": candle_count,
-        }
-
-    logger.info("Backfill complete: %s", summary)
+            ids = list(candidates)
+            tickers = list(candidates.values())
+            latest = _latest_candles(conn, ids)
+            conn.commit()
+            # Cover a one-day revision window, including the latest stored bar.
+            for mid, last in latest.items():
+                starts[mid] = int((last - timedelta(days=1)).timestamp())
+            if not daily:
+                # Always recheck a transition, even with a provisional last bar.
+                tickers, ids = _filter_markets_missing_candlesticks(
+                    conn,
+                    tickers,
+                    ids,
+                    latest={k: v for k, v in latest.items() if k not in settlements},
+                    closed_at=closed_at,
+                )
+            count = _fetch_candlesticks_for_markets(
+                conn,
+                client,
+                ticker,
+                tickers,
+                ids,
+                connection_factory=connection_factory,
+                start_times=starts,
+                failed_markets=failures,
+                settlements=settlements,
+            )
+            summary["series"][ticker] = {
+                "series_id": series_id,
+                "markets": len(raw),
+                "candlesticks": count,
+                "failed_markets": failures,
+                "failed_count": len(failures),
+            }
+            summary["failed_markets"].extend(failures)
+    summary["failed_count"] = len(summary["failed_markets"])
     return summary
 
 
-def daily_refresh(conn: psycopg.Connection[dict[str, Any]]) -> dict:
-    """
-    Daily refresh: update active markets and fetch today's candlesticks.
+def backfill(
+    conn: Connection, *, connection_factory: ConnectionFactory | None = None
+) -> dict:
+    """Sync all metadata and resume incomplete closed or settled histories."""
+    return _sync(conn, daily=False, connection_factory=connection_factory)
 
-    Returns:
-        Summary dict with counts.
-    """
-    sync_fomc_meetings(conn)
-    client = KalshiClient()
-    platform_id = seed_kalshi_platform(conn)
 
-    summary: dict = {"series": {}}
-
-    for series_ticker in SERIES_TICKERS:
-        series = Series(
-            platform_id=platform_id,
-            series_ticker=series_ticker,
-            title=series_ticker,
-        )
-        series_id = upsert_series(conn, series)
-
-        raw_markets = client.list_markets(
-            series_ticker=series_ticker,
-            status="active",
-        )
-
-        market_ids: list[int] = []
-        market_tickers: list[str] = []
-        for raw in raw_markets:
-            raw["last_trade_time"] = client.get_last_trade_time(raw["ticker"])
-            market = parse_market(raw, platform_id=platform_id, series_id=series_id)
-            if market.close_time:
-                market.fomc_meeting_id = link_fomc_meeting(conn, market.close_time)
-
-            market_id = upsert_market(conn, market)
-            market_ids.append(market_id)
-            market_tickers.append(market.market_ticker)
-
-        conn.commit()
-
-        candle_count = _fetch_candlesticks_for_markets(
-            conn, client, series_ticker, market_tickers, market_ids
-        )
-
-        summary["series"][series_ticker] = {
-            "markets": len(market_ids),
-            "candlesticks": candle_count,
-        }
-
-    logger.info("Daily refresh complete: %s", summary)
-    return summary
+def daily_refresh(
+    conn: Connection, *, connection_factory: ConnectionFactory | None = None
+) -> dict:
+    """Refresh open markets and reconcile previously tracked contracts."""
+    return _sync(conn, daily=True, connection_factory=connection_factory)

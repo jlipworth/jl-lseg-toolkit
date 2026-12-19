@@ -4,12 +4,15 @@ Command-line interface for earnings report generation.
 
 import argparse
 import sys
+from calendar import monthrange
 from datetime import datetime, timedelta
 
 from lseg_toolkit.client import LsegEquityClient
 from lseg_toolkit.earnings.config import EarningsConfig
 from lseg_toolkit.earnings.pipeline import EarningsReportPipeline
-from lseg_toolkit.exceptions import ConfigurationError, LsegError
+from lseg_toolkit.exceptions import ConfigurationError
+
+from ..client._cli import add_report_options, list_indices, report_errors
 
 
 def parse_date(date_str: str) -> datetime:
@@ -19,78 +22,27 @@ def parse_date(date_str: str) -> datetime:
     except ValueError:
         raise argparse.ArgumentTypeError(
             f"Invalid date format: {date_str}. Use YYYY-MM-DD"
-        )
+        ) from None
 
 
 def get_date_range_for_timeframe(timeframe: str) -> tuple[datetime, datetime]:
-    """
-    Convert timeframe string to start/end dates.
-
-    Args:
-        timeframe: One of 'week', 'month', 'today', 'tomorrow'
-
-    Returns:
-        Tuple of (start_date, end_date)
-    """
+    """Return the inclusive calendar dates for a predefined report period."""
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
 
     if timeframe == "today":
         return (today, today)
-    elif timeframe == "tomorrow":
+    if timeframe == "tomorrow":
         tomorrow = today + timedelta(days=1)
         return (tomorrow, tomorrow)
-    elif timeframe == "week":
-        # Current week: Monday to Sunday
-        start_of_week = today - timedelta(days=today.weekday())
-        end_of_week = start_of_week + timedelta(days=6)
-        return (start_of_week, end_of_week)
-    elif timeframe == "next-week":
-        # Next week: Monday to Sunday
-        start_of_week = today - timedelta(days=today.weekday()) + timedelta(days=7)
-        end_of_week = start_of_week + timedelta(days=6)
-        return (start_of_week, end_of_week)
-    elif timeframe == "month":
-        # Current month
-        start_of_month = today.replace(day=1)
-        # Last day of month
-        if today.month == 12:
-            end_of_month = today.replace(day=31)
-        else:
-            next_month = today.replace(month=today.month + 1, day=1)
-            end_of_month = next_month - timedelta(days=1)
-        return (start_of_month, end_of_month)
-    else:
-        raise ConfigurationError(f"Unknown timeframe: {timeframe}")
-
-
-def list_indices():
-    """Display list of available indices."""
-    indices = LsegEquityClient.get_available_indices()
-
-    print("=" * 80)
-    print("AVAILABLE INDICES")
-    print("=" * 80)
-    print()
-
-    # Group by region
-    by_region = {}
-    for code, info in indices.items():
-        region = info["region"]
-        if region not in by_region:
-            by_region[region] = []
-        by_region[region].append((code, info))
-
-    for region in sorted(by_region.keys()):
-        print(f"{region}:")
-        print("-" * 40)
-        for code, info in sorted(by_region[region], key=lambda x: x[0]):
-            print(f"  {code:12s} - {info['name']}")
-            print(f"               {info['description']}")
-        print()
-
-    print("Usage: lseg-earnings --index <code>")
-    print("Example: lseg-earnings --index SPX")
-    print()
+    if timeframe in {"week", "next-week"}:
+        monday = today - timedelta(days=today.weekday())
+        if timeframe == "next-week":
+            monday += timedelta(days=7)
+        return monday, monday + timedelta(days=6)
+    if timeframe == "month":
+        last_day = monthrange(today.year, today.month)[1]
+        return today.replace(day=1), today.replace(day=last_day)
+    raise ConfigurationError(f"Unknown timeframe: {timeframe}")
 
 
 def main():
@@ -117,32 +69,7 @@ Examples:
         """,
     )
 
-    # Special actions
-    parser.add_argument(
-        "--list-indices",
-        action="store_true",
-        help="List all available indices and exit",
-    )
-
-    # Index selection
-    parser.add_argument(
-        "--index",
-        default="SPX",
-        help="Index symbol (use --list-indices to see all) [default: SPX]",
-    )
-
-    # Market cap filters
-    parser.add_argument(
-        "--min-cap",
-        type=float,
-        help="Minimum market cap in millions (e.g., 10000 for $10B)",
-    )
-
-    parser.add_argument(
-        "--max-cap",
-        type=float,
-        help="Maximum market cap in millions (e.g., 50000 for $50B)",
-    )
+    add_report_options(parser)
 
     # Time frame selection (mutually exclusive with explicit dates)
     time_group = parser.add_mutually_exclusive_group()
@@ -156,7 +83,7 @@ Examples:
     time_group.add_argument(
         "--start-date",
         type=parse_date,
-        help="Start date for earnings (YYYY-MM-DD), will assume 1-day if no --end-date specified",
+        help="Start date (YYYY-MM-DD). Defaults to a single day without --end-date.",
     )
 
     parser.add_argument(
@@ -170,13 +97,6 @@ Examples:
         "--timezone",
         default="US/Eastern",
         help="Timezone for earnings times [default: US/Eastern]",
-    )
-
-    # Output
-    parser.add_argument(
-        "--output-dir",
-        default="exports",
-        help="Output directory for reports [default: exports]",
     )
 
     args = parser.parse_args()
@@ -207,59 +127,48 @@ Examples:
         print("It may still work if it's a valid LSEG index symbol.")
         print("Use --list-indices to see all supported indices.\n")
 
-    # Create specific earnings report config
-    config = EarningsConfig(
-        index=args.index.upper(),
-        min_market_cap=args.min_cap,
-        max_market_cap=args.max_cap,
-        start_date=start_date,
-        end_date=end_date,
-        timezone=args.timezone,
-        output_dir=args.output_dir,
-    )
-
-    # Display configuration
-    print("=" * 80)
-    print("EARNINGS REPORT CONFIGURATION")
-    print("=" * 80)
-    print(f"Index:        {config.index}")
-    if config.min_market_cap or config.max_market_cap:
-        min_cap = (
-            f"${config.min_market_cap:,.0f}M" if config.min_market_cap else "No limit"
+    with report_errors("Report generation"):
+        config = EarningsConfig(
+            index=args.index.upper(),
+            min_market_cap=args.min_cap,
+            max_market_cap=args.max_cap,
+            start_date=start_date,
+            end_date=end_date,
+            timezone=args.timezone,
+            output_dir=args.output_dir,
         )
-        max_cap = (
-            f"${config.max_market_cap:,.0f}M" if config.max_market_cap else "No limit"
-        )
-        print(f"Market Cap:   {min_cap} to {max_cap}")
-    print(
-        f"Date Range:   {config.start_date.strftime('%Y-%m-%d')} to {config.end_date.strftime('%Y-%m-%d')}"
-    )
-    print(f"Timezone:     {config.timezone}")
-    print(f"Output Dir:   {config.output_dir}")
-    print("=" * 80)
-    print()
 
-    # Run pipeline
-    try:
+        # Display configuration
+        print("=" * 80)
+        print("EARNINGS REPORT CONFIGURATION")
+        print("=" * 80)
+        print(f"Index:        {config.index}")
+        if config.min_market_cap or config.max_market_cap:
+            min_cap = (
+                f"${config.min_market_cap:,.0f}M"
+                if config.min_market_cap
+                else "No limit"
+            )
+            max_cap = (
+                f"${config.max_market_cap:,.0f}M"
+                if config.max_market_cap
+                else "No limit"
+            )
+            print(f"Market Cap:   {min_cap} to {max_cap}")
+        print(
+            f"Date Range:   {config.start_date:%Y-%m-%d} to {config.end_date:%Y-%m-%d}"
+        )
+        print(f"Timezone:     {config.timezone}")
+        print(f"Output Dir:   {config.output_dir}")
+        print("=" * 80)
+        print()
+
         pipeline = EarningsReportPipeline(config)
         output_path = pipeline.run()
         print(f"\n{'=' * 80}")
         print("SUCCESS!")
         print(f"{'=' * 80}")
         print(f"Report saved to: {output_path}")
-
-    except LsegError as e:
-        print(f"\nError: {e}", file=sys.stderr)
-        sys.exit(1)
-    except KeyboardInterrupt:
-        print("\n\nReport generation interrupted by user", file=sys.stderr)
-        sys.exit(130)
-    except Exception as e:
-        print(f"\nUnexpected error: {e}", file=sys.stderr)
-        import traceback
-
-        traceback.print_exc()
-        sys.exit(1)
 
 
 if __name__ == "__main__":

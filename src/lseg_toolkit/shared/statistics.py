@@ -1,7 +1,7 @@
 """
 Summary statistics utilities for pipeline reports.
 
-These functions use standard pandas operations (mean, median, nunique, value_counts)
+These functions use standard pandas operations (mean, median, nunique, groupby)
 and provide a common interface for calculating report statistics.
 """
 
@@ -28,7 +28,7 @@ def calculate_summary_statistics(
         df: DataFrame to analyze
         sector_col: Column name for sector (optional)
         market_cap_col: Column name for market cap (optional)
-        market_cap_divisor: Divisor for market cap display (e.g., 1_000_000 for millions)
+        market_cap_divisor: Display divisor (e.g., 1_000_000 for millions)
 
     Returns:
         Dictionary with statistics:
@@ -66,15 +66,11 @@ def calculate_sector_breakdown(
     """
     Calculate sector breakdown with counts, percentages, and market cap statistics.
 
-    Uses pandas built-in aggregation functions:
-    - Series.value_counts() for sector counts
-    - Series.mean() / Series.median() for market cap stats per sector
-
     Args:
         df: DataFrame to analyze
         sector_col: Column name for sector grouping
         market_cap_col: Column name for market cap (optional)
-        market_cap_divisor: Divisor for market cap display (e.g., 1_000_000 for millions)
+        market_cap_divisor: Display divisor (e.g., 1_000_000 for millions)
 
     Returns:
         Dictionary mapping sector names to:
@@ -87,30 +83,22 @@ def calculate_sector_breakdown(
         return {}
 
     total = len(df)
-    sector_counts = df[sector_col].value_counts()
-
+    sectors = df[sector_col].astype("string").str.strip().fillna("")
+    sectors = sectors.mask(sectors.str.lower().isin(["", "nan"]), "Unknown")
+    has_caps = market_cap_col is not None and market_cap_col in df.columns
+    if has_caps:
+        caps = df[market_cap_col] / market_cap_divisor
+        grouped = (
+            caps.groupby(sectors, sort=False).agg(["size", "mean", "median"]).round(2)
+        )
+    else:
+        grouped = sectors.groupby(sectors, sort=False).agg(["size"])
     breakdown: dict[str, dict[str, Any]] = {}
-    for sector, count in sector_counts.items():
-        sector_str = str(sector)
-
-        # Handle empty/blank/nan sector names
-        if not sector_str or sector_str.strip() == "" or sector_str.lower() == "nan":
-            sector_str = "Unknown"
-
-        sector_df = df[df[sector_col] == sector]
-
-        breakdown[sector_str] = {
-            "count": int(count),
-            "percentage": (count / total) * 100,
-        }
-
-        # Add market cap statistics if column provided and available
-        if market_cap_col and market_cap_col in df.columns:
-            market_caps = sector_df[market_cap_col].dropna() / market_cap_divisor
-            if len(market_caps) > 0:
-                breakdown[sector_str]["avg_market_cap"] = round(market_caps.mean(), 2)
-                breakdown[sector_str]["median_market_cap"] = round(
-                    market_caps.median(), 2
-                )
-
+    ordered = grouped.sort_values("size", ascending=False, kind="stable")
+    for sector, size, *metrics in ordered.itertuples(name=None):
+        count = int(size)
+        entry: dict[str, Any] = {"count": count, "percentage": count / total * 100}
+        if metrics and pd.notna(metrics[0]):
+            entry["avg_market_cap"], entry["median_market_cap"] = metrics
+        breakdown[str(sector)] = entry
     return breakdown

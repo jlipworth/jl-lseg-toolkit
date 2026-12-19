@@ -12,6 +12,19 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
+FED_DISCOVERY_QUERIES = (
+    "fed",
+    "fomc",
+    "federal reserve",
+    "rate cut",
+    "interest rate",
+    "fed funds",
+    "powell",
+    "cpi",
+    "inflation",
+    "recession",
+)
+
 EXCLUDE_TERMS = (
     "federal charge",
     "federal charges",

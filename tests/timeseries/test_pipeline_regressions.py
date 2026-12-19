@@ -337,3 +337,265 @@ def test_complete_closed_sessions_store_without_optional_roll():
         result = p._build_and_store_continuous("ZN", {"TYH26": front})
     assert result.success
     store.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "rows,event_count,error",
+    [
+        (3, 1, None),
+        (0, 1, "Incomplete save"),
+        (2, 1, "Incomplete save"),
+        (3, 0, "roll event"),
+        (3, None, "event error"),
+    ],
+)
+def test_continuous_writes_are_atomic(rows, event_count, error):
+    from lseg_toolkit.timeseries import pipeline as module
+
+    p = pipeline(continuous=True)
+    p.config.start_date, p.config.end_date = date(2026, 1, 5), date(2026, 1, 7)
+    front = pd.DataFrame(
+        {"settle": [100] * 3, "volume": [10, 1, 1]},
+        index=pd.date_range("2026-01-05", periods=3),
+    )
+    back = front.assign(settle=101, volume=5)
+    with (
+        patch.object(module, "get_connection") as connection,
+        patch.object(module, "save_instrument", return_value=42) as register,
+        patch.object(module, "save_timeseries", return_value=rows) as save,
+        patch.object(module, "save_roll_events", return_value=event_count) as events,
+        patch.object(module, "log_extraction") as log,
+    ):
+        if event_count is None:
+            events.side_effect = RuntimeError("event error")
+        result = p._build_and_store_continuous("ZN", {"TYH26": front, "TYM26": back})
+    connection.assert_called_once()
+    context = connection.return_value
+    conn = context.__enter__.return_value
+    assert register.call_args.args[0] is conn
+    assert register.call_args.kwargs["underlying"] == "TY"
+    assert register.call_args.kwargs["exchange"] == "CME"
+    assert register.call_args.kwargs["symbol"] == "TY_VOLUME_SWITCH_RATIO_ADJUSTED"
+    assert register.call_args.kwargs["lseg_ric"] == register.call_args.kwargs["symbol"]
+    assert save.call_args.args[:2] == (conn, 42)
+    assert save.call_args.args[2].close.notna().all()
+    if rows != 3:
+        events.assert_not_called()
+    else:
+        assert events.call_args.args[0] is conn
+        assert len(events.call_args.args[2]) == 1
+    if error:
+        assert not result.success and error in result.error
+        assert context.__exit__.call_args.args[0] is not None
+        log.assert_not_called()
+    else:
+        assert result.success and result.roll_events == 1
+        assert log.call_args.args[:2] == (conn, result.symbol)
+        context.__exit__.assert_called_once_with(None, None, None)
+
+
+def test_distinct_adjustments_and_cached_calendar():
+    from lseg_toolkit.timeseries.enums import ContinuousType
+
+    p = pipeline(continuous=True)
+    p.config.start_date = p.config.end_date = date(2026, 1, 2)
+    with (
+        patch("lseg_toolkit.timeseries.pipeline.sessions_in_range") as calendar,
+        patch.object(p, "_store_timeseries", return_value=success()) as store,
+    ):
+        calendar.return_value = frame().index
+        for adjustment in (
+            ContinuousType.RATIO_ADJUSTED,
+            ContinuousType.DIFFERENCE_ADJUSTED,
+        ):
+            p.config.continuous_type = adjustment
+            assert p._build_and_store_continuous("TYc1", {"TYH26": frame()}).success
+        assert len({call.kwargs["symbol"] for call in store.call_args_list}) == 2
+        calendar.assert_called_once_with("CME", p.config.start_date, p.config.end_date)
+
+
+@pytest.mark.parametrize("prices", [[None, None], [100, None]])
+def test_volume_without_price_cannot_pass_coverage(prices):
+    p = pipeline(continuous=True)
+    p.config.start_date, p.config.end_date = date(2026, 1, 5), date(2026, 1, 6)
+    data = pd.DataFrame(
+        {"close": prices, "volume": [1, 2]},
+        index=pd.date_range("2026-01-05", periods=2),
+    )
+    with patch.object(p, "_store_timeseries") as store:
+        result = p._build_and_store_continuous("ZN", {"TYH26": data})
+    assert not result.success and "missing prices" in result.error
+    store.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "symbol,fetch_name,tenor",
+    [("USD1MOIS", "fetch_ois", "1M"), ("USD1X4F", "fetch_fras", "1X4")],
+)
+def test_auto_detected_rate_symbols_round_trip(symbol, fetch_name, tenor):
+    p = pipeline(symbols=[symbol])
+    with (
+        patch("lseg_toolkit.timeseries.pipeline.get_client"),
+        patch(
+            f"lseg_toolkit.timeseries.pipeline.{fetch_name}",
+            return_value={tenor: frame()},
+        ) as fetch,
+        patch.object(p, "_store_timeseries", return_value=success(symbol)) as store,
+    ):
+        assert p.run().success_count == 1
+    assert fetch.call_args.args[:2] == ("USD", [tenor])
+    assert store.call_args.kwargs["symbol"] == symbol
+    assert store.call_args.kwargs["ric"] == symbol + "="
+
+
+@pytest.mark.parametrize("symbol", ["USD1MOIS", "USD1X4F", "DE10YT", "ZN"])
+def test_unsupported_interval_fails_before_request(symbol):
+    from lseg_toolkit.timeseries.enums import Granularity
+
+    p = pipeline(
+        symbols=[symbol], granularity=Granularity.HOURLY, continuous=symbol == "ZN"
+    )
+    with (
+        patch("lseg_toolkit.timeseries.pipeline.get_client"),
+        patch("lseg_toolkit.timeseries.fetch.get_client") as client,
+    ):
+        result = p.run()
+    assert result.failure_count == 1
+    assert "daily" in result.results[0].error
+    client.assert_not_called()
+
+
+def test_one_bad_rank_does_not_abort_strip():
+    p = pipeline(symbols=["FFc1", "FFc0", "FFc2", "FFc3"])
+    with (
+        patch("lseg_toolkit.timeseries.pipeline.get_client"),
+        patch(
+            "lseg_toolkit.timeseries.pipeline.fetch_fed_funds_daily",
+            side_effect=[frame(), DataRetrievalError("bad rank"), frame()],
+        ),
+        patch.object(
+            p, "_store_timeseries", side_effect=lambda **kw: success(kw["symbol"])
+        ),
+    ):
+        results = p.run().results
+    assert [item.success for item in results] == [True, False, False, True]
+    assert results[2].error == "bad rank"
+    assert results[3].symbol == "FF_CONTINUOUS_3"
+
+
+def test_unsupported_asset_class_explicit_failure():
+    from lseg_toolkit.timeseries.enums import AssetClass
+
+    p = pipeline(asset_class=AssetClass.ETF)
+    with patch.object(p, "_store_timeseries") as store:
+        result = p._extract_generic()[0]
+    assert not result.success and "Unsupported asset class" in result.error
+    store.assert_not_called()
+
+
+def test_treasury_futures_root_ending_in_t_is_not_a_yield():
+    from lseg_toolkit.timeseries.enums import AssetClass
+
+    assert pipeline()._detect_asset_class(["ZT"]) == AssetClass.BOND_FUTURES
+
+
+def test_ordinary_futures_register_each_asset_class():
+    from lseg_toolkit.timeseries.enums import AssetClass
+
+    expected = {
+        "ES": ("ESc1", AssetClass.INDEX_FUTURES),
+        "ESc1": ("ESc1", AssetClass.INDEX_FUTURES),
+        "6E": ("UROc1", AssetClass.FX_FUTURES),
+        "CL": ("CLc1", AssetClass.COMMODITY_FUTURES),
+        "ZN": ("TYc1", AssetClass.BOND_FUTURES),
+        "SOFR_3M": ("SRAc1", AssetClass.STIR_FUTURES),
+    }
+    p = pipeline(symbols=list(expected))
+    with (
+        patch(
+            "lseg_toolkit.timeseries.pipeline.fetch_futures",
+            return_value={key: frame() for key in expected},
+        ),
+        patch("lseg_toolkit.timeseries.pipeline.get_connection"),
+        patch(
+            "lseg_toolkit.timeseries.pipeline.save_instrument", return_value=1
+        ) as register,
+        patch("lseg_toolkit.timeseries.pipeline.save_timeseries", return_value=1),
+        patch("lseg_toolkit.timeseries.pipeline.log_extraction"),
+    ):
+        assert all(r.success for r in p._extract_futures())
+    assert {
+        call.kwargs["symbol"]: (call.kwargs["lseg_ric"], call.kwargs["asset_class"])
+        for call in register.call_args_list
+    } == expected
+
+
+def test_historical_treasury_uses_expanded_calendar():
+    p = pipeline(continuous=True)
+    p.config.start_date = p.config.end_date = date(2000, 1, 4)
+    history = frame().set_axis(pd.to_datetime(["2000-01-04"]))
+    with patch.object(p, "_store_timeseries", return_value=success()) as store:
+        result = p._build_and_store_continuous("ZN", {"TYH00^0": history})
+    assert result.success, result.error
+    store.assert_called_once()
+
+
+@pytest.mark.parametrize("interval", ["daily", "hourly"])
+def test_pipeline_batches_ff_strip_and_preserves_symbol_order(interval):
+    from lseg_toolkit.timeseries.enums import Granularity
+
+    rics = [f"FFc{i}" for i in range(1, 13)]
+    p = pipeline(symbols=rics, granularity=Granularity(interval))
+    field = "SETTLE" if interval == "daily" else "TRDPRC_1"
+    with (
+        patch("lseg_toolkit.timeseries.pipeline.get_client") as client,
+        patch.object(
+            p, "_store_timeseries", side_effect=lambda **kw: success(kw["symbol"])
+        ) as store,
+    ):
+        history = client.return_value.get_history
+        history.return_value = pd.DataFrame(
+            {(ric, field): [95.0, 96.0] for ric in rics},
+            index=pd.to_datetime(["2025-11-30", "2025-12-01"]),
+        )
+        results = p._extract_stir_futures()
+    assert len(results) == 12 and all(item.success for item in results)
+    history.assert_called_once()
+    request = history.call_args.kwargs
+    assert request["rics"] == rics
+    assert request["start"] == (
+        "2025-11-30" if interval == "daily" else "2025-12-01T00:00:00Z"
+    )
+    assert request["end"] == (
+        "2026-01-31" if interval == "daily" else "2026-01-31T23:59:59Z"
+    )
+    assert [call.kwargs["ric"] for call in store.call_args_list] == rics
+    assert all(
+        call.kwargs["df"].close.tolist() == [96.0] for call in store.call_args_list
+    )
+
+
+def test_ff_strip_failed_individual_retry_retains_successful_rank():
+    p = pipeline(symbols=["FFc1", "FFc2"])
+    with (
+        patch("lseg_toolkit.timeseries.pipeline.get_client") as client,
+        patch.object(
+            p, "_store_timeseries", side_effect=lambda **kw: success(kw["symbol"])
+        ) as store,
+    ):
+        history = client.return_value.get_history
+        history.side_effect = [
+            pd.DataFrame(
+                {("FFc1", "SETTLE"): [95.0]}, index=pd.to_datetime(["2025-12-01"])
+            ),
+            DataRetrievalError("missing rank"),
+        ]
+        results = p._extract_stir_futures()
+    assert [c.kwargs["rics"] for c in history.call_args_list] == [
+        ["FFc1", "FFc2"],
+        "FFc2",
+    ]
+    assert all(c.kwargs["raise_on_none"] for c in history.call_args_list)
+    store.assert_called_once()
+    assert results[0].success and not results[1].success
+    assert results[1].error == "missing rank"

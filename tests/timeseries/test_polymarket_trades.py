@@ -201,3 +201,53 @@ class TestDailyAggregation:
         assert second.price_open == 0.45
         assert second.price_close == 0.45
         assert second.volume == 5
+
+
+def test_cutoff_crossing_full_page_stops_before_requesting_another():
+    client = MagicMock()
+    client.get_trades.side_effect = [
+        [
+            sample_trade(timestamp=90),
+            sample_trade(timestamp=100),
+            sample_trade(timestamp=110),
+        ]
+    ]
+    trades = get_condition_trades(
+        client,
+        condition_id="cond-1",
+        limit=3,
+        stop_before=datetime.fromtimestamp(100, tz=UTC),
+    )
+    assert trades.complete
+    assert len(trades) == 2
+    client.get_trades.assert_called_once()
+
+
+def test_utc_grouping_and_out_of_order_open_close_with_ties():
+    trades = [
+        parse_trade(
+            sample_trade(timestamp="2025-01-02T04:30:00Z", tx="b", price=0.8, size=2)
+        ),
+        parse_trade(
+            sample_trade(
+                timestamp="2025-01-01T23:30:00-05:00", tx="a", price=0.4, size=1
+            )
+        ),
+        parse_trade(sample_trade(timestamp="2025-01-02T03:00:00Z", price=0.2, size=1)),
+    ]
+    assert trades[1].timestamp.tzinfo == UTC
+    (candle,) = aggregate_daily_candles(
+        iter(trades), market_id=10, token_id="token-yes"
+    )
+    assert candle.ts == datetime(2025, 1, 2, tzinfo=UTC)
+    assert (candle.price_open, candle.price_close, candle.volume) == (0.2, 0.8, 4)
+    assert candle.price_mean == 0.55
+
+
+def test_truncated_trade_list_marks_coverage_and_prevents_partial_bars():
+    client = MagicMock()
+    client.get_trades.return_value = [sample_trade()]
+    trades = get_condition_trades(client, condition_id="cond-1", limit=1, max_pages=1)
+    assert not trades.complete
+    assert "max_pages" in trades.pagination.reason
+    assert aggregate_daily_candles(trades, market_id=1, token_id="token-yes") == []

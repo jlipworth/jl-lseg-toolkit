@@ -117,23 +117,21 @@ def normalize_fedwatch_frame(
     normalized["as_of_date"] = pd.to_datetime(normalized["as_of_date"]).dt.date
     normalized["meeting_date"] = pd.to_datetime(normalized["meeting_date"]).dt.date
     normalized["rate_bucket"] = normalized["rate_bucket"].map(_normalize_bucket_label)
-    normalized["probability"] = pd.to_numeric(
-        normalized["probability"], errors="coerce"
-    )
-    normalized = normalized.dropna(subset=["probability"])
-
-    if probability_scale == "percent":
-        normalized["probability"] = normalized["probability"] / 100.0
-    elif probability_scale != "decimal":
+    if probability_scale not in {"decimal", "percent"}:
         raise ValueError("probability_scale must be 'percent' or 'decimal'")
+    values = normalized["probability"].astype("string").str.strip()
+    percent = values.str.endswith("%") | (probability_scale == "percent")
+    probabilities = pd.to_numeric(
+        values.str.removesuffix("%").str.strip(), errors="coerce"
+    ).astype(float)
+    normalized["probability"] = probabilities.where(~percent, probabilities / 100.0)
 
     normalized = normalized[
         (normalized["probability"] >= 0.0) & (normalized["probability"] <= 1.0)
     ].copy()
-    normalized = normalized.sort_values(
+    return normalized.sort_values(
         ["meeting_date", "as_of_date", "rate_bucket"]
     ).reset_index(drop=True)
-    return normalized
 
 
 def load_fedwatch_probabilities(
@@ -158,26 +156,29 @@ def build_distribution(
     meeting_date: str | None = None,
     as_of_date: str | None = None,
 ) -> dict[str, float]:
-    """Build a bucket->probability mapping from a normalized FedWatch frame."""
-    working = df.copy()
+    """Use one meeting and the latest complete snapshot, allowing rounding.
+
+    An explicit observation must itself be complete. Ambiguous meetings
+    require a meeting_date instead of selecting an unrelated contract.
+    """
+    working = df.dropna(subset=["meeting_date", "as_of_date"])
     if meeting_date is not None:
-        meeting_date_value = pd.to_datetime(meeting_date).date()
-        working = working[working["meeting_date"] == meeting_date_value]
+        working = working[working["meeting_date"] == pd.Timestamp(meeting_date).date()]
     if as_of_date is not None:
-        as_of_date_value = pd.to_datetime(as_of_date).date()
-        working = working[working["as_of_date"] == as_of_date_value]
+        working = working[working["as_of_date"] == pd.Timestamp(as_of_date).date()]
     if working.empty:
         return {}
+    if working["meeting_date"].nunique() != 1:
+        raise ValueError("Specify meeting_date for a multi-meeting FedWatch export")
 
-    grouped = (
-        working.groupby("rate_bucket", as_index=False)
-        .agg(probability=("probability", "last"))
-        .sort_values("rate_bucket")
-    )
-    total = float(grouped["probability"].sum())
-    if total <= 0:
+    snapshots = working.drop_duplicates(["as_of_date", "rate_bucket"], keep="last")
+    totals = snapshots.groupby("as_of_date")["probability"].sum()
+    complete = totals[totals.between(0.995 - 1e-9, 1.005 + 1e-9)]
+    if complete.empty:
         return {}
+    latest = complete.index.max()
+    rows = snapshots[snapshots["as_of_date"] == latest]
     return {
-        row["rate_bucket"]: float(row["probability"]) / total
-        for _, row in grouped.iterrows()
+        row.rate_bucket: float(row.probability) / float(complete[latest])
+        for row in rows.itertuples()
     }

@@ -5,18 +5,21 @@ Extracts prerequisite data for bond basis analysis:
 - Futures prices (continuous and discrete contracts)
 - Deliverable bond prices (via CUSIP RICs)
 - Repo rates
-- Stores in TimescaleDB for downstream processing
+- Returns data and component errors for downstream processing
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING
 
-import lseg.data as rd
 import pandas as pd
+
+from lseg_toolkit.timeseries.client import LSEGDataClient
 
 if TYPE_CHECKING:
     from typing import Any
@@ -26,10 +29,17 @@ if TYPE_CHECKING:
 from lseg_toolkit.timeseries.constants import (
     FUTURES_MONTH_TO_INT,
     QUARTERLY_MONTH_CODES,
+    USD_REPO_RICS,
 )
+from lseg_toolkit.timeseries.fetch import _fetch_raw_histories
 
 logger = logging.getLogger(__name__)
 
+
+_BOND_FIELDS = ["BID", "ASK", "MID_YLD_1", "ACCR_INT", "MOD_DURTN"]
+_REPO_FIELDS = ["BID", "ASK", "MID_PRICE"]
+_REPO_RICS = {tenor: USD_REPO_RICS[tenor] for tenor in ("ON", "1W", "1M", "2M", "3M")}
+_REPO_RICS["SOFR"] = "USDSOFR="
 
 # Treasury futures mapping: LSEG root -> CME symbol
 TREASURY_FUTURES = {
@@ -56,25 +66,64 @@ class ExtractionResult:
     bond_rows: int = 0
     repo_rows: int = 0
     errors: list[str] | None = None
+    futures: pd.DataFrame = field(
+        default_factory=pd.DataFrame, repr=False, compare=False
+    )
+    basket: list[dict] = field(default_factory=list)
+    bonds: dict[str, pd.DataFrame] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    repo: dict[str, pd.DataFrame] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
 
 class BondBasisExtractor:
     """
     Extracts bond basis prerequisite data from LSEG.
 
-    Usage:
-        extractor = BondBasisExtractor(conn)
-        result = extractor.extract_futures("TY", start_date, end_date)
+    Use as a context manager to close the default client after extraction.
     """
 
-    def __init__(self, conn: psycopg.Connection[dict[str, Any]]):
-        """
-        Initialize extractor.
-
-        Args:
-            conn: PostgreSQL/TimescaleDB connection.
-        """
+    def __init__(
+        self,
+        conn: psycopg.Connection[dict[str, Any]] | None = None,
+        client: LSEGDataClient | None = None,
+    ):
         self.conn = conn
+        self._owns_client = client is None
+        self.client = LSEGDataClient() if client is None else client
+
+    def __enter__(self) -> BondBasisExtractor:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        if self._owns_client:
+            self.client.close()
+
+    def _history(
+        self,
+        ric: str | list[str],
+        fields: list[str],
+        start: date,
+        end: date,
+        interval: str = "daily",
+    ) -> pd.DataFrame:
+        kwargs: dict[str, Any] = {
+            "fields": fields,
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "interval": interval,
+        }
+        if isinstance(ric, list) and len(ric) > 1:
+            with suppress(TypeError, ValueError):
+                if (
+                    "raise_on_none"
+                    in inspect.signature(self.client.get_history).parameters
+                ):
+                    kwargs["raise_on_none"] = True
+        frame = self.client.get_history(ric, **kwargs)
+        return frame if frame is not None else pd.DataFrame()
 
     def get_continuous_futures_history(
         self,
@@ -98,30 +147,13 @@ class BondBasisExtractor:
         ric = f"{root}c1"
         logger.info(f"Fetching {ric} from {start_date} to {end_date}")
 
-        interval = "daily" if granularity == "daily" else granularity
-
-        df = rd.get_history(
+        return self._history(
             ric,
-            fields=[
-                "OPEN_PRC",
-                "HIGH_1",
-                "LOW_1",
-                "TRDPRC_1",
-                "SETTLE",
-                "ACVOL_1",
-                "OPINT_1",
-            ],
-            start=start_date.isoformat(),
-            end=end_date.isoformat(),
-            interval=interval,
+            ["OPEN_PRC", "HIGH_1", "LOW_1", "TRDPRC_1", "SETTLE", "ACVOL_1", "OPINT_1"],
+            start_date,
+            end_date,
+            granularity,
         )
-
-        if df is not None and len(df) > 0:
-            logger.info(f"Got {len(df)} rows for {ric}")
-        else:
-            logger.warning(f"No data for {ric}")
-
-        return df if df is not None else pd.DataFrame()
 
     def get_discrete_contract_history(
         self,
@@ -134,82 +166,22 @@ class BondBasisExtractor:
         """
         Get historical prices for a specific futures contract.
 
-        For expired contracts (pre-2024), uses decade suffix format:
-        e.g., TYH3^2 for March 2023
-
-        Args:
-            root: LSEG futures root (e.g., 'TY').
-            month_code: Contract month (H, M, U, Z).
-            year: Full year (e.g., 2023).
-            start_date: Start date.
-            end_date: End date.
-
-        Returns:
-            DataFrame with OHLCV data.
+        Archived contracts retain two year digits, e.g. TYZ25^2.
         """
-        # Build RIC based on year
-        year_digit = year % 10
-        current_year = date.today().year
+        today = date.today()
+        ric = f"{root}{month_code}{year % 100:02d}"
+        if (year, MONTH_CODE_MAP[month_code]) < (today.year, today.month):
+            ric += f"^{year // 10 % 10}"
+        return self._history(
+            ric,
+            ["OPEN_PRC", "HIGH_1", "LOW_1", "SETTLE", "ACVOL_1", "OPINT_1"],
+            start_date,
+            end_date,
+        )
 
-        if year < 2020:
-            # 2010s decade: ^1
-            ric = f"{root}{month_code}{year_digit}^1"
-        elif year < 2024:
-            # 2020s decade, expired: ^2
-            ric = f"{root}{month_code}{year_digit}^2"
-        elif year == current_year - 1:
-            # Last year, may or may not need caret
-            # Try without first
-            ric = f"{root}{month_code}{year_digit}"
-        else:
-            # Current/future: just the digit
-            ric = f"{root}{month_code}{year_digit}"
-
-        logger.info(f"Fetching discrete contract {ric}")
-
-        try:
-            df = rd.get_history(
-                ric,
-                fields=["OPEN_PRC", "HIGH_1", "LOW_1", "SETTLE", "ACVOL_1", "OPINT_1"],
-                start=start_date.isoformat(),
-                end=end_date.isoformat(),
-                interval="daily",
-            )
-            if df is not None and len(df) > 0:
-                logger.info(f"Got {len(df)} rows for {ric}")
-                return df
-        except Exception as e:
-            logger.warning(f"Failed to get {ric}: {e}")
-
-        # If that failed for recent years, try with caret
-        if year >= 2020:
-            ric_caret = f"{root}{month_code}{year_digit}^2"
-            if ric_caret != ric:
-                logger.info(f"Retrying with {ric_caret}")
-                try:
-                    df = rd.get_history(
-                        ric_caret,
-                        fields=[
-                            "OPEN_PRC",
-                            "HIGH_1",
-                            "LOW_1",
-                            "SETTLE",
-                            "ACVOL_1",
-                            "OPINT_1",
-                        ],
-                        start=start_date.isoformat(),
-                        end=end_date.isoformat(),
-                        interval="daily",
-                    )
-                    if df is not None and len(df) > 0:
-                        logger.info(f"Got {len(df)} rows for {ric_caret}")
-                        return df
-                except Exception as e:
-                    logger.warning(f"Failed to get {ric_caret}: {e}")
-
-        return pd.DataFrame()
-
-    def get_current_deliverable_basket(self, root: str) -> list[dict]:
+    def get_current_deliverable_basket(
+        self, root: str, *, errors: list[str] | None = None
+    ) -> list[dict]:
         """
         Get current deliverable bonds for a futures contract.
 
@@ -218,6 +190,7 @@ class BondBasisExtractor:
 
         Args:
             root: LSEG futures root (e.g., 'TY').
+            errors: Optional collector for invalid basket rows.
 
         Returns:
             List of bond info dicts with cusip, coupon, maturity, ric.
@@ -229,45 +202,47 @@ class BondBasisExtractor:
 
         logger.info(f"Fetching deliverable basket from {chain_ric}")
 
-        try:
-            df = rd.get_data(
-                chain_ric,
-                fields=[
-                    "DSPLY_NAME",
-                    "CF_CLOSE",
-                    "COUPN_DATE",
-                    "MATUR_DATE",
-                    "COUPN_RATE",
-                ],
+        df = self.client.get_data(
+            chain_ric,
+            fields=[
+                "DSPLY_NAME",
+                "CF_CLOSE",
+                "COUPN_DATE",
+                "MATUR_DATE",
+                "COUPN_RATE",
+            ],
+        )
+
+        if df is None or len(df) == 0:
+            logger.warning(f"No deliverable bonds found for {root}")
+            return []
+
+        bonds = []
+        for position, row in enumerate(df.to_dict("records"), start=1):
+            ric = row.get("Instrument")
+            if not isinstance(ric, str) or not ric.strip():
+                message = f"basket {root}: invalid Instrument in row {position}"
+                logger.warning(message)
+                if errors is not None:
+                    errors.append(message)
+                continue
+            ric = ric.strip()
+            # Extract CUSIP from RIC (e.g., '91282CFV8=' -> '91282CFV8')
+            cusip = ric.replace("=", "") if "=" in ric else ric
+
+            bonds.append(
+                {
+                    "ric": ric,
+                    "cusip": cusip,
+                    "name": row.get("DSPLY_NAME", ""),
+                    "price": row.get("CF_CLOSE"),
+                    "coupon_rate": row.get("COUPN_RATE"),
+                    "maturity_date": row.get("MATUR_DATE"),
+                }
             )
 
-            if df is None or len(df) == 0:
-                logger.warning(f"No deliverable bonds found for {root}")
-                return []
-
-            bonds = []
-            for _, row in df.iterrows():
-                ric = row.get("Instrument", "")
-                # Extract CUSIP from RIC (e.g., '91282CFV8=' -> '91282CFV8')
-                cusip = ric.replace("=", "") if "=" in ric else ric
-
-                bonds.append(
-                    {
-                        "ric": ric,
-                        "cusip": cusip,
-                        "name": row.get("DSPLY_NAME", ""),
-                        "price": row.get("CF_CLOSE"),
-                        "coupon_rate": row.get("COUPN_RATE"),
-                        "maturity_date": row.get("MATUR_DATE"),
-                    }
-                )
-
-            logger.info(f"Found {len(bonds)} deliverable bonds for {root}")
-            return bonds
-
-        except Exception as e:
-            logger.error(f"Failed to get deliverable basket: {e}")
-            return []
+        logger.info(f"Found {len(bonds)} deliverable bonds for {root}")
+        return bonds
 
     def get_bond_price_history(
         self,
@@ -291,23 +266,12 @@ class BondBasisExtractor:
 
         logger.info(f"Fetching bond prices for {ric}")
 
-        try:
-            df = rd.get_history(
-                ric,
-                fields=["BID", "ASK", "MID_YLD_1", "ACCR_INT", "MOD_DURTN"],
-                start=start_date.isoformat(),
-                end=end_date.isoformat(),
-                interval="daily",
-            )
-
-            if df is not None and len(df) > 0:
-                logger.info(f"Got {len(df)} rows for {ric}")
-                return df
-
-        except Exception as e:
-            logger.warning(f"Failed to get bond prices for {ric}: {e}")
-
-        return pd.DataFrame()
+        return self._history(
+            ric,
+            _BOND_FIELDS,
+            start_date,
+            end_date,
+        )
 
     def get_repo_rate_history(
         self,
@@ -326,39 +290,14 @@ class BondBasisExtractor:
         Returns:
             DataFrame with repo rate history.
         """
-        repo_rics = {
-            "ON": "USONRP=",
-            "1W": "US1WRP=",
-            "1M": "US1MRP=",
-            "2M": "US2MRP=",
-            "3M": "US3MRP=",
-            "SOFR": "USDSOFR=",
-        }
-
-        ric = repo_rics.get(tenor)
+        ric = _REPO_RICS.get(tenor)
         if not ric:
             logger.error(f"Unknown repo tenor: {tenor}")
             return pd.DataFrame()
 
         logger.info(f"Fetching repo rates for {tenor} ({ric})")
 
-        try:
-            df = rd.get_history(
-                ric,
-                fields=["BID", "ASK", "MID_PRICE"],
-                start=start_date.isoformat(),
-                end=end_date.isoformat(),
-                interval="daily",
-            )
-
-            if df is not None and len(df) > 0:
-                logger.info(f"Got {len(df)} rows for {ric}")
-                return df
-
-        except Exception as e:
-            logger.warning(f"Failed to get repo rates: {e}")
-
-        return pd.DataFrame()
+        return self._history(ric, _REPO_FIELDS, start_date, end_date)
 
     def extract_all(
         self,
@@ -381,31 +320,45 @@ class BondBasisExtractor:
             end_date: End date.
 
         Returns:
-            ExtractionResult with row counts.
+            Row counts, fetched datasets, and errors for each failed component.
         """
-        result = ExtractionResult(errors=[])
+        errors: list[str] = []
+        result = ExtractionResult(errors=errors)
+        try:
+            result.futures = self.get_continuous_futures_history(
+                root, start_date, end_date
+            )
+            result.futures_rows = len(result.futures)
+        except Exception as exc:
+            errors.append(f"futures {root}: {exc}")
 
-        # 1. Get continuous futures
-        logger.info(f"=== Extracting {root} bond basis data ===")
-        futures_df = self.get_continuous_futures_history(root, start_date, end_date)
-        result.futures_rows = len(futures_df)
+        try:
+            if root not in TREASURY_FUTURES:
+                raise ValueError(f"Unknown futures root: {root}")
+            result.basket = self.get_current_deliverable_basket(root, errors=errors)
+        except Exception as exc:
+            errors.append(f"basket {root}: {exc}")
 
-        # 2. Get current deliverable basket
-        basket = self.get_current_deliverable_basket(root)
-
-        # 3. Get bond prices for each deliverable
-        for bond in basket:
-            cusip = bond.get("cusip", "")
+        bonds = {}
+        for bond in result.basket:
+            cusip = bond.get("cusip")
             if not cusip:
+                errors.append("basket: missing CUSIP")
                 continue
+            bonds[cusip] = f"{cusip}="
 
-            bond_df = self.get_bond_price_history(cusip, start_date, end_date)
-            result.bond_rows += len(bond_df)
-
-        # 4. Get repo rates
-        for tenor in ["ON", "1M", "3M", "SOFR"]:
-            repo_df = self.get_repo_rate_history(start_date, end_date, tenor)
-            result.repo_rows += len(repo_df)
+        result.bonds = _fetch_raw_histories(
+            bonds,
+            lambda rics: self._history(rics, _BOND_FIELDS, start_date, end_date),
+            on_error=lambda key, exc: errors.append(f"bond {key}: {exc}"),
+        )
+        result.repo = _fetch_raw_histories(
+            {key: _REPO_RICS[key] for key in ("ON", "1M", "3M", "SOFR")},
+            lambda rics: self._history(rics, _REPO_FIELDS, start_date, end_date),
+            on_error=lambda key, exc: errors.append(f"repo {key}: {exc}"),
+        )
+        result.bond_rows = sum(map(len, result.bonds.values()))
+        result.repo_rows = sum(map(len, result.repo.values()))
 
         logger.info(
             f"Extraction complete: {result.futures_rows} futures, "

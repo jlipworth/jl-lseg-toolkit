@@ -7,19 +7,32 @@ instrument metadata, including type-specific details tables.
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import Any
 
 import psycopg
 
 from lseg_toolkit.exceptions import StorageError
 from lseg_toolkit.timeseries.enums import AssetClass, DataShape
+from lseg_toolkit.timeseries.models.instruments import futures_root
+
+from .queries import Queries
+from .types import (
+    BondDetails,
+    EquityDetails,
+    ETFDetails,
+    FixingDetails,
+    FuturesDetails,
+    FXDetails,
+    IndexDetails,
+    RateDetails,
+)
 
 # =============================================================================
 # Asset Class to Data Shape Mapping
 # =============================================================================
 
 ASSET_CLASS_TO_DATA_SHAPE: dict[AssetClass, DataShape] = {
-    # OHLCV (exchange-traded)
     AssetClass.BOND_FUTURES: DataShape.OHLCV,
     AssetClass.STIR_FUTURES: DataShape.OHLCV,
     AssetClass.INDEX_FUTURES: DataShape.OHLCV,
@@ -28,7 +41,6 @@ ASSET_CLASS_TO_DATA_SHAPE: dict[AssetClass, DataShape] = {
     AssetClass.EQUITY: DataShape.OHLCV,
     AssetClass.ETF: DataShape.OHLCV,  # SPY.P, QQQ.O
     AssetClass.EQUITY_INDEX: DataShape.OHLCV,  # .SPX, .DJI, .VIX
-    # Quote (dealer-quoted)
     AssetClass.FX_SPOT: DataShape.QUOTE,
     AssetClass.FX_FORWARD: DataShape.QUOTE,
     AssetClass.COMMODITY: DataShape.QUOTE,  # XAU=, XAG= (spot commodities are bid/ask)
@@ -58,273 +70,70 @@ def get_data_shape(asset_class: AssetClass) -> DataShape:
 # Detail Table Configuration
 # =============================================================================
 
-# Maps asset_class.value -> (table_name, list of valid field names)
-# table_name is None for asset classes that don't have a detail table
-DETAIL_TABLES: dict[str, tuple[str | None, list[str]]] = {
-    # Futures (all types share same table)
-    "bond_futures": (
-        "instrument_futures",
-        [
-            "underlying",
-            "exchange",
-            "expiry_date",
-            "contract_month",
-            "continuous_type",
-            "tick_size",
-            "point_value",
-        ],
+# TypedDict declarations are the field allowlists for each shared detail family.
+_FUTURES = ("instrument_futures", tuple(FuturesDetails.__annotations__))
+_FX = ("instrument_fx", tuple(FXDetails.__annotations__))
+_RATE = ("instrument_rate", tuple(RateDetails.__annotations__))
+_CDS = (
+    "instrument_cds",
+    (
+        "index_family",
+        "series",
+        "tenor",
+        "currency",
+        "restructuring_type",
+        "reference_entity",
     ),
-    "stir_futures": (
-        "instrument_futures",
-        [
-            "underlying",
-            "exchange",
-            "expiry_date",
-            "contract_month",
-            "continuous_type",
-            "tick_size",
-            "point_value",
-        ],
+)
+_BOND = ("instrument_bond", tuple(BondDetails.__annotations__))
+_FIXING = ("instrument_fixing", tuple(FixingDetails.__annotations__))
+_EQUITY = ("instrument_equity", tuple(EquityDetails.__annotations__))
+_ETF = ("instrument_etf", tuple(ETFDetails.__annotations__))
+_INDEX = ("instrument_index", tuple(IndexDetails.__annotations__))
+_COMMODITY = (
+    "instrument_commodity",
+    ("commodity_type", "unit", "currency", "quote_convention"),
+)
+_OPTION = (
+    "instrument_option",
+    (
+        "underlying_symbol",
+        "underlying_id",
+        "option_type",
+        "strike",
+        "expiry_date",
+        "exercise_style",
+        "contract_size",
+        "exchange",
+        "root_symbol",
     ),
-    "index_futures": (
-        "instrument_futures",
-        [
-            "underlying",
-            "exchange",
-            "expiry_date",
-            "contract_month",
-            "continuous_type",
-            "tick_size",
-            "point_value",
-        ],
-    ),
-    "fx_futures": (
-        "instrument_futures",
-        [
-            "underlying",
-            "exchange",
-            "expiry_date",
-            "contract_month",
-            "continuous_type",
-            "tick_size",
-            "point_value",
-        ],
-    ),
-    "commodity_futures": (
-        "instrument_futures",
-        [
-            "underlying",
-            "exchange",
-            "expiry_date",
-            "contract_month",
-            "continuous_type",
-            "tick_size",
-            "point_value",
-        ],
-    ),
-    # FX
-    "fx_spot": (
-        "instrument_fx",
-        ["base_currency", "quote_currency", "pip_size", "tenor"],
-    ),
-    "fx_forward": (
-        "instrument_fx",
-        ["base_currency", "quote_currency", "pip_size", "tenor"],
-    ),
-    # Rates
-    "ois": (
-        "instrument_rate",
-        [
-            "rate_type",
-            "currency",
-            "tenor",
-            "reference_rate",
-            "day_count",
-            "payment_frequency",
-            "business_day_conv",
-            "calendar",
-            "settlement_days",
-            "paired_instrument_id",
-        ],
-    ),
-    "irs": (
-        "instrument_rate",
-        [
-            "rate_type",
-            "currency",
-            "tenor",
-            "reference_rate",
-            "day_count",
-            "payment_frequency",
-            "business_day_conv",
-            "calendar",
-            "settlement_days",
-            "paired_instrument_id",
-        ],
-    ),
-    "fra": (
-        "instrument_rate",
-        [
-            "rate_type",
-            "currency",
-            "tenor",
-            "reference_rate",
-            "day_count",
-            "payment_frequency",
-            "business_day_conv",
-            "calendar",
-            "settlement_days",
-            "paired_instrument_id",
-        ],
-    ),
-    "deposit": (
-        "instrument_rate",
-        [
-            "rate_type",
-            "currency",
-            "tenor",
-            "reference_rate",
-            "day_count",
-            "payment_frequency",
-            "business_day_conv",
-            "calendar",
-            "settlement_days",
-            "paired_instrument_id",
-        ],
-    ),
-    "repo": (
-        "instrument_rate",
-        [
-            "rate_type",
-            "currency",
-            "tenor",
-            "reference_rate",
-            "day_count",
-            "payment_frequency",
-            "business_day_conv",
-            "calendar",
-            "settlement_days",
-            "paired_instrument_id",
-        ],
-    ),
-    "cds": (
-        "instrument_cds",
-        [
-            "index_family",
-            "series",
-            "tenor",
-            "currency",
-            "restructuring_type",
-            "reference_entity",
-        ],
-    ),
-    # Bonds
-    "govt_yield": (
-        "instrument_bond",
-        [
-            "issuer_type",
-            "country",
-            "tenor",
-            "coupon_rate",
-            "coupon_frequency",
-            "day_count",
-            "maturity_date",
-            "settlement_days",
-            "credit_rating",
-            "sector",
-        ],
-    ),
-    "corp_bond": (
-        "instrument_bond",
-        [
-            "issuer_type",
-            "country",
-            "tenor",
-            "coupon_rate",
-            "coupon_frequency",
-            "day_count",
-            "maturity_date",
-            "settlement_days",
-            "credit_rating",
-            "sector",
-        ],
-    ),
-    # Fixings
-    "fixing": (
-        "instrument_fixing",
-        ["rate_name", "tenor", "fixing_time", "administrator"],
-    ),
-    # Equities
-    "equity": (
-        "instrument_equity",
-        [
-            "exchange",
-            "country",
-            "currency",
-            "sector",
-            "industry",
-            "isin",
-            "cusip",
-            "sedol",
-            "market_cap_category",
-        ],
-    ),
-    # ETFs
-    "etf": (
-        "instrument_etf",
-        [
-            "exchange",
-            "country",
-            "currency",
-            "asset_class_focus",
-            "geography_focus",
-            "benchmark_index",
-            "expense_ratio",
-            "isin",
-            "cusip",
-            "is_leveraged",
-            "is_inverse",
-        ],
-    ),
-    # Indices
-    "equity_index": (
-        "instrument_index",
-        [
-            "index_family",
-            "country",
-            "calculation_method",
-            "currency",
-            "num_constituents",
-            "base_date",
-            "base_value",
-        ],
-    ),
-    # Commodities (spot)
-    "commodity": (
-        "instrument_commodity",
-        ["commodity_type", "unit", "currency", "quote_convention"],
-    ),
-    # Options
-    "option": (
-        "instrument_option",
-        [
-            "underlying_symbol",
-            "underlying_id",
-            "option_type",
-            "strike",
-            "expiry_date",
-            "exercise_style",
-            "contract_size",
-            "exchange",
-            "root_symbol",
-        ],
-    ),
-}
+)
 
-
-# =============================================================================
-# Unified Instrument Details Upsert
-# =============================================================================
+DETAIL_TABLES = MappingProxyType(
+    {
+        "bond_futures": _FUTURES,
+        "stir_futures": _FUTURES,
+        "index_futures": _FUTURES,
+        "fx_futures": _FUTURES,
+        "commodity_futures": _FUTURES,
+        "fx_spot": _FX,
+        "fx_forward": _FX,
+        "ois": _RATE,
+        "irs": _RATE,
+        "fra": _RATE,
+        "deposit": _RATE,
+        "repo": _RATE,
+        "cds": _CDS,
+        "govt_yield": _BOND,
+        "corp_bond": _BOND,
+        "fixing": _FIXING,
+        "equity": _EQUITY,
+        "etf": _ETF,
+        "equity_index": _INDEX,
+        "commodity": _COMMODITY,
+        "option": _OPTION,
+    }
+)
 
 
 # Default values for required fields by asset class
@@ -344,6 +153,8 @@ def _upsert_instrument_details(
     conn: psycopg.Connection[dict[str, Any]],
     instrument_id: int,
     asset_class: str,
+    *,
+    default_underlying: str,
     **kwargs,
 ) -> None:
     """
@@ -363,9 +174,6 @@ def _upsert_instrument_details(
 
     table, valid_fields = DETAIL_TABLES[asset_class]
 
-    if table is None:
-        return  # Asset class doesn't have a detail table
-
     # Add defaults for required fields if not provided
     if asset_class in REQUIRED_FIELD_DEFAULTS:
         for field, default in REQUIRED_FIELD_DEFAULTS[asset_class].items():
@@ -378,29 +186,35 @@ def _upsert_instrument_details(
     if not details:
         return
 
-    # Check if exists
+    # The master upsert holds the instrument lock. Partial updates to other
+    # families may omit fields that PostgreSQL requires on insert.
     with conn.cursor() as cur:
-        cur.execute(
-            f"SELECT 1 FROM {table} WHERE instrument_id = %s",  # noqa: S608
-            [instrument_id],
-        )
-        exists = cur.fetchone()
-
-        if exists:
-            # UPDATE
-            set_clause = ", ".join(f"{k} = %s" for k in details)
-            cur.execute(
-                f"UPDATE {table} SET {set_clause} WHERE instrument_id = %s",  # noqa: S608
-                list(details.values()) + [instrument_id],
-            )
+        updates = tuple(details)
+        if table == "instrument_futures":
+            # Supply a required root on insert without overwriting an existing
+            # explicit root when only continuous_type was requested.
+            if not details.get("underlying"):
+                details["underlying"] = default_underlying
         else:
-            # INSERT
-            cols = ["instrument_id", *list(details.keys())]
-            placeholders = ", ".join("%s" for _ in cols)
             cur.execute(
-                f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})",  # noqa: S608
-                [instrument_id, *list(details.values())],
+                f"SELECT 1 FROM {table} WHERE instrument_id = %s", [instrument_id]
             )
+            if cur.fetchone():
+                assignments = ", ".join(f"{k} = %s" for k in updates)
+                cur.execute(
+                    f"UPDATE {table} SET {assignments} WHERE instrument_id = %s",
+                    [*details.values(), instrument_id],
+                )
+                return
+
+        cols = ["instrument_id", *details]
+        placeholders = ", ".join("%s" for _ in cols)
+        assignments = ", ".join(f"{k} = EXCLUDED.{k}" for k in updates)
+        cur.execute(
+            f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders}) "
+            f"ON CONFLICT (instrument_id) DO UPDATE SET {assignments}",
+            [instrument_id, *details.values()],
+        )
 
 
 # =============================================================================
@@ -441,55 +255,38 @@ def save_instrument(
 
     try:
         with conn.cursor() as cur:
-            # Check if instrument exists
-            cur.execute("SELECT id FROM instruments WHERE symbol = %s", [symbol])
+            cur.execute(
+                """
+                INSERT INTO instruments
+                    (symbol, name, asset_class, data_shape, lseg_ric, updated_at)
+                VALUES (%s, %s, %s, %s, %s, current_timestamp)
+                ON CONFLICT (symbol) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    updated_at = EXCLUDED.updated_at
+                WHERE instruments.asset_class = EXCLUDED.asset_class
+                  AND instruments.data_shape = EXCLUDED.data_shape
+                  AND instruments.lseg_ric = EXCLUDED.lseg_ric
+                RETURNING id
+                """,
+                [symbol, name, asset_class.value, data_shape.value, lseg_ric],
+            )
             result = cur.fetchone()
-
-            if result:
-                # Update existing
-                instrument_id = result["id"]
-                cur.execute(
-                    """
-                    UPDATE instruments SET
-                        name = %s,
-                        asset_class = %s,
-                        data_shape = %s,
-                        lseg_ric = %s,
-                        updated_at = current_timestamp
-                    WHERE id = %s
-                    """,
-                    [
-                        name,
-                        asset_class.value,
-                        data_shape.value,
-                        lseg_ric,
-                        instrument_id,
-                    ],
+            if result is None:
+                raise StorageError(
+                    f"Conflicting instrument identity for {symbol}: expected "
+                    f"{asset_class.value}, {data_shape.value}, {lseg_ric}"
                 )
-            else:
-                # Insert new and get ID using RETURNING
-                cur.execute(
-                    """
-                    INSERT INTO instruments (symbol, name, asset_class, data_shape, lseg_ric, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, current_timestamp)
-                    RETURNING id
-                    """,
-                    [
-                        symbol,
-                        name,
-                        asset_class.value,
-                        data_shape.value,
-                        lseg_ric,
-                    ],
-                )
-                result = cur.fetchone()
-                if result is None:
-                    raise RuntimeError("INSERT RETURNING id produced no row")
-                instrument_id = result["id"]
+            instrument_id = result["id"]
 
         # Save type-specific details using unified function
         if kwargs:
-            _upsert_instrument_details(conn, instrument_id, asset_class.value, **kwargs)
+            _upsert_instrument_details(
+                conn,
+                instrument_id,
+                asset_class.value,
+                default_underlying=futures_root(lseg_ric or symbol),
+                **kwargs,
+            )
 
         return instrument_id
     except psycopg.Error as e:
@@ -497,7 +294,10 @@ def save_instrument(
 
 
 def get_instrument(
-    conn: psycopg.Connection[dict[str, Any]], symbol: str
+    conn: psycopg.Connection[dict[str, Any]],
+    symbol: str,
+    *,
+    for_share: bool = False,
 ) -> dict | None:
     """
     Get instrument by symbol.
@@ -505,12 +305,16 @@ def get_instrument(
     Args:
         conn: Database connection.
         symbol: Instrument symbol.
+        for_share: Lock the matched instrument row with ``FOR SHARE``.
 
     Returns:
         Instrument dict or None if not found.
     """
+    sql = "SELECT * FROM instruments WHERE symbol = %s"
+    if for_share:
+        sql += " FOR SHARE"
     with conn.cursor() as cur:
-        cur.execute("SELECT * FROM instruments WHERE symbol = %s", [symbol])
+        cur.execute(sql, [symbol])
         result = cur.fetchone()
         return dict(result) if result else None
 
@@ -529,7 +333,7 @@ def get_instrument_id(
         Instrument ID or None if not found.
     """
     with conn.cursor() as cur:
-        cur.execute("SELECT id FROM instruments WHERE symbol = %s", [symbol])
+        cur.execute(*Queries.instrument_exists(symbol))
         result = cur.fetchone()
     return result["id"] if result else None
 

@@ -57,3 +57,23 @@ def test_main_reports_runtime_error(monkeypatch, capsys):
     assert exit_code == 1
     assert "Bloomberg runtime error:" in captured.err
     assert "nc -z localhost 8194" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("command", "extractor"),
+    [("jgb", "extract_jgb_snapshot"), ("fx-atm-vol", "extract_fx_atm_vol_snapshot")],
+)
+def test_cli_handles_partial_provider_failures(
+    monkeypatch, capsys, command, extractor, tmp_path
+):
+    import pandas as pd
+
+    df = pd.DataFrame({"ticker": ["A"]})
+    df.attrs["security_errors"] = {"B": "denied"}
+    monkeypatch.setattr(f"lseg_toolkit.bloomberg.cli.{extractor}", lambda **kwargs: df)
+    output = tmp_path / "partial.csv"
+    assert main([command, "--output", str(output)]) == 1
+    assert "denied" in capsys.readouterr().err
+    assert output.read_text().splitlines() == ["ticker", "A"]
+    df.attrs.clear()
+    assert main([command]) == 0

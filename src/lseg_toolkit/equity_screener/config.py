@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
+from ..client.config import validate_market_caps
+from ..constants import MARKET_CAP_DIVISOR_MILLIONS
 from ..exceptions import ConfigurationError
 
 logger = logging.getLogger(__name__)
@@ -52,8 +54,8 @@ class EquityScreenerConfig:
                 )
                 self.screen_date = date.today().strftime("%Y-%m-%d")
 
-            # Ensure correct format
-            self.screen_date = parsed_date.strftime("%Y-%m-%d")
+            else:
+                self.screen_date = parsed_date.strftime("%Y-%m-%d")
 
         except ValueError:
             raise ConfigurationError(
@@ -61,21 +63,7 @@ class EquityScreenerConfig:
                 "Please use YYYY-MM-DD format (e.g., 2024-12-31)"
             )
 
-        # Validate market cap range (if specified)
-        if self.min_mkt_cap is not None and self.min_mkt_cap <= 0:
-            raise ConfigurationError("Minimum market cap must be positive")
-
-        if self.max_mkt_cap is not None and self.max_mkt_cap <= 0:
-            raise ConfigurationError("Maximum market cap must be positive")
-
-        if (
-            self.min_mkt_cap is not None
-            and self.max_mkt_cap is not None
-            and self.min_mkt_cap >= self.max_mkt_cap
-        ):
-            raise ConfigurationError(
-                "Minimum market cap must be less than maximum market cap"
-            )
+        validate_market_caps(self.min_mkt_cap, self.max_mkt_cap)
 
         # Validate index code (if specified)
         if self.index is not None:
@@ -99,7 +87,7 @@ class EquityScreenerConfig:
             if value_m is None:
                 return "No restriction"
             if value_m >= 1000:
-                return f"${value_m / 1000:.1f}B".rstrip("0").rstrip(".")
+                return f"${value_m / 1000:.1f}B"
             return f"${value_m:.0f}M"
 
         result = {"Screen Date": self.screen_date, "Output Directory": self.output_dir}
@@ -126,6 +114,14 @@ class EquityScreenerConfig:
         Returns:
             Tuple of (min_cap, max_cap) in actual dollar values, or None if unrestricted
         """
-        min_cap = self.min_mkt_cap * 1_000_000 if self.min_mkt_cap is not None else None
-        max_cap = self.max_mkt_cap * 1_000_000 if self.max_mkt_cap is not None else None
+        min_cap = (
+            self.min_mkt_cap * MARKET_CAP_DIVISOR_MILLIONS
+            if self.min_mkt_cap is not None
+            else None
+        )
+        max_cap = (
+            self.max_mkt_cap * MARKET_CAP_DIVISOR_MILLIONS
+            if self.max_mkt_cap is not None
+            else None
+        )
         return (min_cap, max_cap)

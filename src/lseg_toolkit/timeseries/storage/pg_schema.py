@@ -13,11 +13,47 @@ import psycopg
 
 from lseg_toolkit.exceptions import StorageError
 
+from .types import SHAPES
+
 # =============================================================================
 # PostgreSQL Schema (translated from DuckDB)
 # =============================================================================
 
-SCHEMA_SQL = """
+
+def _meeting_table(bank: str) -> str:
+    """Only the Fed schema has a default source and annotated columns."""
+    table = f"{bank}_meetings"
+    default = " DEFAULT 'fedtools'" if bank == "fomc" else ""
+    sql = f"""CREATE TABLE IF NOT EXISTS {table} (
+    id SERIAL PRIMARY KEY,
+    meeting_date DATE NOT NULL UNIQUE,        -- Announcement date (day 2 of meeting)
+    meeting_start_date DATE,                  -- First day of 2-day meeting (if \
+applicable)
+    rate_upper DOUBLE PRECISION,              -- FFR target upper bound after decision
+    rate_lower DOUBLE PRECISION,              -- FFR target lower bound after decision
+    rate_change_bps INTEGER,                  -- Change in bps: +25, -50, 0, etc.
+    decision TEXT,                            -- 'cut', 'hike', 'hold'
+    dissent_count INTEGER DEFAULT 0,          -- Number of dissenting votes
+    vote_for INTEGER,                         -- Votes for decision
+    vote_against INTEGER,                     -- Votes against decision
+    statement_url TEXT,                       -- Link to official statement
+    minutes_url TEXT,                         -- Link to meeting minutes
+    is_scheduled BOOLEAN DEFAULT TRUE,        -- FALSE for emergency meetings
+    has_sep BOOLEAN DEFAULT FALSE,            -- TRUE if SEP/dot plot released
+    has_presser BOOLEAN DEFAULT FALSE,        -- TRUE if press conference
+    source TEXT{default},           -- 'fedtools', 'fed_calendar', \
+'fred', 'manual'
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_{table}_date ON {table}(meeting_date DESC);
+CREATE INDEX IF NOT EXISTS idx_{table}_decision ON {table}(decision);"""
+    if bank == "fomc":
+        return sql
+    return "\n".join(line.partition("--")[0].rstrip() for line in sql.splitlines())
+
+
+SCHEMA_SQL = f"""
 -- =============================================================================
 -- Extensions
 -- =============================================================================
@@ -39,7 +75,6 @@ CREATE TABLE IF NOT EXISTS instruments (
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_instruments_symbol ON instruments(symbol);
 CREATE INDEX IF NOT EXISTS idx_instruments_asset_class ON instruments(asset_class);
 CREATE INDEX IF NOT EXISTS idx_instruments_data_shape ON instruments(data_shape);
 
@@ -300,7 +335,8 @@ CREATE TABLE IF NOT EXISTS roll_events (
     roll_method TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_roll_events_continuous ON roll_events(continuous_id, roll_date DESC);
+CREATE INDEX IF NOT EXISTS idx_roll_events_continuous\
+ ON roll_events(continuous_id, roll_date DESC);
 
 -- Data extraction metadata
 -- Successful requests, including valid empty intervals. Rows alone cannot prove
@@ -338,7 +374,8 @@ CREATE TABLE IF NOT EXISTS extraction_progress (
     completed_at TIMESTAMPTZ,
     error_message TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_progress ON extraction_progress(asset_class, instrument, status);
+CREATE INDEX IF NOT EXISTS idx_progress\
+ ON extraction_progress(asset_class, instrument, status);
 
 -- =============================================================================
 -- Bond Basis Tables
@@ -358,8 +395,10 @@ CREATE TABLE IF NOT EXISTS futures_contracts (
     created_at TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE (futures_root, contract_month)
 );
-CREATE INDEX IF NOT EXISTS idx_futures_contracts_root ON futures_contracts(futures_root);
-CREATE INDEX IF NOT EXISTS idx_futures_contracts_expiry ON futures_contracts(expiry_date);
+CREATE INDEX IF NOT EXISTS idx_futures_contracts_root\
+ ON futures_contracts(futures_root);
+CREATE INDEX IF NOT EXISTS idx_futures_contracts_expiry\
+ ON futures_contracts(expiry_date);
 
 -- Bonds deliverable into futures contracts
 CREATE TABLE IF NOT EXISTS deliverable_bonds (
@@ -377,9 +416,11 @@ CREATE TABLE IF NOT EXISTS deliverable_bonds (
     created_at TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE (futures_contract_id, cusip)
 );
-CREATE INDEX IF NOT EXISTS idx_deliverable_bonds_contract ON deliverable_bonds(futures_contract_id);
+CREATE INDEX IF NOT EXISTS idx_deliverable_bonds_contract\
+ ON deliverable_bonds(futures_contract_id);
 CREATE INDEX IF NOT EXISTS idx_deliverable_bonds_cusip ON deliverable_bonds(cusip);
-CREATE INDEX IF NOT EXISTS idx_deliverable_bonds_ctd ON deliverable_bonds(is_ctd) WHERE is_ctd = TRUE;
+CREATE INDEX IF NOT EXISTS idx_deliverable_bonds_ctd\
+ ON deliverable_bonds(is_ctd) WHERE is_ctd = TRUE;
 
 -- CME conversion factors (one per bond per contract)
 CREATE TABLE IF NOT EXISTS conversion_factors (
@@ -387,12 +428,14 @@ CREATE TABLE IF NOT EXISTS conversion_factors (
     futures_contract_id INTEGER NOT NULL REFERENCES futures_contracts(id),
     bond_cusip TEXT NOT NULL,
     conversion_factor DOUBLE PRECISION NOT NULL,
-    source TEXT NOT NULL,                 -- 'cme_lookup', 'cme_calculator', 'calculated'
+    source TEXT NOT NULL,                 -- 'cme_lookup', 'cme_calculator',\
+ 'calculated'
     effective_date DATE,                  -- When CF was published
     created_at TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE (futures_contract_id, bond_cusip)
 );
-CREATE INDEX IF NOT EXISTS idx_conversion_factors_contract ON conversion_factors(futures_contract_id);
+CREATE INDEX IF NOT EXISTS idx_conversion_factors_contract\
+ ON conversion_factors(futures_contract_id);
 
 -- Historical bond basis timeseries
 CREATE TABLE IF NOT EXISTS timeseries_basis (
@@ -409,7 +452,8 @@ CREATE TABLE IF NOT EXISTS timeseries_basis (
     invoice_price DOUBLE PRECISION NOT NULL,      -- futures_price * CF
     gross_basis DOUBLE PRECISION NOT NULL,        -- bond_price - invoice_price
     carry DOUBLE PRECISION,                       -- Coupon income - financing cost
-    net_basis DOUBLE PRECISION,                   -- gross_basis - carry (or + carry if LSEG sign convention)
+    net_basis DOUBLE PRECISION,                   -- gross_basis - carry (or + carry\
+ if LSEG sign convention)
     -- Rates
     repo_rate DOUBLE PRECISION,                   -- Actual repo used for carry calc
     implied_repo_rate DOUBLE PRECISION,           -- IRR derived from basis
@@ -419,7 +463,8 @@ CREATE TABLE IF NOT EXISTS timeseries_basis (
     source TEXT DEFAULT 'calculated',             -- 'lseg_ctd', 'calculated'
     PRIMARY KEY (futures_contract_id, bond_cusip, ts)
 );
-CREATE INDEX IF NOT EXISTS idx_basis_contract_ts ON timeseries_basis(futures_contract_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_basis_contract_ts\
+ ON timeseries_basis(futures_contract_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_basis_cusip ON timeseries_basis(bond_cusip);
 
 -- =============================================================================
@@ -458,8 +503,10 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
     UNIQUE (job_id, instrument_id)
 );
 CREATE INDEX IF NOT EXISTS idx_scheduler_state_job ON scheduler_state(job_id);
-CREATE INDEX IF NOT EXISTS idx_scheduler_state_failures ON scheduler_state(consecutive_failures) WHERE consecutive_failures > 0;
-CREATE INDEX IF NOT EXISTS idx_scheduler_state_last_success ON scheduler_state(last_success_date) WHERE last_success_date IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_scheduler_state_failures\
+ ON scheduler_state(consecutive_failures) WHERE consecutive_failures > 0;
+CREATE INDEX IF NOT EXISTS idx_scheduler_state_last_success\
+ ON scheduler_state(last_success_date) WHERE last_success_date IS NOT NULL;
 
 -- Job run history (audit log)
 CREATE TABLE IF NOT EXISTS scheduler_runs (
@@ -474,262 +521,139 @@ CREATE TABLE IF NOT EXISTS scheduler_runs (
     rows_extracted INTEGER DEFAULT 0,
     error_summary TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_scheduler_runs_job ON scheduler_runs(job_id, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_scheduler_runs_status ON scheduler_runs(status) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS idx_scheduler_runs_job\
+ ON scheduler_runs(job_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_scheduler_runs_status\
+ ON scheduler_runs(status) WHERE status = 'running';
 
 -- =============================================================================
 -- FOMC Tables
 -- =============================================================================
 
 -- FOMC meetings and rate decisions
-CREATE TABLE IF NOT EXISTS fomc_meetings (
-    id SERIAL PRIMARY KEY,
-    meeting_date DATE NOT NULL UNIQUE,        -- Announcement date (day 2 of meeting)
-    meeting_start_date DATE,                  -- First day of 2-day meeting (if applicable)
-    rate_upper DOUBLE PRECISION,              -- FFR target upper bound after decision
-    rate_lower DOUBLE PRECISION,              -- FFR target lower bound after decision
-    rate_change_bps INTEGER,                  -- Change in bps: +25, -50, 0, etc.
-    decision TEXT,                            -- 'cut', 'hike', 'hold'
-    dissent_count INTEGER DEFAULT 0,          -- Number of dissenting votes
-    vote_for INTEGER,                         -- Votes for decision
-    vote_against INTEGER,                     -- Votes against decision
-    statement_url TEXT,                       -- Link to official statement
-    minutes_url TEXT,                         -- Link to meeting minutes
-    is_scheduled BOOLEAN DEFAULT TRUE,        -- FALSE for emergency meetings
-    has_sep BOOLEAN DEFAULT FALSE,            -- TRUE if SEP/dot plot released
-    has_presser BOOLEAN DEFAULT FALSE,        -- TRUE if press conference
-    source TEXT DEFAULT 'fedtools',           -- 'fedtools', 'fed_calendar', 'fred', 'manual'
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_fomc_meetings_date ON fomc_meetings(meeting_date DESC);
-CREATE INDEX IF NOT EXISTS idx_fomc_meetings_decision ON fomc_meetings(decision);
+{_meeting_table("fomc")}
 
 -- =============================================================================
 -- ECB / BoE / BoC Meeting Tables (mirror fomc_meetings shape)
 -- =============================================================================
 
-CREATE TABLE IF NOT EXISTS ecb_meetings (
-    id SERIAL PRIMARY KEY,
-    meeting_date DATE NOT NULL UNIQUE,
-    meeting_start_date DATE,
-    rate_upper DOUBLE PRECISION,
-    rate_lower DOUBLE PRECISION,
-    rate_change_bps INTEGER,
-    decision TEXT,
-    dissent_count INTEGER DEFAULT 0,
-    vote_for INTEGER,
-    vote_against INTEGER,
-    statement_url TEXT,
-    minutes_url TEXT,
-    is_scheduled BOOLEAN DEFAULT TRUE,
-    has_sep BOOLEAN DEFAULT FALSE,
-    has_presser BOOLEAN DEFAULT FALSE,
-    source TEXT,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_ecb_meetings_date ON ecb_meetings(meeting_date DESC);
-CREATE INDEX IF NOT EXISTS idx_ecb_meetings_decision ON ecb_meetings(decision);
+{_meeting_table("ecb")}
 
-CREATE TABLE IF NOT EXISTS boe_meetings (
-    id SERIAL PRIMARY KEY,
-    meeting_date DATE NOT NULL UNIQUE,
-    meeting_start_date DATE,
-    rate_upper DOUBLE PRECISION,
-    rate_lower DOUBLE PRECISION,
-    rate_change_bps INTEGER,
-    decision TEXT,
-    dissent_count INTEGER DEFAULT 0,
-    vote_for INTEGER,
-    vote_against INTEGER,
-    statement_url TEXT,
-    minutes_url TEXT,
-    is_scheduled BOOLEAN DEFAULT TRUE,
-    has_sep BOOLEAN DEFAULT FALSE,
-    has_presser BOOLEAN DEFAULT FALSE,
-    source TEXT,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_boe_meetings_date ON boe_meetings(meeting_date DESC);
-CREATE INDEX IF NOT EXISTS idx_boe_meetings_decision ON boe_meetings(decision);
+{_meeting_table("boe")}
 
-CREATE TABLE IF NOT EXISTS boc_meetings (
-    id SERIAL PRIMARY KEY,
-    meeting_date DATE NOT NULL UNIQUE,
-    meeting_start_date DATE,
-    rate_upper DOUBLE PRECISION,
-    rate_lower DOUBLE PRECISION,
-    rate_change_bps INTEGER,
-    decision TEXT,
-    dissent_count INTEGER DEFAULT 0,
-    vote_for INTEGER,
-    vote_against INTEGER,
-    statement_url TEXT,
-    minutes_url TEXT,
-    is_scheduled BOOLEAN DEFAULT TRUE,
-    has_sep BOOLEAN DEFAULT FALSE,
-    has_presser BOOLEAN DEFAULT FALSE,
-    source TEXT,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_boc_meetings_date ON boc_meetings(meeting_date DESC);
-CREATE INDEX IF NOT EXISTS idx_boc_meetings_decision ON boc_meetings(decision);
+{_meeting_table("boc")}
 """
 
 # =============================================================================
 # Hypertable Configuration
 # =============================================================================
 
-HYPERTABLE_SQL = """
+_TABLES = ("OHLCV", "Quote", "Rate", "Bond", "Fixing", "Basis")
+
+
+def _hypertable(label: str) -> str:
+    table = f"timeseries_{label.lower()}"
+    fixing = label == "Fixing"
+    interval = "1 year" if fixing else "1 month"
+    detail = {
+        "OHLCV": "with space partitioning by instrument_id",
+        "Basis": "with space partitioning by futures contract",
+        "Fixing": "(daily data, lower volume)",
+    }.get(label, "with space partitioning")
+    sql = f"""-- {label}: {interval} chunks {detail}
+SELECT create_hypertable(
+    '{table}',
+    '{"date" if fixing else "ts"}',
+    chunk_time_interval => INTERVAL '{interval}',
+    if_not_exists => TRUE
+);"""
+    if fixing:
+        return sql
+    key = "futures_contract_id" if label == "Basis" else "instrument_id"
+    return (
+        sql
+        + f"""
+SELECT add_dimension(
+    '{table}',
+    by_hash('{key}', 4),
+    if_not_exists => TRUE
+);"""
+    )
+
+
+HYPERTABLE_SQL = (
+    """
 -- =============================================================================
 -- Convert timeseries tables to hypertables
 -- =============================================================================
 
--- OHLCV: 1 month chunks with space partitioning by instrument_id
-SELECT create_hypertable(
-    'timeseries_ohlcv',
-    'ts',
-    chunk_time_interval => INTERVAL '1 month',
-    if_not_exists => TRUE
-);
-SELECT add_dimension(
-    'timeseries_ohlcv',
-    by_hash('instrument_id', 4),
-    if_not_exists => TRUE
-);
-
--- Quote: 1 month chunks with space partitioning
-SELECT create_hypertable(
-    'timeseries_quote',
-    'ts',
-    chunk_time_interval => INTERVAL '1 month',
-    if_not_exists => TRUE
-);
-SELECT add_dimension(
-    'timeseries_quote',
-    by_hash('instrument_id', 4),
-    if_not_exists => TRUE
-);
-
--- Rate: 1 month chunks with space partitioning
-SELECT create_hypertable(
-    'timeseries_rate',
-    'ts',
-    chunk_time_interval => INTERVAL '1 month',
-    if_not_exists => TRUE
-);
-SELECT add_dimension(
-    'timeseries_rate',
-    by_hash('instrument_id', 4),
-    if_not_exists => TRUE
-);
-
--- Bond: 1 month chunks with space partitioning
-SELECT create_hypertable(
-    'timeseries_bond',
-    'ts',
-    chunk_time_interval => INTERVAL '1 month',
-    if_not_exists => TRUE
-);
-SELECT add_dimension(
-    'timeseries_bond',
-    by_hash('instrument_id', 4),
-    if_not_exists => TRUE
-);
-
--- Fixing: 1 year chunks (daily data, lower volume)
-SELECT create_hypertable(
-    'timeseries_fixing',
-    'date',
-    chunk_time_interval => INTERVAL '1 year',
-    if_not_exists => TRUE
-);
-
--- Basis: 1 month chunks with space partitioning by futures contract
-SELECT create_hypertable(
-    'timeseries_basis',
-    'ts',
-    chunk_time_interval => INTERVAL '1 month',
-    if_not_exists => TRUE
-);
-SELECT add_dimension(
-    'timeseries_basis',
-    by_hash('futures_contract_id', 4),
-    if_not_exists => TRUE
-);
 """
+    + "\n\n".join(map(_hypertable, _TABLES))
+    + "\n"
+)
 
-# =============================================================================
-# Compression Policies
-# =============================================================================
 
-COMPRESSION_SQL = """
+def _compression(label: str) -> str:
+    segment = {
+        "Fixing": "instrument_id",
+        "Basis": "futures_contract_id, bond_cusip",
+    }.get(label, "instrument_id, granularity")
+    order = "date" if label == "Fixing" else "ts"
+    note = " (segment by instrument for efficient single-instrument queries)"
+    return f"""-- {label} compression{note if label == "OHLCV" else ""}
+ALTER TABLE timeseries_{label.lower()} SET (
+    timescaledb.compress,
+    timescaledb.compress_segmentby = '{segment}',
+    timescaledb.compress_orderby = '{order} DESC'
+);"""
+
+
+def _policy(label: str) -> str:
+    days = 30 if label == "Fixing" else 7
+    return (
+        f"SELECT add_compression_policy('timeseries_{label.lower()}', "
+        f"INTERVAL '{days} days', if_not_exists => TRUE);"
+    )
+
+
+COMPRESSION_SQL = (
+    """
 -- =============================================================================
 -- Enable compression on hypertables
 -- =============================================================================
 
--- OHLCV compression (segment by instrument for efficient single-instrument queries)
-ALTER TABLE timeseries_ohlcv SET (
-    timescaledb.compress,
-    timescaledb.compress_segmentby = 'instrument_id, granularity',
-    timescaledb.compress_orderby = 'ts DESC'
-);
-
--- Quote compression
-ALTER TABLE timeseries_quote SET (
-    timescaledb.compress,
-    timescaledb.compress_segmentby = 'instrument_id, granularity',
-    timescaledb.compress_orderby = 'ts DESC'
-);
-
--- Rate compression
-ALTER TABLE timeseries_rate SET (
-    timescaledb.compress,
-    timescaledb.compress_segmentby = 'instrument_id, granularity',
-    timescaledb.compress_orderby = 'ts DESC'
-);
-
--- Bond compression
-ALTER TABLE timeseries_bond SET (
-    timescaledb.compress,
-    timescaledb.compress_segmentby = 'instrument_id, granularity',
-    timescaledb.compress_orderby = 'ts DESC'
-);
-
--- Fixing compression
-ALTER TABLE timeseries_fixing SET (
-    timescaledb.compress,
-    timescaledb.compress_segmentby = 'instrument_id',
-    timescaledb.compress_orderby = 'date DESC'
-);
-
--- Basis compression
-ALTER TABLE timeseries_basis SET (
-    timescaledb.compress,
-    timescaledb.compress_segmentby = 'futures_contract_id, bond_cusip',
-    timescaledb.compress_orderby = 'ts DESC'
-);
+"""
+    + "\n\n".join(map(_compression, _TABLES))
+    + """
 
 -- =============================================================================
 -- Add compression policies (auto-compress chunks older than N days)
 -- =============================================================================
 
-SELECT add_compression_policy('timeseries_ohlcv', INTERVAL '7 days', if_not_exists => TRUE);
-SELECT add_compression_policy('timeseries_quote', INTERVAL '7 days', if_not_exists => TRUE);
-SELECT add_compression_policy('timeseries_rate', INTERVAL '7 days', if_not_exists => TRUE);
-SELECT add_compression_policy('timeseries_bond', INTERVAL '7 days', if_not_exists => TRUE);
-SELECT add_compression_policy('timeseries_fixing', INTERVAL '30 days', if_not_exists => TRUE);
-SELECT add_compression_policy('timeseries_basis', INTERVAL '7 days', if_not_exists => TRUE);
 """
+    + "\n".join(map(_policy, _TABLES))
+    + "\n"
+)
 
 # =============================================================================
 # Views
 # =============================================================================
 
-VIEWS_SQL = """
+
+def _coverage_cases(aggregate: str) -> str:
+    cases = []
+    for shape, spec in SHAPES.items():
+        value = "COUNT(*)" if aggregate == "COUNT" else f"{aggregate}({spec.time_key})"
+        if aggregate != "COUNT" and spec.time_key == "ts":
+            value += "::DATE"
+        cases.append(
+            f"        WHEN '{shape.value}' THEN (SELECT {value} "
+            f"FROM {spec.table} WHERE instrument_id = i.id)"
+        )
+    return "\n".join(cases)
+
+
+VIEWS_SQL = f"""
 -- Data coverage view for gap analysis
 CREATE OR REPLACE VIEW data_coverage AS
 SELECT
@@ -737,25 +661,13 @@ SELECT
     i.asset_class,
     i.data_shape,
     CASE i.data_shape
-        WHEN 'ohlcv' THEN (SELECT MIN(ts)::DATE FROM timeseries_ohlcv WHERE instrument_id = i.id)
-        WHEN 'quote' THEN (SELECT MIN(ts)::DATE FROM timeseries_quote WHERE instrument_id = i.id)
-        WHEN 'rate' THEN (SELECT MIN(ts)::DATE FROM timeseries_rate WHERE instrument_id = i.id)
-        WHEN 'bond' THEN (SELECT MIN(ts)::DATE FROM timeseries_bond WHERE instrument_id = i.id)
-        WHEN 'fixing' THEN (SELECT MIN(date) FROM timeseries_fixing WHERE instrument_id = i.id)
+{_coverage_cases("MIN")}
     END as earliest,
     CASE i.data_shape
-        WHEN 'ohlcv' THEN (SELECT MAX(ts)::DATE FROM timeseries_ohlcv WHERE instrument_id = i.id)
-        WHEN 'quote' THEN (SELECT MAX(ts)::DATE FROM timeseries_quote WHERE instrument_id = i.id)
-        WHEN 'rate' THEN (SELECT MAX(ts)::DATE FROM timeseries_rate WHERE instrument_id = i.id)
-        WHEN 'bond' THEN (SELECT MAX(ts)::DATE FROM timeseries_bond WHERE instrument_id = i.id)
-        WHEN 'fixing' THEN (SELECT MAX(date) FROM timeseries_fixing WHERE instrument_id = i.id)
+{_coverage_cases("MAX")}
     END as latest,
     CASE i.data_shape
-        WHEN 'ohlcv' THEN (SELECT COUNT(*) FROM timeseries_ohlcv WHERE instrument_id = i.id)
-        WHEN 'quote' THEN (SELECT COUNT(*) FROM timeseries_quote WHERE instrument_id = i.id)
-        WHEN 'rate' THEN (SELECT COUNT(*) FROM timeseries_rate WHERE instrument_id = i.id)
-        WHEN 'bond' THEN (SELECT COUNT(*) FROM timeseries_bond WHERE instrument_id = i.id)
-        WHEN 'fixing' THEN (SELECT COUNT(*) FROM timeseries_fixing WHERE instrument_id = i.id)
+{_coverage_cases("COUNT")}
     END as row_count
 FROM instruments i;
 """
@@ -798,7 +710,8 @@ def init_schema(conn: psycopg.Connection[dict[str, Any]]) -> None:
 
             # Set up compression (idempotent)
             try:
-                cur.execute(COMPRESSION_SQL)
+                with conn.transaction():  # Roll back optional DDL to a savepoint
+                    cur.execute(COMPRESSION_SQL)
             except psycopg.Error as e:
                 # Compression may fail if already configured differently
                 # This is non-fatal
@@ -826,7 +739,8 @@ def check_timescaledb(conn: psycopg.Connection[dict[str, Any]]) -> bool:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'timescaledb')"
+                "SELECT EXISTS(SELECT 1 FROM pg_extension "
+                "WHERE extname = 'timescaledb')"
             )
             result = cur.fetchone()
             return bool(result and result["exists"])

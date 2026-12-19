@@ -86,8 +86,7 @@ def create_extraction_progress(
         result = cur.fetchone()
         if result is None:
             raise RuntimeError("INSERT RETURNING id produced no row")
-        progress_id = result["id"]
-    return progress_id
+        return result["id"]
 
 
 def update_extraction_progress(

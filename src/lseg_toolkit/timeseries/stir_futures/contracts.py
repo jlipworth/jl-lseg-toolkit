@@ -8,12 +8,13 @@ Fed Funds (FF) is monthly. SOFR, Euribor, SONIA are quarterly (H, M, U, Z).
 from datetime import date
 from typing import Literal
 
-from lseg_toolkit.timeseries.constants import (
-    FUTURES_MONTH_CODES,
-    FUTURES_MONTH_TO_INT,
-    QUARTERLY_MONTH_CODES,
-    STIR_FUTURES_RICS,
+from lseg_toolkit.timeseries._contracts import (
+    delivery_month,
+    delivery_ric,
+    month_code,
+    validate_ff_rank,
 )
+from lseg_toolkit.timeseries.constants import STIR_FUTURES_RICS
 
 # Product type for type hints
 StirProduct = Literal["FF", "SRA", "FEI", "SON"]
@@ -77,17 +78,12 @@ def generate_contract_rics(
             f"Unknown product: {product}. Use one of {list(STIR_CONTRACT_SPECS.keys())}"
         )
 
-    months = (
-        QUARTERLY_MONTH_CODES if spec["months"] == "quarterly" else FUTURES_MONTH_CODES
-    )
-
-    rics = []
-    for year in range(start_year, end_year + 1):
-        year_suffix = str(year)[-2:]
-        for month_code in months:
-            rics.append(f"{product}{month_code}{year_suffix}")
-
-    return rics
+    step = 3 if spec["months"] == "quarterly" else 1
+    return [
+        delivery_ric(product, year, month)
+        for year in range(start_year, end_year + 1)
+        for month in range(step, 13, step)
+    ]
 
 
 def get_contract_expiry_month(ric: str) -> tuple[int, int] | None:
@@ -106,18 +102,7 @@ def get_contract_expiry_month(ric: str) -> tuple[int, int] | None:
         >>> get_contract_expiry_month("SRAH25")
         (2025, 3)
     """
-    import re
-
-    # Pattern: product prefix + month code + 2-digit year
-    # e.g., FFZ24, SRAH25, FEIM24
-    match = re.search(r"([FGHJKMNQUVXZ])(\d{2})$", ric)
-    if match:
-        month_code = match.group(1)
-        year_suffix = int(match.group(2))
-        month = FUTURES_MONTH_TO_INT[month_code]
-        year = 2000 + year_suffix
-        return (year, month)
-    return None
+    return delivery_month(ric)
 
 
 def get_active_contracts(
@@ -139,40 +124,9 @@ def get_active_contracts(
     if as_of is None:
         as_of = date.today()
 
-    spec = STIR_CONTRACT_SPECS[product]
-    is_quarterly = spec["months"] == "quarterly"
-
-    contracts: list[str] = []
-    year = as_of.year
-    month = as_of.month
-
-    while len(contracts) < num_contracts:
-        if is_quarterly:
-            quarterly_months = [3, 6, 9, 12]
-            for qm in quarterly_months:
-                if qm >= month:
-                    month = qm
-                    break
-            else:
-                year += 1
-                month = 3
-
-        month_code = FUTURES_MONTH_CODES[month - 1]
-        year_suffix = str(year)[-2:]
-        contracts.append(f"{product}{month_code}{year_suffix}")
-
-        if is_quarterly:
-            month += 3
-            if month > 12:
-                month = 3
-                year += 1
-        else:
-            month += 1
-            if month > 12:
-                month = 1
-                year += 1
-
-    return contracts
+    return [
+        _rank_delivery(product, as_of, rank) for rank in range(1, num_contracts + 1)
+    ]
 
 
 def get_chain_ric(product: StirProduct) -> str:
@@ -192,6 +146,8 @@ def get_chain_ric(product: StirProduct) -> str:
 
 def get_continuous_ric(product: StirProduct, month: int = 1) -> str:
     """Get continuous contract RIC (e.g., FFc1, SRAc2)."""
+    if product == "FF":
+        validate_ff_rank(month)
     return f"{product}c{month}"
 
 
@@ -211,9 +167,7 @@ def get_futures_month_code(dt: date) -> tuple[str, str]:
         >>> get_futures_month_code(date(2025, 1, 10))
         ('F', '25')
     """
-    month_code = FUTURES_MONTH_CODES[dt.month - 1]
-    year_suffix = str(dt.year)[-2:]
-    return (month_code, year_suffix)
+    return month_code(dt.year, dt.month)
 
 
 def get_front_month_contract(
@@ -244,7 +198,7 @@ def get_front_month_contract(
         >>> get_front_month_contract("FF", date(2024, 12, 15))
         'FFZ24'  # December 2024 contract is front during December
     """
-    return get_active_contracts(product, as_of=as_of, num_contracts=1)[0]
+    return get_continuous_rank_contract(product, as_of)
 
 
 def get_continuous_rank_contract(
@@ -266,7 +220,16 @@ def get_continuous_rank_contract(
     Returns:
         Contract RIC for the requested continuous rank on that date.
     """
-    if rank < 1:
+    if product == "FF":
+        validate_ff_rank(rank)
+    elif rank < 1:
         raise ValueError(f"rank must be >= 1, got {rank}")
+    return _rank_delivery(product, as_of, rank)
 
-    return get_active_contracts(product, as_of=as_of, num_contracts=rank)[rank - 1]
+
+def _rank_delivery(product: StirProduct, as_of: date, rank: int) -> str:
+    step = 3 if STIR_CONTRACT_SPECS[product]["months"] == "quarterly" else 1
+    # Round up to the end of this delivery period, then advance rank - 1.
+    month_index = ((as_of.month - 1) // step + rank) * step - 1
+    years, month = divmod(month_index, 12)
+    return delivery_ric(product, as_of.year + years, month + 1)

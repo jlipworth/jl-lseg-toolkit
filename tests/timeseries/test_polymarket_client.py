@@ -3,6 +3,9 @@
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
+import httpx
+import pytest
+
 from lseg_toolkit.timeseries.prediction_markets.polymarket.client import (
     PolymarketClient,
 )
@@ -262,3 +265,46 @@ class TestRetryBehavior:
 
         assert markets == []
         mock_sleep.assert_any_call(1)
+
+
+def test_shared_transport_preserves_headers_throttle_and_timeout():
+    http = MagicMock()
+    http.get.return_value = httpx.Response(
+        200, json=[], request=httpx.Request("GET", "https://example.invalid")
+    )
+    waits = []
+    with PolymarketClient(
+        http_client=http, sleep=waits.append, clock=lambda: 0
+    ) as client:
+        client.list_tags()
+        client.list_events()
+    assert waits == [0.06]
+    assert http.get.call_args.kwargs["timeout"] == 30
+    assert http.get.call_args.kwargs["headers"]["Accept"] == "application/json"
+
+
+def test_offset_nonprogress_and_page_bounds_are_visible(caplog):
+    client = PolymarketClient()
+    with patch.object(client, "_request", return_value=[{"id": "1"}]) as request:
+        with pytest.raises(ValueError):
+            client.list_markets(limit=-1)
+        with pytest.raises(ValueError):
+            client.list_simplified_markets(max_pages=0)
+        request.assert_not_called()
+        assert client.list_events(limit=1) == [{"id": "1"}]
+        assert request.call_count == 2
+        assert "repeated page" in caplog.text
+        client.list_tags(limit=1, max_pages=1)
+        assert "max_pages=1" in caplog.text
+
+
+def test_clob_cycle_and_terminal_cursor():
+    client = PolymarketClient()
+    with patch.object(client, "_request") as request:
+        request.side_effect = [
+            {"data": [{"id": i}], "next_cursor": v}
+            for i, v in enumerate(["A", "B", "A", "LTE="])
+        ]
+        with pytest.raises(RuntimeError, match="cycle"):
+            client.list_simplified_markets()
+        assert client.list_simplified_markets() == [{"id": 3}]

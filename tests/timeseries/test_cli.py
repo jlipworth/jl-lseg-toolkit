@@ -147,3 +147,51 @@ class TestDefaultDateRange:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--roll-method", "expiry"],
+        ["--roll-method", "fixed-days"],
+        ["--roll-method", "first-notice"],
+        ["--interval", "hourly"],
+    ],
+)
+def test_unsupported_custom_roll_fails_during_parsing(args):
+    from lseg_toolkit.timeseries.cli import main
+
+    with (
+        patch("sys.argv", ["lseg-extract", "ZN", "--continuous", *args]),
+        patch("lseg_toolkit.timeseries.cli.TimeSeriesExtractionPipeline") as pipeline,
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        main()
+    assert exit_info.value.code == 2
+    pipeline.assert_not_called()
+
+
+def test_deprecated_roll_days_accepted_for_volume(capsys):
+    from lseg_toolkit.timeseries.cli import main
+    from lseg_toolkit.timeseries.enums import RollMethod
+
+    with (
+        patch(
+            "sys.argv",
+            [
+                "lseg-extract",
+                "ZN",
+                "--continuous",
+                "--roll-method",
+                "volume",
+                "--roll-days",
+                "5",
+            ],
+        ),
+        patch("lseg_toolkit.timeseries.cli.TimeSeriesExtractionPipeline") as pipeline,
+    ):
+        pipeline.return_value.run.return_value.failure_count = 0
+        main()
+    config = pipeline.call_args.args[0]
+    assert config.continuous and config.roll_method == RollMethod.VOLUME_SWITCH
+    assert "--roll-days is deprecated" in capsys.readouterr().err

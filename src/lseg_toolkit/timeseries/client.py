@@ -26,6 +26,7 @@ from lseg_toolkit.client.session import SESSION_LOCK, SessionManager
 from lseg_toolkit.exceptions import (
     DataRetrievalError,
     DataValidationError,
+    SessionError,
 )
 from lseg_toolkit.timeseries.constants import VALID_INTERVALS
 
@@ -46,6 +47,60 @@ def _serialized[**P, R](method: Callable[P, R]) -> Callable[P, R]:
             return method(*args, **kwargs)
 
     return wrapped
+
+
+def _align_history_batch(
+    frame: pd.DataFrame, batch: list[str], template: pd.DataFrame | None
+) -> pd.DataFrame:
+    """Preserve the first batch's instrument dimension across SDK layouts."""
+    wide = isinstance(frame.columns, pd.MultiIndex)
+    indexed = isinstance(frame.index, pd.MultiIndex)
+    if wide:
+        if indexed or frame.columns.nlevels != 2:
+            raise DataRetrievalError("Invalid wide history layout")
+        instruments = frame.columns.get_level_values(0)
+    elif indexed:
+        if frame.index.nlevels != 2 or "Instrument" in frame:
+            raise DataRetrievalError("Ambiguous stacked history layout")
+        instruments = frame.index.get_level_values(1)
+    elif "Instrument" in frame:
+        instruments = pd.Index(frame["Instrument"])
+    elif len(batch) == 1:
+        instruments = pd.Index(batch)
+    else:
+        raise DataRetrievalError("Multi-RIC history has no instrument identifiers")
+    if not instruments.isin(batch).all():
+        raise DataRetrievalError(f"Unexpected instrument in history for {batch}")
+
+    if template is None:
+        if wide or indexed or "Instrument" in frame:
+            return frame
+        return pd.concat({batch[0]: frame}, axis=1)
+
+    want_wide = isinstance(template.columns, pd.MultiIndex)
+    if wide and want_wide:
+        return frame.set_axis(frame.columns.set_names(template.columns.names), axis=1)
+    if wide != want_wide and len(batch) != 1:
+        raise DataRetrievalError("Inconsistent history batch layouts")
+
+    # Convert through a flat date index, retaining each row's instrument.
+    if wide:
+        frame = frame.droplevel(0, axis=1)
+    if indexed:
+        frame = frame.droplevel(1).assign(Instrument=instruments)
+    if want_wide:
+        result = pd.concat(
+            {batch[0]: frame.drop(columns="Instrument", errors="ignore")}, axis=1
+        )
+        result.columns.names = template.columns.names
+        return result
+    if "Instrument" not in frame:
+        frame = frame.assign(Instrument=batch[0])
+    if isinstance(template.index, pd.MultiIndex):
+        return frame.set_index("Instrument", append=True).rename_axis(
+            template.index.names
+        )
+    return frame.rename_axis(template.index.names)
 
 
 @dataclass
@@ -97,6 +152,13 @@ class LSEGDataClient:
         _last_request_time = time.monotonic()
         self._last_request_time = _last_request_time
 
+    @_serialized
+    def _request(self, fetch: Callable[[], T]) -> T:
+        # Another owner may close the shared session during retry backoff.
+        self._ensure_session()
+        self._rate_limit()
+        return fetch()
+
     def _retry_with_backoff(
         self,
         func: Callable[[], T],
@@ -124,9 +186,20 @@ class LSEGDataClient:
                 last_exception = e
                 error_str = str(e).lower()
 
-                # Don't retry on permanent failures
-                permanent_errors = ["invalid", "not found", "unknown", "access denied"]
-                if any(x in error_str for x in permanent_errors):
+                # Don't retry on permanent failures (including SDK TypeErrors
+                # such as UniverseContainer indexing bugs on invalid RICs).
+                permanent_errors = [
+                    "invalid",
+                    "not found",
+                    "unknown",
+                    "access denied",
+                    "permission",
+                ]
+                if isinstance(e, TypeError) or any(
+                    x in error_str for x in permanent_errors
+                ):
+                    if isinstance(e, SessionError):
+                        raise
                     raise DataRetrievalError(
                         f"Permanent failure in {operation}: {e}"
                     ) from e
@@ -142,6 +215,8 @@ class LSEGDataClient:
                 else:
                     logger.error(f"All retries exhausted for {operation}")
 
+        if isinstance(last_exception, SessionError):
+            raise last_exception
         raise DataRetrievalError(
             f"Failed to {operation} after {self.config.max_retries} attempts: "
             f"{last_exception}"
@@ -162,13 +237,19 @@ class LSEGDataClient:
                 f"Invalid date format. Use ISO format (YYYY-MM-DD): {e}"
             ) from e
 
-        if start_date > end_date:
+        if (start_date.tzinfo is None) != (end_date.tzinfo is None):
+            cmp_start = start_date.replace(tzinfo=None)
+            cmp_end = end_date.replace(tzinfo=None)
+        else:
+            cmp_start, cmp_end = start_date, end_date
+
+        if cmp_start > cmp_end:
             raise DataValidationError(
                 f"Start date ({start}) cannot be after end date ({end})"
             )
 
         # Warn about future dates
-        now = datetime.now()
+        now = datetime.now(start_date.tzinfo)
         if start_date > now:
             logger.warning(
                 f"Start date {start} is in the future. "
@@ -195,8 +276,17 @@ class LSEGDataClient:
         Uses SessionManager for consistent session handling across the toolkit.
         Auto-opens on first use.
         """
-        if self._session is None or not self._session.is_open:
+        if self._session is None:
             self._session = SessionManager(auto_open=True)
+        elif not self._session.is_open:
+            self._session.open_session()
+
+    @_serialized
+    def reconnect(self) -> None:
+        """Reopen the process-wide session after a failed health check."""
+        if self._session is None:
+            self._session = SessionManager(auto_open=False)
+        self._session.reconnect()
 
     @_serialized
     def close(self) -> None:
@@ -211,7 +301,6 @@ class LSEGDataClient:
     def __exit__(self, *args) -> None:
         self.close()
 
-    @_serialized
     def get_history(
         self,
         rics: str | list[str],
@@ -219,6 +308,8 @@ class LSEGDataClient:
         end: str | date,
         fields: list[str] | None = None,
         interval: str = "daily",
+        *,
+        raise_on_none: bool = False,
     ) -> pd.DataFrame:
         """
         Fetch historical time series data with batching.
@@ -232,11 +323,11 @@ class LSEGDataClient:
             end: End date (ISO format or date object).
             fields: List of fields to retrieve.
             interval: Data interval (daily, hourly, etc).
+            raise_on_none: Treat an absent SDK response as a retrieval failure.
 
         Returns:
-            DataFrame with time series data. For multiple RICs, returns
-            a MultiIndex DataFrame with (date, ric) or stacked format
-            depending on LSEG response.
+            DataFrame with time series data. Multiple RICs may use wide
+            (RIC, field) columns or stacked rows with instrument identity.
 
         Raises:
             DataRetrievalError: If fetch fails after retries.
@@ -261,15 +352,15 @@ class LSEGDataClient:
 
         # Batch large RIC lists
         if len(rics) > self.config.max_rics_per_request:
-            return self._batch_get_history(rics, start, end, fields, interval)
+            return self._batch_get_history(
+                rics,
+                start,
+                end,
+                fields,
+                interval,
+                raise_on_none=raise_on_none,
+            )
 
-        # Ensure session is open
-        self._ensure_session()
-
-        # Rate limit
-        self._rate_limit()
-
-        # Execute with retry
         def _fetch() -> pd.DataFrame:
             df = rd.get_history(
                 universe=rics,
@@ -280,6 +371,10 @@ class LSEGDataClient:
             )
 
             if df is None:
+                if raise_on_none:
+                    raise DataRetrievalError(
+                        f"rd.get_history returned None for {len(rics)} RICs ({rics[:3]})"
+                    )
                 logger.warning(
                     f"rd.get_history returned None for {len(rics)} RICs. "
                     f"This may indicate invalid RICs or no data available."
@@ -296,7 +391,7 @@ class LSEGDataClient:
 
         ric_summary = rics[:3] if len(rics) > 3 else rics
         return self._retry_with_backoff(
-            _fetch,
+            lambda: self._request(_fetch),
             f"get_history({ric_summary}..., {start} to {end}, {interval})",
         )
 
@@ -307,6 +402,8 @@ class LSEGDataClient:
         end: str,
         fields: list[str] | None,
         interval: str,
+        *,
+        raise_on_none: bool = False,
     ) -> pd.DataFrame:
         """
         Fetch history in batches for large RIC lists.
@@ -317,6 +414,7 @@ class LSEGDataClient:
             end: End date string.
             fields: Fields to retrieve.
             interval: Data interval.
+            raise_on_none: Raise DataRetrievalError if SDK returns None.
 
         Returns:
             Combined DataFrame from all batches.
@@ -337,18 +435,21 @@ class LSEGDataClient:
                 end=end,
                 fields=fields,
                 interval=interval,
+                raise_on_none=raise_on_none,
             )
 
-            if not df.empty:
-                all_results.append(df)
+            if df.empty:
+                continue
+
+            template = all_results[0] if all_results else None
+            all_results.append(_align_history_batch(df, batch, template))
 
         if not all_results:
             return pd.DataFrame()
 
-        # Combine results
-        return pd.concat(all_results)
+        wide = isinstance(all_results[0].columns, pd.MultiIndex)
+        return pd.concat(all_results, axis=1 if wide else 0)
 
-    @_serialized
     def get_data(
         self,
         rics: str | list[str],
@@ -382,13 +483,6 @@ class LSEGDataClient:
         if len(rics) > self.config.max_rics_per_request:
             return self._batch_get_data(rics, fields)
 
-        # Ensure session is open
-        self._ensure_session()
-
-        # Rate limit
-        self._rate_limit()
-
-        # Execute with retry
         def _fetch() -> pd.DataFrame:
             df = rd.get_data(universe=rics, fields=fields)
 
@@ -403,7 +497,7 @@ class LSEGDataClient:
 
         ric_summary = rics[:3] if len(rics) > 3 else rics
         return self._retry_with_backoff(
-            _fetch,
+            lambda: self._request(_fetch),
             f"get_data({ric_summary}..., {fields[:3]}...)",
         )
 

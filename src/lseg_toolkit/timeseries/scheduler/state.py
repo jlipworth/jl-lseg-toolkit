@@ -6,8 +6,10 @@ Database operations for tracking job definitions, extraction state, and run hist
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING
+
+from lseg_toolkit.timeseries.scheduler.models import JobDefinition, JobSchedule
 
 if TYPE_CHECKING:
     from typing import Any
@@ -19,29 +21,27 @@ if TYPE_CHECKING:
 # =============================================================================
 
 
-def get_all_jobs(conn: psycopg.Connection[dict[str, Any]]) -> list[dict]:
-    """Get all job definitions (enabled and disabled)."""
+def get_all_jobs(
+    conn: psycopg.Connection[dict[str, Any]], *, enabled_only: bool = False
+) -> list[dict]:
+    """List job definitions, optionally filtering out disabled jobs."""
     with conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(
+            """
             SELECT id, name, description, instrument_group, granularity,
                    schedule_cron, priority, enabled, lookback_days, max_chunk_days
             FROM scheduler_jobs
+            WHERE NOT %s OR enabled
             ORDER BY priority, name
-        """)
+        """,
+            [enabled_only],
+        )
         return list(cur.fetchall())
 
 
 def get_enabled_jobs(conn: psycopg.Connection[dict[str, Any]]) -> list[dict]:
     """Get all enabled job definitions."""
-    with conn.cursor() as cur:
-        cur.execute("""
-            SELECT id, name, description, instrument_group, granularity,
-                   schedule_cron, priority, lookback_days, max_chunk_days
-            FROM scheduler_jobs
-            WHERE enabled = TRUE
-            ORDER BY priority, name
-        """)
-        return list(cur.fetchall())
+    return get_all_jobs(conn, enabled_only=True)
 
 
 def get_job_by_name(conn: psycopg.Connection[dict[str, Any]], name: str) -> dict | None:
@@ -87,6 +87,22 @@ def create_job(
     max_chunk_days: int = 30,
 ) -> int:
     """Create a new job definition."""
+    job = JobDefinition(
+        name=name,
+        instrument_group=instrument_group,
+        granularity=granularity,
+        schedule=JobSchedule(cron=schedule_cron),
+        description=description,
+        priority=priority,
+        enabled=enabled,
+        lookback_days=lookback_days,
+        max_chunk_days=max_chunk_days,
+    )
+    return insert_job(conn, job)
+
+
+def insert_job(conn: psycopg.Connection[dict[str, Any]], job: JobDefinition) -> int:
+    """Persist an already validated job."""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -97,15 +113,15 @@ def create_job(
             RETURNING id
         """,
             [
-                name,
-                description,
-                instrument_group,
-                granularity,
-                schedule_cron,
-                priority,
-                enabled,
-                lookback_days,
-                max_chunk_days,
+                job.name,
+                job.description,
+                job.instrument_group,
+                job.granularity.value,
+                job.schedule.cron,
+                job.priority,
+                job.enabled,
+                job.lookback_days,
+                job.max_chunk_days,
             ],
         )
         result = cur.fetchone()
@@ -158,6 +174,57 @@ def get_instrument_state(
         return cur.fetchone()
 
 
+def get_instrument_states_batch(
+    conn: psycopg.Connection[dict[str, Any]], job_id: int, instrument_ids: list[int]
+) -> dict[int, dict]:
+    """Read retry state and watermarks for the entire job in one query."""
+    if not instrument_ids:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, job_id, instrument_id, last_success_date,
+                   last_attempt_at, last_success_at, consecutive_failures,
+                   next_retry_at, error_message
+            FROM scheduler_state
+            WHERE job_id = %s AND instrument_id = ANY(%s)
+            """,
+            [job_id, instrument_ids],
+        )
+        return {row["instrument_id"]: row for row in cur.fetchall()}
+
+
+def get_coverage_batch(
+    conn: psycopg.Connection[dict[str, Any]],
+    granularity: str,
+    windows: dict[int, tuple[date, date]],
+) -> dict[int, list[tuple[date, date]]]:
+    """Read only coverage overlapping each instrument's own window."""
+    coverage: dict[int, list[tuple[date, date]]] = {key: [] for key in windows}
+    if not windows:
+        return coverage
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.instrument_id, c.start_date, c.end_date
+            FROM fetch_coverage c
+            JOIN unnest(%s::bigint[], %s::date[], %s::date[])
+                AS w(id, first_day, last_day) ON w.id = c.instrument_id
+            WHERE c.granularity = %s
+                AND c.start_date <= w.last_day AND c.end_date >= w.first_day
+            """,
+            [
+                list(windows),
+                [w[0] for w in windows.values()],
+                [w[1] for w in windows.values()],
+                granularity,
+            ],
+        )
+        for row in cur.fetchall():
+            coverage[row["instrument_id"]].append((row["start_date"], row["end_date"]))
+    return coverage
+
+
 def upsert_instrument_state(
     conn: psycopg.Connection[dict[str, Any]],
     job_id: int,
@@ -168,7 +235,7 @@ def upsert_instrument_state(
     retry_delay_seconds: int = 3600,
 ) -> None:
     """Update or insert extraction state for an instrument."""
-    now = datetime.now()
+    now = datetime.now(UTC)
 
     if success:
         # Success: reset failures, update success timestamp
@@ -210,19 +277,42 @@ def upsert_instrument_state(
 
 
 def get_failed_instruments(
-    conn: psycopg.Connection[dict[str, Any]], job_id: int, min_failures: int = 1
+    conn: psycopg.Connection[dict[str, Any]],
+    job_id: int | None = None,
+    min_failures: int = 1,
 ) -> list[dict]:
     """Get instruments with consecutive failures for a job."""
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT s.*, i.symbol
+            SELECT s.*, i.symbol, j.name AS job_name
             FROM scheduler_state s
             JOIN instruments i ON s.instrument_id = i.id
-            WHERE s.job_id = %s AND s.consecutive_failures >= %s
+            JOIN scheduler_jobs j ON s.job_id = j.id
+            WHERE (%s::integer IS NULL OR s.job_id = %s) AND s.consecutive_failures >= %s
             ORDER BY s.consecutive_failures DESC
         """,
-            [job_id, min_failures],
+            [job_id, job_id, min_failures],
+        )
+        return list(cur.fetchall())
+
+
+def get_state_summary(
+    conn: psycopg.Connection[dict[str, Any]], job_id: int | None = None
+) -> list[dict]:
+    """Aggregate instrument health across one or all jobs."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT j.name AS job_name, COUNT(*) AS instruments,
+                   COUNT(*) FILTER (WHERE s.consecutive_failures = 0) AS healthy,
+                   MAX(s.last_success_date) AS last_success
+            FROM scheduler_state s
+            JOIN scheduler_jobs j ON s.job_id = j.id
+            WHERE (%s::integer IS NULL OR j.id = %s)
+            GROUP BY j.name ORDER BY j.name
+        """,
+            [job_id, job_id],
         )
         return list(cur.fetchall())
 
@@ -265,6 +355,40 @@ def reset_instrument_failures(
 # =============================================================================
 # Run Operations
 # =============================================================================
+
+
+# Separate advisory-lock namespace for scheduler run IDs. The same pooled
+# connection is held for the run, across per-instrument commits. A disconnected
+# worker loses its lock automatically. Allow a grace period for legacy workers.
+_RUN_LOCK_NAMESPACE = 0x4C534547
+
+
+def interrupt_stale_runs(conn: psycopg.Connection[dict[str, Any]]) -> int:
+    """Only recover old runs without a live owner."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE scheduler_runs
+            SET status = 'interrupted', completed_at = NOW(),
+                error_summary = 'No active worker for stale scheduler run'
+            WHERE status = 'running'
+              AND started_at < NOW() - INTERVAL '24 hours'
+              AND pg_try_advisory_xact_lock(%s, id)
+        """,
+            [_RUN_LOCK_NAMESPACE],
+        )
+        return cur.rowcount
+
+
+def lock_run(conn: psycopg.Connection[dict[str, Any]], run_id: int) -> None:
+    """Take ownership before the new row becomes visible to other sessions."""
+    conn.execute("SELECT pg_advisory_lock(%s, %s)", (_RUN_LOCK_NAMESPACE, run_id))
+
+
+def unlock_run(conn: psycopg.Connection[dict[str, Any]], run_id: int) -> None:
+    """Release ownership before returning the connection to the pool."""
+    conn.execute("SELECT pg_advisory_unlock(%s, %s)", (_RUN_LOCK_NAMESPACE, run_id))
+    conn.commit()
 
 
 def create_run(
@@ -323,30 +447,20 @@ def get_recent_runs(
     conn: psycopg.Connection[dict[str, Any]], job_id: int | None = None, limit: int = 20
 ) -> list[dict]:
     """Get recent job runs."""
+    if limit <= 0:
+        raise ValueError("limit must be positive")
     with conn.cursor() as cur:
-        if job_id:
-            cur.execute(
-                """
-                SELECT r.*, j.name as job_name
-                FROM scheduler_runs r
-                JOIN scheduler_jobs j ON r.job_id = j.id
-                WHERE r.job_id = %s
-                ORDER BY r.started_at DESC
-                LIMIT %s
-            """,
-                [job_id, limit],
-            )
-        else:
-            cur.execute(
-                """
-                SELECT r.*, j.name as job_name
-                FROM scheduler_runs r
-                JOIN scheduler_jobs j ON r.job_id = j.id
-                ORDER BY r.started_at DESC
-                LIMIT %s
-            """,
-                [limit],
-            )
+        cur.execute(
+            """
+            SELECT r.*, j.name AS job_name
+            FROM scheduler_runs r
+            JOIN scheduler_jobs j ON r.job_id = j.id
+            WHERE (%s::integer IS NULL OR r.job_id = %s)
+            ORDER BY r.started_at DESC
+            LIMIT %s
+        """,
+            [job_id, job_id, limit],
+        )
         return list(cur.fetchall())
 
 

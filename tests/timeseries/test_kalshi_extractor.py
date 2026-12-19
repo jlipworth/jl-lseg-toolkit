@@ -63,6 +63,11 @@ class TestParseMarket:
         )
         assert market.volume == 1000
 
+    def test_missing_status_is_only_an_insert_default(self):
+        market = parse_market({"ticker": "PARTIAL"}, platform_id=1)
+        assert market.status == "active"
+        assert "status" not in market.model_fields_set
+
     def test_parse_extracts_strike_from_ticker(self):
         """Should extract strike_value from ticker like T4.50."""
         raw = {
@@ -206,7 +211,9 @@ class TestFilterMarketsMissingCandlesticks:
         mock_cursor = MagicMock()
         mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
         mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchall.return_value = [{"market_id": 2}]
+        mock_cursor.fetchall.return_value = [
+            {"market_id": 2, "latest_ts": datetime(2025, 1, 1, tzinfo=UTC)}
+        ]
 
         tickers, ids = _filter_markets_missing_candlesticks(
             mock_conn,
@@ -273,13 +280,13 @@ class TestDailyRefresh:
         for c in mock_client.list_markets.call_args_list:
             assert c.kwargs.get("status") == "active"
 
-    @patch("lseg_toolkit.timeseries.prediction_markets.kalshi.extractor.upsert_market")
+    @patch("lseg_toolkit.timeseries.prediction_markets.kalshi.extractor.upsert_markets")
     @patch(
         "lseg_toolkit.timeseries.prediction_markets.kalshi.extractor.sync_fomc_meetings"
     )
     @patch("lseg_toolkit.timeseries.prediction_markets.kalshi.extractor.KalshiClient")
     def test_daily_refresh_populates_last_trade_time(
-        self, mock_client_cls, mock_sync_fomc, mock_upsert_market
+        self, mock_client_cls, mock_sync_fomc, mock_upsert_markets
     ):
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
@@ -301,9 +308,193 @@ class TestDailyRefresh:
         mock_client.get_last_trade_time.return_value = trade_ts
         mock_client.get_candlesticks.return_value = []
         mock_client_cls.return_value = mock_client
-        mock_upsert_market.return_value = 123
+        mock_upsert_markets.return_value = {"KXFED-26MAR-T4.50": 123}
 
         daily_refresh(mock_conn)
 
-        market = mock_upsert_market.call_args[0][1]
+        mock_sync_fomc.assert_called_once_with(mock_conn)
+        (market,) = mock_upsert_markets.call_args.args[1]
         assert market.last_trade_time == trade_ts
+
+
+def test_numeric_zero_takes_precedence_over_legacy_fields():
+    raw = {
+        "ticker": "ABC",
+        "volume_fp": 0,
+        "volume": 10,
+        "open_interest_fp": 0,
+        "open_interest": 100,
+        "last_price_dollars": 0,
+        "last_price": 1,
+        "settlement_value_dollars": 0,
+    }
+    market = parse_market(raw, platform_id=1)
+    assert (
+        market.volume
+        == market.open_interest
+        == market.last_price
+        == market.settlement_value
+        == 0
+    )
+    candle = parse_candlestick(
+        {**raw, "end_period_ts": 123, "price": {"close_dollars": 0, "close": 0.5}},
+        market_id=1,
+    )
+    assert candle.volume == candle.open_interest == candle.price_close == 0
+
+
+def test_candle_connection_follows_caller_dsn():
+    from lseg_toolkit.timeseries.prediction_markets.kalshi import extractor
+
+    conn = MagicMock()
+    conn.info.dsn = "dbname=test host=example.invalid"
+    conn.info.password = ""
+    client = MagicMock()
+    client.get_candlesticks.return_value = [{"end_period_ts": 123}]
+    with patch.object(extractor, "get_connection") as connect:
+        assert _fetch_candlesticks_for_markets(conn, client, "FED", ["A"], [1]) == 1
+        connect.assert_called_once_with(dsn=conn.info.dsn)
+
+
+def test_incremental_sync_reconciles_settlement_and_reports_write_failure():
+    from lseg_toolkit.timeseries.prediction_markets.kalshi import extractor
+
+    conn = MagicMock()
+    latest = datetime(2025, 1, 1, tzinfo=UTC)
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = {"id": 1}
+    cursor.fetchall.side_effect = [
+        [{"market_ticker": "CLOSED", "id": 2}],
+        [{"market_id": mid, "latest_ts": latest} for mid in [1, 2]],
+    ]
+    factory = MagicMock(side_effect=[MagicMock(), MagicMock()])
+    raw = {"ticker": "OPEN", "status": "open", "close_time": "2025-01-02T15:00:00Z"}
+    with (
+        patch.object(extractor, "SERIES_TICKERS", ["FED"]),
+        patch.object(extractor, "sync_fomc_meetings"),
+        patch.object(
+            extractor,
+            "get_fomc_meetings",
+            return_value=[{"meeting_date": datetime(2025, 1, 2).date(), "id": 33}],
+        ) as meetings,
+        patch.object(extractor, "KalshiClient") as cls,
+        patch.object(extractor, "get_connection") as default,
+        patch.object(extractor, "upsert_markets", return_value={"OPEN": 1}) as bulk,
+        patch.object(extractor, "upsert_market", return_value=2) as save,
+        patch.object(
+            extractor,
+            "upsert_candlesticks",
+            side_effect=[RuntimeError("write failed"), 1],
+        ) as candles,
+    ):
+        client = cls.return_value
+
+        def list_markets(**kwargs):
+            assert kwargs == {"series_ticker": "FED", "status": "active"}
+            conn.commit.assert_called_once()
+            return [raw]
+
+        client.list_markets.side_effect = list_markets
+        client.get_market.return_value = {
+            **raw,
+            "ticker": "CLOSED",
+            "status": "finalized",
+        }
+        client.get_last_trade_time.return_value = latest
+        client.get_candlesticks.return_value = [
+            {"end_period_ts": int(latest.timestamp()) + 86400}
+        ]
+        result = daily_refresh(conn, connection_factory=factory)
+
+    meetings.assert_called_once_with(conn)
+    default.assert_not_called()
+    client.get_market.assert_called_once_with("CLOSED")
+    assert factory.call_count == 2
+    assert candles.call_args_list[0].args[0] is not candles.call_args_list[1].args[0]
+    assert result["failed_count"] == 1
+    assert result["series"]["FED"]["failed_markets"] == ["OPEN"]
+    assert result["series"]["FED"]["candlesticks"] == 1
+    bulk.assert_called_once()
+    assert [m.market_ticker for m in bulk.call_args.args[1]] == ["OPEN"]
+    save.assert_called_once()
+    assert save.call_args.args[1].status == "settled"
+    assert save.call_args.args[1].fomc_meeting_id == 33
+    assert save.call_args.args[0] is candles.call_args.args[0]
+    assert [c.kwargs["start_ts"] for c in client.get_candlesticks.call_args_list] == [
+        int(latest.timestamp()) - 86400
+    ] * 2
+    assert sum("MAX(ts)" in c.args[0] for c in cursor.execute.call_args_list) == 1
+
+
+def test_resumable_backfill_includes_previously_partial_histories():
+    tickers, ids = _filter_markets_missing_candlesticks(
+        MagicMock(),
+        ["partial", "complete", "new"],
+        [1, 2, 3],
+        latest={
+            1: datetime(2026, 1, 1, tzinfo=UTC),
+            2: datetime(2026, 1, 3, tzinfo=UTC),
+        },
+        closed_at={i: datetime(2026, 1, 2, tzinfo=UTC) for i in (1, 2, 3)},
+    )
+    assert (tickers, ids) == (["partial", "new"], [1, 3])
+
+
+def test_delayed_final_candle_keeps_settlement_eligible_for_retry():
+    client, writer = MagicMock(), MagicMock()
+    client.get_candlesticks.return_value = [{"end_period_ts": 100}]
+    market = parse_market(
+        {
+            "ticker": "LAG",
+            "status": "settled",
+            "last_trade_time": datetime.fromtimestamp(101, tz=UTC),
+        },
+        platform_id=1,
+    )
+    failures = []
+    count = _fetch_candlesticks_for_markets(
+        MagicMock(),
+        client,
+        "FED",
+        ["LAG"],
+        [1],
+        settlements={1: market},
+        connection_factory=writer,
+        failed_markets=failures,
+    )
+    assert count == 0
+    assert failures == ["LAG"]
+    writer.assert_not_called()
+
+
+def test_traded_finalization_without_trade_time_or_candles_defers_settlement():
+    from lseg_toolkit.timeseries.prediction_markets.kalshi import extractor
+
+    conn, writer = MagicMock(), MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = {"id": 1}
+    cursor.fetchall.side_effect = [[{"market_ticker": "LAG", "id": 1}], []]
+    with (
+        patch.object(extractor, "SERIES_TICKERS", ["FED"]),
+        patch.object(extractor, "sync_fomc_meetings"),
+        patch.object(extractor, "get_fomc_meetings", return_value=[]),
+        patch.object(extractor, "KalshiClient") as cls,
+        patch.object(extractor, "upsert_market") as save,
+    ):
+        client = cls.return_value
+        client.list_markets.return_value = []
+        client.get_market.return_value = {
+            "ticker": "LAG",
+            "status": "finalized",
+            "volume_fp": "42.00",
+        }
+        client.get_last_trade_time.return_value = None
+        client.get_candlesticks.return_value = []
+        result = daily_refresh(conn, connection_factory=writer)
+
+    assert result["failed_markets"] == ["LAG"]
+    assert result["series"]["FED"]["candlesticks"] == 0
+    client.get_last_trade_time.assert_called_once_with("LAG")
+    client.get_candlesticks.assert_called_once()
+    save.assert_not_called()
+    writer.assert_not_called()

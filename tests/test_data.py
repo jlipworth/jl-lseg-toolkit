@@ -25,6 +25,24 @@ class TestDataProcessor:
         result = DataProcessor.format_market_cap(values)
         pd.testing.assert_series_equal(result, expected)
 
-    # TODO: Add tests for:
-    # - convert_timezone
-    # - aggregate_by_sector
+    def test_zero_prior_growth_is_missing(self):
+        growth = DataProcessor.calculate_growth(
+            pd.Series([1, -1, 0, 1]), pd.Series([0, 0, 0, 2])
+        )
+        assert growth.iloc[:3].isna().all()
+        assert growth.iloc[3] == -50
+
+    def test_naive_and_aware_timezone(self):
+        times = pd.Series(["2025-10-30T20:00:00Z", "2025-10-30 20:00:00"])
+        converted = DataProcessor.convert_timezone(times)
+        assert converted.dt.hour.tolist() == [16, 16]
+
+    def test_invalid_timezone_and_timestamp_are_distinct(self):
+        import pytest
+
+        from lseg_toolkit.exceptions import ConfigurationError
+
+        with pytest.raises(ConfigurationError, match="Invalid timezone"):
+            DataProcessor.convert_timezone(pd.Series(["2025-01-01"]), "Bad/Zone")
+        with pytest.raises(ValueError, match="Invalid timestamp"):
+            DataProcessor.convert_timezone(pd.Series(["bad"]))

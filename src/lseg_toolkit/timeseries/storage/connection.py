@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import threading
 import warnings
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
 import psycopg
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 # Module-level connection pool (singleton) with thread-safe access
 _pool: ConnectionPool[psycopg.Connection[dict[str, Any]]] | None = None
-_pool_config: DatabaseConfig | None = None
+_pool_config: tuple[str, int, int] | None = None
 _pool_lock = threading.Lock()
 
 
@@ -58,32 +58,21 @@ def get_pool(
 
     # Thread-safe pool creation
     with _pool_lock:
-        # Check if pool needs to be created or recreated
-        # Only recreate if connection-critical settings changed
-        needs_recreate = (
-            _pool is None
-            or _pool_config is None
-            or _pool_config.host != config.host
-            or _pool_config.port != config.port
-            or _pool_config.database != config.database
-            or _pool_config.user != config.user
-            or _pool_config.password != config.password
-        )
-
-        if needs_recreate:
+        # The DSN captures all connection parameters including credentials
+        # and SSL mode. Never retain the caller's mutable config or log this key.
+        snapshot = (config.dsn, config.pool_min_size, config.pool_max_size)
+        if _pool is None or _pool_config != snapshot:
             if _pool is not None:
-                try:
+                with suppress(Exception):
                     _pool.close()
-                except Exception:
-                    pass  # Ignore errors closing old pool
 
             _pool = ConnectionPool(
-                config.dsn,
-                min_size=config.pool_min_size,
-                max_size=config.pool_max_size,
+                snapshot[0],
+                min_size=snapshot[1],
+                max_size=snapshot[2],
                 kwargs={"row_factory": dict_row},
             )
-            _pool_config = config
+            _pool_config = snapshot
 
         assert _pool is not None
         return _pool
@@ -100,10 +89,8 @@ def close_pool() -> None:
 
     with _pool_lock:
         if _pool is not None:
-            try:
+            with suppress(Exception):
                 _pool.close()
-            except Exception:
-                pass
             _pool = None
             _pool_config = None
 
@@ -152,40 +139,21 @@ def get_connection(
         )
         # Ignore db_path, use default PostgreSQL connection
 
-    if dsn is not None:
-        # Direct connection without pooling
-        conn = psycopg.connect(dsn, row_factory=dict_row)
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-    elif use_pool:
-        # Pooled connection
-        pool = get_pool(config)
-        with pool.connection() as conn:
-            try:
-                yield conn
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+    manager: AbstractContextManager[psycopg.Connection[dict[str, Any]]]
+    if dsn is None and use_pool:
+        manager = get_pool(config).connection()
     else:
-        # Non-pooled connection using config
-        if config is None:
-            config = DatabaseConfig.from_env()
-        conn = psycopg.connect(config.dsn, row_factory=dict_row)
+        if dsn is None:
+            dsn = (config or DatabaseConfig.from_env()).dsn
+        manager = closing(psycopg.connect(dsn, row_factory=dict_row))
+
+    with manager as conn:
         try:
             yield conn
             conn.commit()
         except Exception:
             conn.rollback()
             raise
-        finally:
-            conn.close()
 
 
 def init_db(config: DatabaseConfig | None = None) -> None:

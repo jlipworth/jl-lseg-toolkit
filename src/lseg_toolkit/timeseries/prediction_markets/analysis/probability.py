@@ -109,6 +109,31 @@ def implied_rate(markets: list[Market]) -> float | None:
     return expected
 
 
+def kl_divergence(p: dict[str, float], q: dict[str, float]) -> float:
+    """Compute D_KL(p || q) in nats, treating absent buckets as zero."""
+    for distribution in (p, q):
+        if any(
+            not math.isfinite(value) or value < 0 for value in distribution.values()
+        ):
+            raise ValueError("Probability weights must be finite and nonnegative")
+    p_total, q_total = math.fsum(p.values()), math.fsum(q.values())
+    if p_total <= 0:
+        raise ValueError("p must have positive mass")
+    terms = []
+    for key, mass in p.items():
+        if mass == 0:
+            continue
+        other = q.get(key, 0.0)
+        if other == 0:
+            return math.inf
+        # Use log differences to avoid overflow on very small probabilities.
+        terms.append(
+            (mass / p_total)
+            * (math.log(mass) - math.log(p_total) - math.log(other) + math.log(q_total))
+        )
+    return max(0.0, math.fsum(terms))
+
+
 def compare_distributions(
     pm_dist: dict[str, float],
     stir_dist: dict[str, float],
@@ -134,7 +159,6 @@ def compare_distributions(
     all_buckets = sorted(set(pm_dist.keys()) | set(stir_dist.keys()))
 
     brier_sum = 0.0
-    kl_sum = 0.0
     max_div = 0.0
     max_bucket = ""
 
@@ -145,10 +169,6 @@ def compare_distributions(
 
         brier_sum += (p - s) ** 2
 
-        # KL divergence: sum(p * log(p/s)) for p > 0 and s > 0
-        if p > 0 and s > 0:
-            kl_sum += p * math.log(p / s)
-
         if diff > max_div:
             max_div = diff
             max_bucket = bucket
@@ -157,7 +177,7 @@ def compare_distributions(
 
     return {
         "brier_score": brier_score,
-        "kl_divergence": kl_sum,
+        "kl_divergence": kl_divergence(pm_dist, stir_dist),
         "max_divergence": max_div,
         "max_divergence_bucket": max_bucket,
     }

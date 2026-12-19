@@ -152,5 +152,39 @@ class TestTimezoneConversion:
         assert pd.isna(time_str) or time_str is None
 
 
+def test_mixed_aware_and_naive_times_preserve_exact_sentinel_and_local_date():
+    from lseg_toolkit.timezone_utils import convert_earnings_times
+
+    col = "Event Start Date Time"
+    df = pd.DataFrame(
+        {
+            col: [
+                "2025-10-30T20:00:00Z",
+                "2025-10-30T21:00:00+01:00",
+                datetime(2025, 12, 1, 20),
+                "2025-10-30T00:00:00Z",
+                "2025-10-30 00:00:00.000001",
+                None,
+            ]
+        },
+        index=[5, 10, 15, 20, 25, 30],
+    )
+    result = convert_earnings_times(df)
+    assert result["Event Time Display"].tolist() == [
+        "16:00 EDT",
+        "16:00 EDT",
+        "15:00 EST",
+        "",
+        "20:00 EDT",
+        "",
+    ]
+    assert result.at[5, "Event Time (US/Eastern)"] == "04:00 PM EDT"
+    assert result.at[20, "Event Local Date"].isoformat() == "2025-10-30"
+    assert result.at[25, "Event Local Date"].isoformat() == "2025-10-29"
+    assert result.at[20, f"{col} (US/Eastern)"].hour == 0
+    assert result.at[10, f"{col} (GMT)"].hour == 20
+    assert list(df) == [col]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

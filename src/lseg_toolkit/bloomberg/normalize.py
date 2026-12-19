@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
+from lseg_toolkit.exceptions import ConfigurationError
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
@@ -18,16 +20,9 @@ def normalize_reference_rows(
     field_names: Sequence[str],
 ) -> pd.DataFrame:
     """Normalize Bloomberg reference-data rows into a stable DataFrame."""
-    normalized_rows: list[dict[str, Any]] = []
-
-    for row in rows:
-        normalized = {"security": row.get("security")}
-        for field_name in field_names:
-            normalized[field_name] = row.get(field_name)
-        normalized["_security_error"] = row.get("_security_error")
-        normalized_rows.append(normalized)
-
-    return pd.DataFrame(normalized_rows)
+    return pd.DataFrame.from_records(
+        rows, columns=["security", *field_names, "_security_error"]
+    )
 
 
 def normalize_historical_rows(
@@ -35,22 +30,43 @@ def normalize_historical_rows(
     field_names: Sequence[str],
 ) -> pd.DataFrame:
     """Normalize Bloomberg historical-data rows into a stable DataFrame."""
-    normalized_rows: list[dict[str, Any]] = []
+    df = pd.DataFrame.from_records(
+        rows, columns=["date", "security", *field_names, "_security_error"]
+    )
+    return df.sort_values(["date", "security"], ignore_index=True)
 
-    for row in rows:
-        normalized = {
-            "date": row.get("date"),
-            "security": row.get("security"),
-        }
-        for field_name in field_names:
-            normalized[field_name] = row.get(field_name)
-        normalized["_security_error"] = row.get("_security_error")
-        normalized_rows.append(normalized)
 
-    df = pd.DataFrame(normalized_rows)
-    if not df.empty and {"date", "security"}.issubset(df.columns):
-        df = df.sort_values(["date", "security"]).reset_index(drop=True)
-    return df
+def supported_values(
+    values: Sequence[str] | None,
+    supported: Sequence[str],
+    instrument: str,
+    dimension: str,
+) -> list[str]:
+    """Validate a requested subset, preserving caller order."""
+    if values is None:
+        return list(supported)
+    normalized = [value.upper() for value in values]
+    invalid = [value for value in normalized if value not in supported]
+    if invalid:
+        raise ConfigurationError(
+            f"Unsupported {instrument} {dimension}(s): {', '.join(invalid)}. Valid {dimension}s: {', '.join(supported)}."
+        )
+    return normalized
+
+
+def rank_rows(df: pd.DataFrame, **orders: Sequence[str]) -> pd.DataFrame:
+    """Order by date, then configured ranks, preserving string column types."""
+    columns = ["date"] if "date" in df else []
+    columns.extend(orders)
+
+    def rank(series: pd.Series) -> pd.Series:
+        if series.name not in orders:
+            return series
+        return series.map(
+            {value: i for i, value in enumerate(orders[str(series.name)])}
+        )
+
+    return df.sort_values(columns, key=rank, ignore_index=True)
 
 
 def add_extraction_metadata(

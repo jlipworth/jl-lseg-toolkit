@@ -5,15 +5,33 @@ Handles fetching earnings release dates, times, and return calculations.
 """
 
 import logging
-from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
 
 import lseg.data as rd
 import pandas as pd
 
 from ..constants import EARNINGS_LOOKBACK_DAYS, MAX_WORKERS
 from ..exceptions import DataRetrievalError
+from ._calculations import numeric
+from .company import snapshot_parameters
 
 logger = logging.getLogger(__name__)
+
+
+RETURN_COLUMNS = [
+    "Instrument",
+    "Last Earnings Date",
+    "Price at Last Earnings",
+    "Since Last Earnings Return",
+]
+
+
+def _releases(df: pd.DataFrame) -> pd.DataFrame:
+    for col in ("Company Event Type", "Event Type"):
+        if col in df:
+            return df.loc[df[col].eq("EarningsReleases")]
+    return df
 
 
 def get_earnings_data(
@@ -29,7 +47,7 @@ def get_earnings_data(
         tickers: List of ticker symbols (RICs)
         start_date: Start date for filtering (YYYY-MM-DD format)
         end_date: End date for filtering (YYYY-MM-DD format)
-        convert_timezone: Optional timezone to convert times to (e.g., 'US/Eastern', 'Europe/London')
+        convert_timezone: Optional target timezone (e.g., 'US/Eastern').
                         If None, returns times in GMT (as returned by LSEG)
 
     Returns:
@@ -40,7 +58,7 @@ def get_earnings_data(
             - Event Start Time: Earnings release time (GMT/UTC)
             - Event Start Date Time: Combined date and time (GMT/UTC)
             - Event Type: Type of event (EarningsReleases)
-            - Event Title: Title of earnings release (e.g., "Q4 2025 Apple Inc Earnings Release")
+            - Event Title: Title of the earnings release
 
         If convert_timezone is specified, adds additional columns:
             - Event Start Date Time (GMT): Original GMT time
@@ -56,6 +74,27 @@ def get_earnings_data(
             - ~07:00-08:00: UK/Europe Before Market Open
             - ~05:00-06:00: Japan afternoon (2-3 PM JST)
     """
+    columns = [
+        "Instrument",
+        "Company Common Name",
+        "Event Start Date",
+        "Event Start Time",
+        "Event Start Date Time",
+        "Company Event Type",
+        "Event Title",
+    ]
+    if convert_timezone:
+        columns.extend(
+            [
+                "Event Start Date Time (GMT)",
+                f"Event Start Date Time ({convert_timezone})",
+                f"Event Time ({convert_timezone})",
+                "Event Time Display",
+                "Event Local Date",
+            ]
+        )
+    if not tickers:
+        return pd.DataFrame(columns=list(dict.fromkeys(columns)))
     try:
         fields = [
             "TR.CommonName",
@@ -77,12 +116,10 @@ def get_earnings_data(
 
         df = rd.get_data(universe=tickers, fields=fields, parameters=parameters)
 
+        if df is not None:
+            df = _releases(df)
         if df is None or df.empty:
-            return pd.DataFrame()
-
-        # Filter for earnings releases only (if EventType column exists)
-        if "Company Event Type" in df.columns:
-            df = df[df["Company Event Type"] == "EarningsReleases"]
+            return pd.DataFrame(columns=list(dict.fromkeys(columns)))
 
         # Convert timezone if requested
         if convert_timezone:
@@ -96,217 +133,137 @@ def get_earnings_data(
         raise DataRetrievalError(f"Failed to get earnings data: {e}") from e
 
 
+def _latest_releases(tickers: list[str], reference: date) -> pd.Series:
+    """Find each instrument's latest release within the inclusive lookback."""
+    start = reference - timedelta(days=EARNINGS_LOOKBACK_DAYS)
+    events = rd.get_data(
+        universe=tickers,
+        fields=["TR.EventStartDate", "TR.EventType"],
+        parameters={"SDate": start.isoformat(), "EDate": reference.isoformat()},
+    )
+    if events is not None:
+        events = _releases(events)
+    if events is None or events.empty or "Event Start Date" not in events:
+        return pd.Series(dtype="datetime64[ns]")
+    dates = (
+        pd.to_datetime(
+            events["Event Start Date"], utc=True, errors="coerce", format="mixed"
+        )
+        .dt.tz_localize(None)
+        .dt.normalize()
+    )
+    dates = dates.where(dates.between(pd.Timestamp(start), pd.Timestamp(reference)))
+    return (
+        dates.groupby(events["Instrument"], sort=False)
+        .max()
+        .dropna()
+        .rename("Last Earnings Date")
+    )
+
+
+def _price_series(
+    data: pd.DataFrame | pd.Series | dict[str, float] | None,
+) -> pd.Series:
+    """Keep the last valid close per instrument across SDK and snapshot inputs."""
+    if data is None:
+        return pd.Series(dtype=float)
+    if isinstance(data, pd.DataFrame):
+        if data.empty or "Price Close" not in data:
+            return pd.Series(dtype=float)
+        data = data.set_index("Instrument")["Price Close"]
+    values = numeric(data if isinstance(data, pd.Series) else pd.Series(data)).dropna()
+    values = values[values > 0]
+    return values[~values.index.duplicated(keep="last")]
+
+
+def _closing_prices(tickers: list[str], day: str | None) -> pd.Series:
+    return _price_series(
+        rd.get_data(
+            universe=tickers,
+            fields=["TR.PriceClose"],
+            parameters=snapshot_parameters(day) or {},
+        )
+    )
+
+
+def _return_prices(
+    latest: pd.Series, as_of_date: str | None, current: pd.Series | None
+) -> tuple[pd.Series, pd.Series]:
+    """Batch historical closes by day, sharing one pool with any snapshot request."""
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        snapshot = (
+            executor.submit(_closing_prices, latest.index.tolist(), as_of_date)
+            if current is None
+            else None
+        )
+        # A release on the snapshot date uses the same close for both legs.
+        same_day = (
+            latest.eq(pd.Timestamp(as_of_date))
+            if as_of_date
+            else pd.Series(False, index=latest.index)
+        )
+        earlier = latest[~same_day]
+        requests = [
+            (
+                group.index,
+                executor.submit(
+                    _closing_prices, group.index.tolist(), day.strftime("%Y-%m-%d")
+                ),
+            )
+            for day, group in earlier.groupby(earlier, sort=False)
+        ]
+        if snapshot is not None:
+            current = snapshot.result()
+        assert current is not None
+        current = current.reindex(latest.index)
+        batches = [current[same_day]]
+        for instruments, future in requests:
+            try:
+                batches.append(future.result().reindex(instruments))
+            except Exception as exc:
+                logger.warning("Historical price batch failed: %s", exc)
+    return current, pd.concat(batches).reindex(latest.index)
+
+
 def get_since_last_earnings_return(
-    tickers: list[str], as_of_date: str | None = None
+    tickers: list[str],
+    as_of_date: str | None = None,
+    *,
+    reference_prices: pd.DataFrame | None = None,
+    current_prices: pd.Series | dict[str, float] | None = None,
 ) -> pd.DataFrame:
-    """
-    Calculate stock returns since each company's last earnings release.
+    """Calculate percentage returns from the latest earnings close to a snapshot.
 
-    For each ticker, this function finds the most recent past earnings date
-    (within a 180-day lookback window) and calculates the percentage return
-    from that earnings date to the reference date.
-
-    Args:
-        tickers (list[str]): List of ticker symbols (RICs) to process.
-            Example: ["AAPL.O", "MSFT.O", "GOOGL.O"]
-        as_of_date (str | None): Optional date string in YYYY-MM-DD format.
-            If provided, calculates returns as of this date (using that day's
-            closing price). If None, uses current/today's price.
-            Useful for historical analysis and ensuring consistency with
-            consensus estimate snapshots.
-
-    Returns:
-        pd.DataFrame: DataFrame with columns:
-            - Instrument: RIC ticker symbol
-            - Last Earnings Date: Date of the previous earnings release
-            - Price at Last Earnings: Closing price on the earnings date
-            - Since Last Earnings Return: Percentage return from earnings
-              date to reference date (positive = gain, negative = loss)
-
-    Raises:
-        DataRetrievalError: If the LSEG API call fails or returns an error.
-
-    Implementation Notes:
-        **Performance Optimization:**
-        This function is optimized to minimize API calls by:
-        1. Fetching all earnings dates in a single batch query
-        2. Grouping tickers by their earnings date (typically 5-10 unique dates)
-        3. Fetching historical prices for each date group in parallel
-        4. Fetching reference (current/as_of) prices in parallel with historical
-
-        Uses ThreadPoolExecutor with max_workers=11 for concurrent API calls.
-        This reduces total API calls from N (one per ticker) to ~M+1 (one per
-        unique earnings date + one for reference prices).
-
-        **Lookback Period:**
-        Searches for earnings within the past 180 days from the reference date.
-        Companies without earnings in this window return empty results.
-
-        **Return Calculation:**
-        return_pct = ((reference_price - earnings_price) / earnings_price) * 100
-
-    Example:
-        >>> returns_df = get_since_last_earnings_return(["AAPL.O", "MSFT.O"])
-        >>> print(returns_df)
-           Instrument Last Earnings Date  Price at Last Earnings  Since Last Earnings Return
-        0     AAPL.O         2025-01-30                  185.50                        12.34
-        1     MSFT.O         2025-01-28                  415.20                         8.76
+    Supply closes indexed by instrument via current_prices to skip the current
+    price query. The older reference_prices DataFrame accepts Instrument and
+    Price Close columns. Missing or invalid closes yield no return for that RIC.
     """
     try:
-        # Determine reference date (as_of_date or today)
-        reference_date = (
+        if current_prices is not None and reference_prices is not None:
+            raise ValueError("Supply only one of current_prices and reference_prices")
+        supplied = current_prices if current_prices is not None else reference_prices
+        current = _price_series(supplied) if supplied is not None else None
+        if current is not None:
+            tickers = [ric for ric in tickers if ric in current.index]
+        if not tickers:
+            return pd.DataFrame(columns=RETURN_COLUMNS)
+
+        reference = (
             datetime.strptime(as_of_date, "%Y-%m-%d").date()
             if as_of_date
-            else datetime.now().date()
+            else date.today()
         )
+        latest = _latest_releases(tickers, reference)
+        if latest.empty:
+            return pd.DataFrame(columns=RETURN_COLUMNS)
 
-        # Look back for previous earnings (default: ~6 months / 2 quarterly cycles)
-        end_date = reference_date.strftime("%Y-%m-%d")
-        start_date = (reference_date - timedelta(days=EARNINGS_LOOKBACK_DAYS)).strftime(
-            "%Y-%m-%d"
+        current, historical = _return_prices(latest, as_of_date, current)
+        result = latest.to_frame()
+        result["Price at Last Earnings"] = historical
+        result["Since Last Earnings Return"] = numeric(
+            (current / historical.where(historical > 0) - 1) * 100
         )
-
-        # Step 1: Get historical earnings dates (batch call)
-        earnings_df = rd.get_data(
-            universe=tickers,
-            fields=[
-                "TR.EventStartDate",
-                "TR.EventType",
-            ],
-            parameters={
-                "SDate": start_date,
-                "EDate": end_date,
-            },
-        )
-
-        if earnings_df is None or earnings_df.empty:
-            # No earnings found - return empty with expected columns
-            return pd.DataFrame(
-                columns=[
-                    "Instrument",
-                    "Last Earnings Date",
-                    "Price at Last Earnings",
-                    "Since Last Earnings Return",
-                ]
-            )
-
-        # Filter for earnings releases only
-        if "Company Event Type" in earnings_df.columns:
-            earnings_df = earnings_df[
-                earnings_df["Company Event Type"] == "EarningsReleases"
-            ]
-
-        # Get the most recent earnings date for each ticker
-        earnings_df = earnings_df.sort_values(
-            ["Instrument", "Event Start Date"], ascending=[True, False]
-        )
-        latest_earnings = earnings_df.groupby("Instrument").first().reset_index()
-
-        if latest_earnings.empty:
-            return pd.DataFrame(
-                columns=[
-                    "Instrument",
-                    "Last Earnings Date",
-                    "Price at Last Earnings",
-                    "Since Last Earnings Return",
-                ]
-            )
-
-        # Step 2: Group tickers by earnings date to batch API calls
-        # This reduces API calls from N (one per ticker) to M (one per unique date)
-        from collections import defaultdict
-
-        tickers_by_date = defaultdict(list)
-        for _, row in latest_earnings.iterrows():
-            earnings_date = pd.to_datetime(row["Event Start Date"]).date()
-            tickers_by_date[earnings_date].append(row["Instrument"])
-
-        # Step 3 & 4: Fetch historical and reference prices in parallel
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        historical_prices = {}  # {(ticker, date): price}
-
-        # Parallelize all API calls (historical by date + reference prices)
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            # Submit reference price query first (runs in parallel with historical)
-            ref_prices_future = executor.submit(
-                rd.get_data,
-                universe=tickers,
-                fields=["TR.PriceClose"],
-                parameters={"SDate": end_date, "EDate": end_date} if as_of_date else {},
-            )
-
-            # Submit all date-based historical price queries
-            futures = {}
-            for earnings_date, ticker_list in tickers_by_date.items():
-                earnings_date_str = earnings_date.strftime("%Y-%m-%d")
-                future = executor.submit(
-                    rd.get_data,
-                    universe=ticker_list,
-                    fields=["TR.PriceClose"],
-                    parameters={"SDate": earnings_date_str, "EDate": earnings_date_str},
-                )
-                futures[future] = (earnings_date, ticker_list)
-
-            # Collect historical price results as they complete
-            for future in as_completed(futures):
-                earnings_date, ticker_list = futures[future]
-                try:
-                    hist_df = future.result()
-
-                    if (
-                        hist_df is not None
-                        and not hist_df.empty
-                        and "Price Close" in hist_df.columns
-                    ):
-                        for _, row in hist_df.iterrows():
-                            ticker = row["Instrument"]
-                            price = row["Price Close"]
-                            if pd.notna(price):
-                                historical_prices[(ticker, earnings_date)] = price
-                except Exception as e:
-                    # Log and skip this batch - individual batch failures are acceptable
-                    logger.warning(
-                        f"Failed to fetch historical prices for {len(ticker_list)} tickers: {e}"
-                    )
-                    continue
-
-            # Get reference prices (wait for completion)
-            reference_prices = ref_prices_future.result()
-
-        # Build reference price lookup
-        ref_price_dict = {}
-        if reference_prices is not None and not reference_prices.empty:
-            for _, row in reference_prices.iterrows():
-                ticker = row["Instrument"]
-                price = row.get("Price Close")
-                if pd.notna(price):
-                    ref_price_dict[ticker] = price
-
-        # Step 5: Calculate returns from historical and reference prices
-        results = []
-        for _, row in latest_earnings.iterrows():
-            ticker = row["Instrument"]
-            earnings_date = pd.to_datetime(row["Event Start Date"]).date()
-
-            # Look up historical and reference prices
-            hist_price = historical_prices.get((ticker, earnings_date))
-            ref_price = ref_price_dict.get(ticker)
-
-            if hist_price is not None and ref_price is not None and hist_price > 0:
-                return_pct = ((ref_price - hist_price) / hist_price) * 100
-
-                results.append(
-                    {
-                        "Instrument": ticker,
-                        "Last Earnings Date": row["Event Start Date"],
-                        "Price at Last Earnings": hist_price,
-                        "Since Last Earnings Return": return_pct,
-                    }
-                )
-
-        return pd.DataFrame(results)
-
+        return result.dropna().reset_index()[RETURN_COLUMNS]
     except Exception as e:
         raise DataRetrievalError(
             f"Failed to get since-last-earnings returns: {e}"

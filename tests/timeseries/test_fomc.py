@@ -3,31 +3,108 @@
 from datetime import date
 from unittest.mock import patch
 
+import httpx
+import pytest
+
+from lseg_toolkit.exceptions import DataRetrievalError
+from lseg_toolkit.timeseries.fomc import fetcher
 from lseg_toolkit.timeseries.fomc.models import FOMCMeeting
 
 CALENDAR_HTML = """
-<div class="panel panel-default"><div class="panel-heading"><h4><a id="2026">2026 FOMC Meetings</a></h4></div>
-    <div class="row fomc-meeting" ">
-        <div class="fomc-meeting__month col-xs-5 col-sm-3 col-md-2"><strong>January</strong></div>
-        <div class="fomc-meeting__date col-xs-4 col-sm-9 col-md-10 col-lg-1">27-28</div>
+<div class="panel panel-default">
+    <div class="panel-heading"><h4><a id="2026">2026 FOMC Meetings</a></h4></div>
+    <div class="row fomc-meeting">
+        <div class="fomc-meeting__month"><strong>January</strong></div>
+        <div class="fomc-meeting__date">27-28</div>
     </div>
-    <div class="fomc-meeting--shaded row fomc-meeting" ">
-        <div class="fomc-meeting--shaded fomc-meeting__month col-xs-5 col-sm-3 col-md-2"><strong>March</strong></div>
-        <div class="fomc-meeting__date col-xs-4 col-sm-9 col-md-10 col-lg-1">17-18*</div>
+    <div class="fomc-meeting--shaded row fomc-meeting">
+        <div class="fomc-meeting__month"><strong>March</strong></div>
+        <div class="fomc-meeting__date">17-18*</div>
     </div>
 </div>
-<div class="panel panel-default"><div class="panel-heading"><h4><a id="2027">2027 FOMC Meetings</a></h4></div>
-    <div class="row fomc-meeting" ">
-        <div class="fomc-meeting__month col-xs-5 col-sm-3 col-md-2"><strong>Jan/Feb</strong></div>
-        <div class="fomc-meeting__date col-xs-4 col-sm-9 col-md-10 col-lg-1">31-1</div>
+<div class="panel panel-default">
+    <div class="panel-heading"><h4><a id="2027">2027 FOMC Meetings</a></h4></div>
+    <div class="row fomc-meeting">
+        <div class="fomc-meeting__month"><strong>Jan/Feb</strong></div>
+        <div class="fomc-meeting__date">31-1</div>
     </div>
-    <div class="fomc-meeting--shaded row fomc-meeting" ">
-        <div class="fomc-meeting--shaded fomc-meeting__month col-xs-5 col-sm-3 col-md-2"><strong>March</strong></div>
-        <div class="fomc-meeting__date col-xs-4 col-sm-9 col-md-10 col-lg-1">16-17*</div>
+    <div class="fomc-meeting--shaded row fomc-meeting">
+        <div class="fomc-meeting__month"><strong>March</strong></div>
+        <div class="fomc-meeting__date">16-17*</div>
     </div>
 </div>
 </body>
 """
+
+
+def test_statement_dates_request_only_indexes(monkeypatch):
+    monkeypatch.setattr(fetcher, "_FIRST_STATEMENT_YEAR", 2005)
+    pages = {
+        "fomccalendars.htm": """
+            <div class="row fomc-meeting">
+              Statement: <a href="/newsevents/pressreleases/monetary20080122a.htm">
+                HTML</a>
+              <a href="/newsevents/pressreleases/monetary20080122a.htm">HTML</a>
+              <a href="/newsevents/pressreleases/monetary20070131a.htm">HTML</a>
+              <a href="/newsevents/pressreleases/monetary20080201a1.htm">
+                Implementation Note</a>
+              <a href="/monetarypolicy/fomcminutes20080318.htm">Minutes</a>
+              <a href="/newsevents/pressreleases/monetary20990128a.htm">HTML</a>
+            </div>""",
+        "fomchistorical2005.htm": """
+            <a href="/boarddocs/press/monetary/2005/20050202/default.htm">
+              Statement</a>
+            <a href='/boarddocs/press/monetary/2005/20050322/'>
+              <strong>Statement</strong></a>
+            <a href="/monetarypolicy/files/FOMC20050503.pdf">Transcript</a>""",
+        "fomchistorical2006.htm": """
+            <a href="/newsevents/pressreleases/monetary20061212a.htm">Statement</a>
+            <a href="/newsevents/pressreleases/monetary20060703a.htm">Other news</a>
+            <a href="/monetarypolicy/files/fomcstatement20060131.pdf">Statement</a>
+            <a href="/monetarypolicy/files/fomcstatement20060231.pdf">Statement</a>
+            <a href="/monetarypolicy/files/fomcstatement20041214.pdf">Statement</a>
+            """,
+    }
+    requested = []
+
+    def respond(request):
+        requested.append(request.url.path)
+        return httpx.Response(200, text=pages[request.url.path.split("/")[-1]])
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    with patch.object(httpx, "Client", return_value=client) as factory:
+        assert fetcher.fetch_fomc_dates_from_fedtools() == [
+            date(2005, 2, 2),
+            date(2005, 3, 22),
+            date(2006, 1, 31),
+            date(2006, 12, 12),
+            date(2007, 1, 31),
+            date(2008, 1, 22),
+        ]
+    factory.assert_called_once()
+    assert client.is_closed
+    assert requested == [f"/monetarypolicy/{name}" for name in pages]
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_missing_archive_is_not_silently_skipped(status):
+    def respond(request):
+        if request.url.path.endswith("fomccalendars.htm"):
+            return httpx.Response(
+                200,
+                text=(
+                    '<a href="/newsevents/pressreleases/monetary20250129a.htm">HTML</a>'
+                ),
+            )
+        return httpx.Response(status, text="<h4>Historical materials</h4>")
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    with (
+        patch.object(httpx, "Client", return_value=client),
+        pytest.raises(DataRetrievalError),
+    ):
+        fetcher.fetch_fomc_dates_from_fedtools()
+    assert client.is_closed
 
 
 class TestCalendarScraper:
@@ -122,3 +199,17 @@ class TestFetchFOMCMeetings:
         assert meetings[0].meeting_date == date(2025, 1, 29)
         assert meetings[0].rate_upper is None
         assert meetings[0].rate_lower is None
+
+
+def test_spaced_headings_december_rollover_and_reversed_dates():
+    from lseg_toolkit.timeseries.fomc import parse_future_fomc_meetings
+
+    html = (
+        CALENDAR_HTML.replace("<h4><a", "<h4> \n <a")
+        .replace("Jan/Feb", "Dec/Jan")
+        .replace("16-17*", "17-16*")
+    )
+    meetings = parse_future_fomc_meetings(html, today=date(2027, 1, 1))
+    assert [(m.meeting_start_date, m.meeting_date) for m in meetings] == [
+        (date(2027, 12, 31), date(2028, 1, 1))
+    ]

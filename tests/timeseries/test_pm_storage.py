@@ -1,5 +1,8 @@
 """Tests for prediction market storage operations."""
 
+import re
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
@@ -15,6 +18,7 @@ from lseg_toolkit.timeseries.prediction_markets.storage import (
     upsert_candlestick,
     upsert_candlesticks,
     upsert_market,
+    upsert_markets,
     upsert_series,
 )
 
@@ -220,3 +224,140 @@ def test_large_candlestick_batch_uses_one_cursor_and_dispatch():
     cursor.execute.assert_not_called()
     cursor.executemany.assert_called_once()
     assert len(list(cursor.executemany.call_args.args[1])) == 200
+
+
+def test_metadata_upsert_preserves_enrichment_and_monotonic_trade_time():
+    conn, cursor = _mock_conn()
+    market = Market(
+        platform_id=1,
+        market_ticker="TEST",
+        platform_market_id="test",
+        title="test",
+        settlement_value=0,
+    )
+    upsert_market(conn, market)
+    sql, params = cursor.execute.call_args.args
+    sql = " ".join(sql.split())
+    assert params["settlement_value"] == 0
+    for field in (
+        "settlement_value",
+        "result",
+        "fomc_meeting_id",
+        "volume",
+        "open_time",
+        "token_id",
+        "close_time",
+        "open_interest",
+    ):
+        assert f"{field} = COALESCE(EXCLUDED.{field}, pm_markets.{field})" in sql
+    assert (
+        "last_trade_time = GREATEST(EXCLUDED.last_trade_time, "
+        "pm_markets.last_trade_time)" in sql
+    )
+
+
+def test_single_and_batch_serialize_identical_python_parameters():
+    conn, cursor = _mock_conn()
+    candle = Candlestick(market_id=7, ts=datetime(2026, 1, 1, tzinfo=UTC), volume=0)
+    upsert_candlestick(conn, candle)
+    upsert_candlesticks(conn, [candle])
+    single = cursor.execute.call_args.args[1]
+    assert list(cursor.executemany.call_args.args[1]) == [single]
+    assert single["ts"] == candle.ts
+
+
+def test_older_partial_update_cannot_reopen_market_or_replace_newer_price():
+    conn, cursor = _mock_conn()
+    identity = {
+        "platform_id": 1,
+        "market_ticker": "TEST",
+        "platform_market_id": "test",
+        "title": "Test",
+    }
+    newer = datetime(2026, 3, 20, tzinfo=UTC)
+    older = datetime(2026, 3, 18, tzinfo=UTC)
+
+    # Exercise the actual upsert using SQLite equivalents of PostgreSQL functions.
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.create_function("NOW", 0, lambda: "now")
+        db.create_function(
+            "GREATEST", 2, lambda a, b: max(filter(None, (a, b)), default=None)
+        )
+        fields = ", ".join(name for name in Market.model_fields if name != "id")
+        db.execute(
+            f"CREATE TABLE pm_markets (id INTEGER PRIMARY KEY, {fields}, "
+            "UNIQUE(platform_id, market_ticker))"
+        )
+
+        def save(**updates):
+            upsert_market(conn, Market(**identity, **updates))
+            statement, params = cursor.execute.call_args.args
+            assert params["status"] == updates.get("status")
+            if params["last_trade_time"]:
+                params["last_trade_time"] = params["last_trade_time"].isoformat()
+            db.execute(re.sub(r"%\((\w+)\)s", r":\1", statement), params).fetchone()
+            return db.execute(
+                "SELECT status, last_price, last_trade_time FROM pm_markets"
+            ).fetchone()
+
+        assert save() == ("active", None, None)
+        for status in ("closed", "settled"):
+            expected = (status, 0.95, newer.isoformat())
+            assert (
+                save(status=status, last_price=0.95, last_trade_time=newer) == expected
+            )
+            assert save(last_price=0.20, last_trade_time=older) == expected
+            assert (
+                save(status="active", last_price=0.20, last_trade_time=older)
+                == expected
+            )
+            assert save(last_price=0.20) == expected
+        assert save(last_price=0, last_trade_time=newer) == (
+            "settled",
+            0,
+            newer.isoformat(),
+        )
+        latest = datetime(2026, 3, 21, tzinfo=UTC)
+        assert save(last_trade_time=latest) == ("settled", None, latest.isoformat())
+        assert save(status="active", last_price=0.7, last_trade_time=latest) == (
+            "active",
+            0.7,
+            latest.isoformat(),
+        )
+
+
+def test_market_batch_uses_one_cursor_and_the_single_row_conflict_rules():
+    conn, cursor = _mock_conn()
+    assert upsert_markets(conn, []) == {}
+    conn.cursor.assert_not_called()
+    markets = [
+        Market(
+            platform_id=2,
+            market_ticker=f"M{i}",
+            platform_market_id=str(i),
+            title="test",
+            last_trade_time=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        for i in range(50)
+    ]
+    markets[0].status = "settled"
+    markets[0].settlement_value = 0
+    expected = {m.market_ticker: 500 - 3 * i for i, m in enumerate(markets)}
+    cursor.fetchone.side_effect = [{"id": mid} for mid in expected.values()]
+    cursor.nextset.side_effect = [True] * 49
+    assert upsert_markets(conn, markets) == expected
+    conn.cursor.assert_called_once()
+    conn.commit.assert_not_called()
+    cursor.execute.assert_not_called()
+    cursor.executemany.assert_called_once()
+    assert cursor.executemany.call_args.kwargs == {"returning": True}
+    assert cursor.nextset.call_count == 49
+    sql, rows = cursor.executemany.call_args.args
+    params = list(rows)
+    assert [row["market_ticker"] for row in params] == list(expected)
+    assert params[0]["status"] == "settled"
+    assert params[1]["status"] is None
+    single, single_cursor = _mock_conn()
+    for i in (0, 1):
+        upsert_market(single, markets[i])
+        single_cursor.execute.assert_called_with(sql, params[i])

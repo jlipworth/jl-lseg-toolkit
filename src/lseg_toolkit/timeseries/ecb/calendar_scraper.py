@@ -5,16 +5,15 @@ from __future__ import annotations
 import re
 from datetime import date
 
-import httpx
-
+from lseg_toolkit.timeseries._meetings.calendar import (
+    MONTH_PATTERN,
+    MONTHS,
+    calendar_text,
+    fetch_html,
+)
 from lseg_toolkit.timeseries.ecb.models import ECBMeeting
 
 ECB_CALENDAR_URL = "https://www.ecb.europa.eu/press/calendars/mgcgc/html/index.en.html"
-
-_BROWSER_UA = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-)
 
 # Live ECB calendar lists each row as "DD/MM/YYYY <description>". The rate
 # decision is announced on Day 2 of the monetary-policy meeting (followed by
@@ -32,33 +31,14 @@ _ROW_RE_DDMMYYYY = re.compile(
 
 _ROW_RE_LEGACY = re.compile(
     r"(?P<day>\d{1,2})\s+"
-    r"(?P<month_name>January|February|March|April|May|June|July|August|September|October|November|December)\s+"
+    r"(?P<month_name>" + MONTH_PATTERN + r")\s+"
     r"(?P<year>\d{4})",
     re.IGNORECASE,
 )
 
-_MONTHS = {
-    "january": 1,
-    "february": 2,
-    "march": 3,
-    "april": 4,
-    "may": 5,
-    "june": 6,
-    "july": 7,
-    "august": 8,
-    "september": 9,
-    "october": 10,
-    "november": 11,
-    "december": 12,
-}
-
 
 def fetch_ecb_calendar_html(url: str = ECB_CALENDAR_URL) -> str:
-    response = httpx.get(
-        url, timeout=30.0, follow_redirects=True, headers={"User-Agent": _BROWSER_UA}
-    )
-    response.raise_for_status()
-    return response.text
+    return fetch_html(url)
 
 
 def _is_rate_decision_row(desc: str) -> bool:
@@ -83,12 +63,10 @@ def parse_future_ecb_meetings(
     if today is None:
         today = date.today()
 
-    meetings: list[ECBMeeting] = []
-    seen: set[date] = set()
+    dates: set[date] = set()
 
     # Strip HTML tags so date+description appear as adjacent text.
-    text = re.sub(r"<[^>]+>", " ", html)
-    text = re.sub(r"\s+", " ", text)
+    text = calendar_text(html)
 
     matched_any = False
     for match in _ROW_RE_DDMMYYYY.finditer(text):
@@ -100,26 +78,21 @@ def parse_future_ecb_meetings(
             int(match.group("month")),
             int(match.group("day")),
         )
-        if d < today or d in seen:
-            continue
-        seen.add(d)
-        meetings.append(ECBMeeting(meeting_date=d, source="ecb_calendar"))
+        if d >= today:
+            dates.add(d)
 
     # Fallback for fixture HTML (tests) using the long-form date format.
     if not matched_any:
         for match in _ROW_RE_LEGACY.finditer(text):
             d = date(
                 int(match.group("year")),
-                _MONTHS[match.group("month_name").lower()],
+                MONTHS[match.group("month_name").lower()],
                 int(match.group("day")),
             )
-            if d < today or d in seen:
-                continue
-            seen.add(d)
-            meetings.append(ECBMeeting(meeting_date=d, source="ecb_calendar"))
+            if d >= today:
+                dates.add(d)
 
-    meetings.sort(key=lambda m: m.meeting_date)
-    return meetings
+    return [ECBMeeting(meeting_date=day) for day in sorted(dates)]
 
 
 def fetch_future_ecb_meetings(

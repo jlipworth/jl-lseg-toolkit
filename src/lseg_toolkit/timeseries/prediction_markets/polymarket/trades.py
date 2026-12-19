@@ -7,8 +7,7 @@ derived client-side by filtering condition trades by `asset`/token id.
 
 from __future__ import annotations
 
-import logging
-from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
@@ -19,7 +18,7 @@ from lseg_toolkit.timeseries.prediction_markets.polymarket.client import (
     PolymarketClient,
 )
 
-logger = logging.getLogger(__name__)
+from .._http import Pagination, offset_pages, validate_limits
 
 
 @dataclass(frozen=True)
@@ -55,7 +54,7 @@ def parse_trade(raw: dict) -> PolymarketTrade:
         token_id=str(raw["asset"]),
         price=float(raw["price"]),
         size=float(raw["size"]),
-        timestamp=ts,
+        timestamp=ts.astimezone(UTC),
         side=str(raw["side"]) if raw.get("side") is not None else None,
         outcome_label=(str(raw["outcome"]) if raw.get("outcome") is not None else None),
         transaction_hash=(
@@ -66,6 +65,50 @@ def parse_trade(raw: dict) -> PolymarketTrade:
     )
 
 
+class ConditionTrades(list[PolymarketTrade]):
+    """List-compatible trade history with explicit pagination coverage."""
+
+    def __init__(self, trades: Iterable[PolymarketTrade], pagination: Pagination):
+        super().__init__(trades)
+        self.pagination = pagination
+
+    @property
+    def complete(self) -> bool:
+        return self.pagination.complete
+
+
+def iter_condition_trades(
+    client: PolymarketClient,
+    *,
+    condition_id: str,
+    pagination: Pagination,
+    limit: int = 1000,
+    max_pages: int | None = None,
+    stop_before: datetime | None = None,
+) -> Iterator[PolymarketTrade]:
+    """Stream newest-first trades, stopping after the page crossing the cutoff."""
+
+    def fetch(offset: int) -> list[dict]:
+        try:
+            return client.get_trades(limit=limit, offset=offset, market=condition_id)
+        except httpx.HTTPStatusError as exc:
+            if offset == 0 or exc.response.status_code != 400:
+                raise
+            pagination.truncate(f"HTTP 400 for {condition_id} at offset {offset}")
+            return []
+
+    for page in offset_pages(fetch, limit, max_pages, pagination):
+        crossed_cutoff = False
+        for raw in page:
+            trade = parse_trade(raw)
+            if stop_before is not None and trade.timestamp < stop_before:
+                crossed_cutoff = True
+            else:
+                yield trade
+        if crossed_cutoff:
+            return
+
+
 def get_condition_trades(
     client: PolymarketClient,
     *,
@@ -73,57 +116,18 @@ def get_condition_trades(
     limit: int = 1000,
     max_pages: int | None = None,
     stop_before: datetime | None = None,
-) -> list[PolymarketTrade]:
-    """Fetch paginated condition trades using the documented `market` filter.
-
-    Trades are returned newest-first by the API. This helper paginates using
-    `offset` until exhaustion or until all remaining trades would be older than
-    `stop_before`.
-    """
-    all_trades: list[PolymarketTrade] = []
-    offset = 0
-    pages = 0
-
-    while True:
-        try:
-            raw_rows = client.get_trades(
-                limit=limit,
-                offset=offset,
-                market=condition_id,
-            )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 400 and offset > 0:
-                logger.warning(
-                    "Stopping Polymarket trade pagination for %s at offset=%d "
-                    "after HTTP 400; treating as end-of-history",
-                    condition_id,
-                    offset,
-                )
-                break
-            raise
-        if not raw_rows:
-            break
-
-        parsed_rows = [parse_trade(row) for row in raw_rows]
-        if stop_before is not None:
-            parsed_rows = [row for row in parsed_rows if row.timestamp >= stop_before]
-
-        all_trades.extend(parsed_rows)
-        pages += 1
-
-        if len(raw_rows) < limit or (max_pages is not None and pages >= max_pages):
-            break
-
-        if stop_before is not None and parsed_rows:
-            oldest_in_page = min(row.timestamp for row in parsed_rows)
-            if oldest_in_page < stop_before:
-                break
-        elif stop_before is not None and not parsed_rows:
-            break
-
-        offset += limit
-
-    return all_trades
+) -> ConditionTrades:
+    """Return trades and coverage for the requested interval."""
+    pagination = Pagination()
+    trades = iter_condition_trades(
+        client,
+        condition_id=condition_id,
+        limit=limit,
+        max_pages=max_pages,
+        stop_before=stop_before,
+        pagination=pagination,
+    )
+    return ConditionTrades(trades, pagination)
 
 
 def get_last_trade_times_by_token(
@@ -134,105 +138,97 @@ def get_last_trade_times_by_token(
     limit: int = 100,
     max_pages: int = 10,
 ) -> dict[str, datetime | None]:
-    """Find the latest observed trade timestamp for each token under a condition.
-
-    The public endpoint filters by condition, not by token/outcome, so we page
-    through recent condition trades until we have seen each token or we hit the
-    page limit.
-    """
+    """Use the first occurrence of each token in the newest-first feed."""
+    validate_limits(limit, max_pages)
     remaining = set(token_ids)
     latest: dict[str, datetime | None] = dict.fromkeys(token_ids)
-
-    offset = 0
-    pages = 0
-    while remaining and pages < max_pages:
-        try:
-            raw_rows = client.get_trades(
-                limit=limit,
-                offset=offset,
-                market=condition_id,
-            )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 400 and offset > 0:
-                logger.warning(
-                    "Stopping Polymarket latest-trade scan for %s at offset=%d "
-                    "after HTTP 400; using partial token coverage",
-                    condition_id,
-                    offset,
-                )
-                break
-            raise
-        if not raw_rows:
-            break
-
-        for row in raw_rows:
-            trade = parse_trade(row)
+    if remaining:
+        for trade in iter_condition_trades(
+            client,
+            condition_id=condition_id,
+            limit=limit,
+            max_pages=max_pages,
+            pagination=Pagination(),
+        ):
             if trade.token_id in remaining:
                 latest[trade.token_id] = trade.timestamp
                 remaining.remove(trade.token_id)
-
-        pages += 1
-        if len(raw_rows) < limit:
-            break
-        offset += limit
-
+                if not remaining:
+                    break
     return latest
 
 
+def _order(trade: PolymarketTrade) -> tuple[datetime, str]:
+    return trade.timestamp, trade.transaction_hash or ""
+
+
+@dataclass
+class _DailyBar:
+    first: PolymarketTrade
+    last: PolymarketTrade
+    low: float
+    high: float
+    volume: float = 0.0
+    weighted: float = 0.0
+
+    def add(self, trade: PolymarketTrade) -> None:
+        if _order(trade) < _order(self.first):
+            self.first = trade
+        if _order(trade) >= _order(self.last):
+            self.last = trade
+        self.low = min(self.low, trade.price)
+        self.high = max(self.high, trade.price)
+        self.volume += trade.size
+        self.weighted += trade.price * trade.size
+
+    def candle(self, market_id: int, day: date) -> Candlestick:
+        return Candlestick(
+            market_id=market_id,
+            ts=datetime(day.year, day.month, day.day, tzinfo=UTC),
+            price_open=self.first.price,
+            price_close=self.last.price,
+            price_high=self.high,
+            price_low=self.low,
+            price_mean=self.weighted / self.volume if self.volume else None,
+            volume=round(self.volume),
+        )
+
+
+def aggregate_condition_candles(
+    trades: Iterable[PolymarketTrade],
+    market_ids: dict[str, int],
+    *,
+    pagination: Pagination | None = None,
+) -> list[Candlestick]:
+    """Build all token bars in one pass, omitting an unverified oldest day."""
+    if isinstance(trades, ConditionTrades):
+        pagination = trades.pagination
+    bars: dict[tuple[str, date], _DailyBar] = {}
+    oldest = None
+    for trade in trades:
+        day = trade.timestamp.astimezone(UTC).date()
+        if oldest is None or day < oldest:
+            oldest = day
+        if trade.token_id not in market_ids:
+            continue
+        key = trade.token_id, day
+        if key not in bars:
+            bars[key] = _DailyBar(trade, trade, trade.price, trade.price)
+        bars[key].add(trade)
+
+    # Only after exhaustion do we know whether the last page was truncated.
+    return [
+        bar.candle(market_ids[token], day)
+        for (token, day), bar in sorted(bars.items())
+        if pagination is None or pagination.complete or day != oldest
+    ]
+
+
 def aggregate_daily_candles(
-    trades: list[PolymarketTrade],
+    trades: Iterable[PolymarketTrade],
     *,
     market_id: int,
     token_id: str,
 ) -> list[Candlestick]:
-    """Aggregate token-level trades into daily derived candlesticks.
-
-    - Groups by UTC trade date.
-    - Uses first/last trade for open/close.
-    - Uses max/min trade price for high/low.
-    - Uses size-weighted average price for `price_mean`.
-    - Stores rounded total trade size in `volume` because the current shared
-      `pm_candlesticks.volume` schema is integer-valued.
-    """
-    token_trades = [trade for trade in trades if trade.token_id == token_id]
-    if not token_trades:
-        return []
-
-    token_trades.sort(
-        key=lambda trade: (
-            trade.timestamp,
-            trade.transaction_hash or "",
-        )
-    )
-
-    by_day: dict[date, list[PolymarketTrade]] = defaultdict(list)
-    for trade in token_trades:
-        by_day[trade.timestamp.date()].append(trade)
-
-    candles: list[Candlestick] = []
-    for day in sorted(by_day):
-        day_trades = by_day[day]
-        prices = [trade.price for trade in day_trades]
-        sizes = [trade.size for trade in day_trades]
-        total_size = sum(sizes)
-        weighted_mean = (
-            sum(price * size for price, size in zip(prices, sizes, strict=True))
-            / total_size
-            if total_size
-            else None
-        )
-
-        candles.append(
-            Candlestick(
-                market_id=market_id,
-                ts=datetime(day.year, day.month, day.day, tzinfo=UTC),
-                price_open=day_trades[0].price,
-                price_high=max(prices),
-                price_low=min(prices),
-                price_close=day_trades[-1].price,
-                price_mean=weighted_mean,
-                volume=int(round(total_size)),
-            )
-        )
-
-    return candles
+    """Compatibility wrapper for a single token's UTC daily bars."""
+    return aggregate_condition_candles(trades, {token_id: market_id})

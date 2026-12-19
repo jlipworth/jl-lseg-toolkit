@@ -22,6 +22,7 @@ from lseg_toolkit.timeseries.fetch import (
     _drop_sparse_intraday_ohlcv_rows,
     _normalize_columns,
     _split_multi_ric_response,
+    fetch_govt_yields,
     fetch_timeseries,
     parse_govt_yield_symbol,
     resolve_ric,
@@ -446,3 +447,343 @@ class TestSplitMultiRicResponse:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_wide_futures_normalize_before_dropping_sparse_bars():
+    from lseg_toolkit.timeseries.fetch import fetch_futures
+
+    client = MagicMock()
+    index = pd.date_range("2025-01-06", periods=3, freq="h", tz="UTC")
+    client.get_history.return_value = pd.DataFrame(
+        {
+            ("TYc1", "TRDPRC_1"): [100, None, 102],
+            ("TYc1", "ACVOL_UNS"): [1, 20, 3],
+            ("USc1", "TRDPRC_1"): [None, 101, None],
+            ("FVc1", "TRDPRC_1"): [None, None, None],
+        },
+        index=index,
+    )
+    result = fetch_futures(
+        ["ZN", "ZB", "ZF"],
+        date(2025, 1, 6),
+        date(2025, 1, 7),
+        Granularity.HOURLY,
+        client=client,
+    )
+    assert list(result) == ["ZN", "ZB"]
+    assert result["ZN"].index.equals(index[[0, 2]])
+    assert result["ZB"].index.equals(index[[1]])
+    assert result["ZN"]["volume"].tolist() == [1, 3]
+    assert result["ZB"]["close"].tolist() == [101]
+
+
+def test_wide_yields_derive_each_midpoint_independently():
+    client = MagicMock()
+    client.get_history.return_value = pd.DataFrame(
+        {
+            ("DE10YT=RR", "B_YLD_1"): [2, None],
+            ("DE10YT=RR", "A_YLD_1"): [3, None],
+            ("DE2YT=RR", "MID_YLD_1"): [None, 4],
+        },
+        index=pd.date_range("2025-01-06", periods=2),
+    )
+    result = fetch_govt_yields(
+        ["DE10YT", "DE2YT"], date(2025, 1, 6), date(2025, 1, 7), client
+    )
+    assert result["DE10YT"]["yield"].tolist() == [2.5]
+    assert result["DE2YT"]["yield"].tolist() == [4]
+    client.get_history.assert_called_once()
+
+
+def test_rate_precedence_and_fallback_are_per_row_with_duplicate_timestamps():
+    df = pd.DataFrame(
+        {
+            "HST_CLOSE": [1, 2, 3],
+            "MID_PRICE": [4, None, 6],
+            "PRIMACT_1": [7, None, None],
+        },
+        index=[pd.Timestamp("2026-02-02")] * 3,
+    )
+    for source in (df, df.iloc[:, ::-1]):
+        result = _normalize_columns(source, RATE_COLUMN_MAPPING)
+        assert result.columns.tolist() == ["rate"]
+        assert result.rate.tolist() == [7, 2, 6]
+        assert result.index.equals(df.index)
+
+
+@pytest.mark.parametrize("kind", ["flat", "indexed", "wide"])
+def test_split_preserves_requested_order_and_omits_all_null_symbols(kind):
+    days = pd.date_range("2025-02-01", periods=3, tz="UTC")[::-1]
+    df = pd.DataFrame({"Instrument": ["A", "B", "A"], "close": [1, 2, 3]}, index=days)
+    df = pd.concat([df, df.assign(Instrument="C", close=float("nan"))])
+    if kind != "flat":
+        df = df.set_index("Instrument", append=True)
+    if kind == "wide":
+        df = df.unstack().swaplevel(axis=1).reindex(days)
+    result = _split_multi_ric_response(df, {"b": "B", "c": "C", "a": "A", "d": "D"})
+    assert list(result) == ["b", "a"]
+    assert result["a"].index.equals(days[[0, 2]])
+
+
+@pytest.mark.parametrize(
+    "name,args",
+    [
+        ("fetch_ois", ("USD", ["1M"])),
+        ("fetch_fras", ("USD", ["1X4"])),
+        ("fetch_govt_yields", (["DE10YT"],)),
+        ("fetch_treasury_yields", (["10Y"],)),
+    ],
+)
+def test_daily_only_rejects_before_sdk_call(name, args):
+    from lseg_toolkit.timeseries import fetch
+
+    client = MagicMock()
+    with pytest.raises(ValueError, match="daily"):
+        getattr(fetch, name)(
+            *args,
+            date(2025, 1, 1),
+            date(2025, 1, 2),
+            client=client,
+            granularity=Granularity.HOURLY,
+        )
+    client.get_history.assert_not_called()
+
+
+def test_bond_symbol_resolution():
+    from lseg_toolkit.timeseries.fetch import get_bond_contract_chain
+
+    assert resolve_ric("JGB") == "JGBc1"
+    assert resolve_ric("DE10YT") == "DE10YT=RR"
+    assert get_bond_contract_chain(
+        "Z3Nc1", date(2025, 1, 1), date(2025, 1, 31), as_of=date(2025, 1, 1)
+    ) == ["Z3NH25", "Z3NM25"]
+
+
+@pytest.mark.parametrize("granularity", [Granularity.DAILY, Granularity.HOURLY])
+def test_wide_missing_price_field_does_not_create_volume_only_instrument(granularity):
+    from lseg_toolkit.timeseries.fetch import fetch_futures
+
+    client = MagicMock()
+    client.get_history.return_value = pd.DataFrame(
+        {("TYc1", "ACVOL_UNS"): [10], ("USc1", "SETTLE"): [101]},
+        index=pd.to_datetime(["2026-01-05"]),
+    )
+    result = fetch_futures(
+        ["ZN", "ZB"], date(2026, 1, 5), date(2026, 1, 5), granularity, client=client
+    )
+    assert list(result) == ["ZB"]
+    assert result["ZB"].settle.tolist() == [101]
+
+
+def test_ois_falls_back_to_midpoint_after_primary_and_close():
+    from lseg_toolkit.timeseries.fetch import fetch_ois
+
+    client = MagicMock()
+    client.get_history.return_value = pd.DataFrame(
+        {
+            "HST_CLOSE": pd.array([1, 2, None], dtype="Int64"),
+            "PRIMACT_1": pd.array([3, None, None], dtype="Int64"),
+            "BID": [1, 1, 1],
+            "ASK": [2, 2, 2],
+        },
+        index=pd.date_range("2026-01-05", periods=3),
+    )
+    result = fetch_ois("USD", ["1M"], date(2026, 1, 5), date(2026, 1, 7), client=client)
+    assert result["1M"].rate.tolist() == [3, 2, 1.5]
+
+
+def test_mixed_government_yields_batch_preserves_order_and_us_midpoint():
+    client = MagicMock()
+    client.get_history.return_value = pd.DataFrame(
+        {
+            ("US10YT=RRPS", "B_YLD_1"): [4.0],
+            ("US10YT=RRPS", "A_YLD_1"): [4.5],
+            ("DE2YT=RR", "MID_YLD_1"): [2.1],
+        },
+        index=pd.to_datetime(["2025-01-06"]),
+    )
+    day = date(2025, 1, 6)
+    result = fetch_govt_yields(["DE2Y", "10Y", "US10YT"], day, day, client)
+    client.get_history.assert_called_once()
+    request = client.get_history.call_args.kwargs
+    assert request["rics"] == ["DE2YT=RR", "US10YT=RRPS"]
+    assert request["fields"] is None
+    assert list(result) == ["DE2YT", "US10YT"]
+    assert result["US10YT"]["yield"].tolist() == [4.25]
+    assert result["DE2YT"]["yield"].tolist() == [2.1]
+
+
+def test_rejected_yield_batch_isolates_failures_with_provider_defaults():
+    from lseg_toolkit.exceptions import DataRetrievalError
+
+    client = MagicMock()
+    client.get_history.side_effect = [
+        DataRetrievalError("unsupported field"),
+        DataRetrievalError("unavailable treasury"),
+        pd.DataFrame({"MID_YLD_1": [2.5]}, index=pd.to_datetime(["2025-01-06"])),
+    ]
+
+    day = date(2025, 1, 6)
+    result = fetch_govt_yields(["10Y", "DE2Y"], day, day, client)
+    assert list(result) == ["DE2YT"]
+    _, treasury, bund = client.get_history.call_args_list
+    assert treasury.kwargs["fields"] is None
+    assert bund.kwargs["fields"] is None
+
+
+def test_ordered_sovereign_curves_match_validated_history_rics():
+    from lseg_toolkit.timeseries.constants import SOVEREIGN_YIELD_RICS
+
+    expected = {
+        "US": "1M 2M 3M 4M 6M 1Y 2Y 3Y 5Y 7Y 10Y 20Y 30Y",
+        "DE": "1M 3M 6M 9M 1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 15Y 20Y 25Y 30Y",
+        "GB": "1M 3M 6M 1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 12Y 15Y 20Y 25Y 30Y 40Y 50Y",
+        "FR": "1M 3M 6M 9M 1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 15Y 20Y 25Y 30Y 50Y",
+        "IT": "1M 3M 6M 9M 1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 15Y 20Y 25Y 30Y 50Y",
+        "CA": "1M 2M 3M 6M 1Y 2Y 3Y 4Y 5Y 7Y 10Y 20Y 30Y",
+        "JP": "",
+        "ES": "1M 3M 6M 9M 1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 15Y 20Y 25Y 30Y",
+        "NL": "1M 3M 6M 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 15Y 20Y 25Y 30Y",
+        "BE": "3M 6M 9M 1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 15Y 20Y 30Y 50Y",
+        "AT": "3M 6M 1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 15Y 20Y 25Y 30Y 40Y 50Y",
+        "CH": "1M 2M 3M 6M 1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 15Y 20Y 30Y 40Y",
+        "AU": "1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 12Y 15Y 20Y 30Y",
+    }
+    assert list(SOVEREIGN_YIELD_RICS) == list(expected)
+    for country, tenors in expected.items():
+        suffix = "RRPS" if country == "US" else "RR"
+        assert list(SOVEREIGN_YIELD_RICS[country].items()) == [
+            (tenor, f"{country}{tenor}T={suffix}") for tenor in tenors.split()
+        ]
+
+
+def test_ordered_rate_tenors_match_validated_curves():
+    from lseg_toolkit.timeseries import constants
+
+    expected = {
+        "USD_OIS_TENORS": (
+            "1M 2M 3M 4M 5M 6M 9M 1Y 18M 2Y 3Y 4Y "
+            "5Y 6Y 7Y 8Y 9Y 10Y 12Y 15Y 20Y 25Y 30Y"
+        ),
+        "EUR_OIS_TENORS": "1M 2M 3M 6M 9M 1Y 18M 2Y",
+        "USD_FRA_TENORS": "1X4 2X5 3X6 4X7 5X8 6X9 1X7 2X8 3X9",
+        "USD_DEPOSIT_TENORS": "ON TN SW 1M 3M 6M 9M 1Y",
+        "EUR_IRS_TENORS": (
+            "1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 12Y 15Y 20Y 25Y 30Y 40Y 50Y"
+        ),
+        "EUR_FRA_TENORS": "1X4 2X5 3X6 4X7 5X8 6X9 6X12 9X12",
+        "GBP_OIS_TENORS": "1M 2M 3M 6M 9M 1Y 2Y 3Y 5Y 7Y 10Y 15Y 20Y 30Y",
+        "GBP_FRA_TENORS": "1X4 2X5 3X6 4X7 5X8 6X9 6X12 9X12",
+        "G7_OIS_TENORS": "1M 3M 6M 1Y 2Y 5Y 10Y 30Y",
+        "G7_IRS_TENORS": "1Y 2Y 3Y 5Y 7Y 10Y 15Y 20Y 30Y",
+        "GBP_IRS_TENORS": (
+            "1Y 2Y 3Y 4Y 5Y 6Y 7Y 8Y 9Y 10Y 12Y 15Y 20Y 25Y 30Y 40Y 50Y"
+        ),
+        "USD_IRS_TENORS": "1Y 2Y 3Y 4Y 5Y 7Y 10Y 15Y 20Y 30Y",
+        "FRA_TENORS": "1X4 3X6 6X9 6X12",
+    }
+    for name, tenors in expected.items():
+        assert getattr(constants, name) == tenors.split(), name
+    assert list(constants.USD_REPO_RICS.items()) == [
+        (tenor, f"US{tenor}RP=")
+        for tenor in ("ON", "1W", "2W", "3W", "1M", "2M", "3M", "6M")
+    ]
+
+    assert list(constants.EURIBOR_RICS.items()) == [
+        ("1M", "EURIBOR1MD="),
+        ("3M", "EURIBOR3MD="),
+        ("6M", "EURIBOR6MD="),
+        ("12M", "EURIBOR1YD="),
+    ]
+
+
+def test_fetch_govt_yields_retries_individually_when_batch_returns_none(monkeypatch):
+    from lseg_toolkit.timeseries.client import LSEGDataClient
+
+    calls: list[list[str]] = []
+
+    def fake_sdk(universe, fields, start, end, interval):
+        calls.append(list(universe))
+        if len(universe) > 1:
+            return None
+        return pd.DataFrame({"B_YLD_1": [4.25]}, index=pd.to_datetime(["2025-01-02"]))
+
+    client = LSEGDataClient()
+    monkeypatch.setattr(client, "_ensure_session", lambda: None)
+    monkeypatch.setattr(client, "_rate_limit", lambda: None)
+    monkeypatch.setattr("lseg_toolkit.timeseries.client.rd.get_history", fake_sdk)
+    client.config.max_retries = 1
+
+    results = fetch_govt_yields(
+        ["10Y", "DE10Y"], date(2025, 1, 2), date(2025, 1, 2), client=client
+    )
+
+    assert set(results) == {"US10YT", "DE10YT"}
+    assert calls[0] == ["US10YT=RRPS", "DE10YT=RR"]
+    assert calls[1:] == [["US10YT=RRPS"], ["DE10YT=RR"]]
+
+
+def test_fetch_raw_histories_retries_individually_on_empty_batch():
+    from lseg_toolkit.timeseries.fetch import _fetch_raw_histories
+
+    calls: list[str | list[str]] = []
+
+    def fake_fetch(rics: str | list[str]) -> pd.DataFrame:
+        calls.append(rics)
+        if isinstance(rics, list):
+            return pd.DataFrame()
+        return pd.DataFrame({"TRDPRC_1": [95.0]}, index=pd.to_datetime(["2025-01-02"]))
+
+    results = _fetch_raw_histories({"A": "Ac1", "B": "Bc1"}, fake_fetch)
+
+    assert set(results) == {"A", "B"}
+    assert all(len(frame) == 1 for frame in results.values())
+    assert calls == [["Ac1", "Bc1"], "Ac1", "Bc1"]
+
+
+@pytest.mark.parametrize("interval", list(Granularity))
+def test_single_history_requests_entire_utc_day_and_excludes_neighbors(
+    monkeypatch, interval
+):
+    from lseg_toolkit.timeseries.cache import fetch_single_history
+    from lseg_toolkit.timeseries.client import LSEGDataClient
+
+    day = date(2025, 12, 1)
+    client = LSEGDataClient()
+    monkeypatch.setattr(client, "_ensure_session", lambda: None)
+    monkeypatch.setattr(client, "_rate_limit", lambda: None)
+    calendar = interval in (Granularity.DAILY, Granularity.WEEKLY, Granularity.MONTHLY)
+    index = (
+        pd.date_range("2025-11-30", periods=3)
+        if calendar
+        else pd.date_range("2025-11-30 23:00", periods=26, freq="h")
+    )
+    sdk = MagicMock(return_value=pd.DataFrame({"BID": 1.0}, index=index))
+    monkeypatch.setattr("lseg_toolkit.timeseries.client.rd.get_history", sdk)
+    result = fetch_single_history(client, "EUR=", day, day, interval)
+    sdk.assert_called_once_with(
+        universe=["EUR="],
+        fields=None,
+        interval=interval.value,
+        start="2025-11-30" if calendar else "2025-12-01T00:00:00Z",
+        end="2025-12-01" if calendar else "2025-12-01T23:59:59Z",
+    )
+    assert result.index.equals(index[1:-1].tz_localize("UTC"))
+
+
+def test_fx_batch_sdk_type_error_keeps_valid_instrument():
+    from lseg_toolkit.timeseries.fetch import fetch_fx
+
+    client = MagicMock()
+    day = date(2025, 12, 1)
+    client.get_history.side_effect = [
+        TypeError("'UniverseContainer' object is not subscriptable"),
+        pd.DataFrame({"BID": [1.0, 1.1]}, index=pd.date_range("2025-11-30", periods=2)),
+        TypeError("unsupported RIC"),
+    ]
+    result = fetch_fx(["EURUSD", "GBPUSD"], day, day, client=client)
+    assert list(result) == ["EURUSD"]
+    assert result["EURUSD"].bid.tolist() == [1.1]
+    assert all(
+        call.kwargs["fields"] is None for call in client.get_history.call_args_list
+    )

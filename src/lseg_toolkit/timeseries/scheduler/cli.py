@@ -11,29 +11,40 @@ import logging
 import sys
 
 from lseg_toolkit.timeseries.config import DatabaseConfig
+from lseg_toolkit.timeseries.enums import Granularity
 from lseg_toolkit.timeseries.scheduler.config import SchedulerConfig
 from lseg_toolkit.timeseries.scheduler.default_jobs import (
     ensure_ff_strip_jobs,
     ensure_rate_decision_jobs,
 )
+from lseg_toolkit.timeseries.scheduler.models import JobDefinition, JobSchedule
 from lseg_toolkit.timeseries.scheduler.state import (
-    create_job,
     delete_job,
+    get_all_jobs,
     get_enabled_jobs,
     get_failed_instruments,
     get_job_by_name,
     get_recent_runs,
+    get_state_summary,
+    insert_job,
     reset_instrument_failures,
     update_job_enabled,
 )
 from lseg_toolkit.timeseries.scheduler.universes import get_available_groups
-from lseg_toolkit.timeseries.storage import get_connection
+from lseg_toolkit.timeseries.storage import get_connection, get_instrument_id
 
 logger = logging.getLogger(__name__)
 
 
-def main() -> int:
-    """Main CLI entry point for scheduler commands."""
+def _positive_limit(value: str) -> int:
+    limit = int(value)
+    if limit <= 0:
+        raise argparse.ArgumentTypeError("limit must be positive")
+    return limit
+
+
+def create_parser() -> argparse.ArgumentParser:
+    """Build the scheduler command parser."""
     parser = argparse.ArgumentParser(
         description="LSEG Data Extraction Scheduler",
         prog="lseg-scheduler",
@@ -47,8 +58,17 @@ def main() -> int:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # Start daemon
+    _register_daemon(subparsers)
+    _register_add_job(subparsers)
+    _register_seed(subparsers)
+    _register_job_actions(subparsers)
+    _register_state(subparsers)
+    return parser
+
+
+def _register_daemon(subparsers: argparse._SubParsersAction) -> None:
     start_parser = subparsers.add_parser("start", help="Start the scheduler daemon")
+    start_parser.set_defaults(func=cmd_start)
     start_parser.add_argument(
         "--foreground",
         "-f",
@@ -57,34 +77,32 @@ def main() -> int:
     )
 
     # Status
-    subparsers.add_parser("status", help="Show daemon status and scheduled jobs")
+    subparsers.add_parser(
+        "status", help="Show daemon status and scheduled jobs"
+    ).set_defaults(func=cmd_status)
 
     # List jobs
     jobs_parser = subparsers.add_parser("jobs", help="List extraction jobs")
+    jobs_parser.set_defaults(func=cmd_jobs)
     jobs_parser.add_argument(
         "--all", "-a", action="store_true", help="Include disabled jobs"
     )
 
     # List groups
-    subparsers.add_parser("groups", help="List available instrument groups")
+    subparsers.add_parser(
+        "groups", help="List available instrument groups"
+    ).set_defaults(func=cmd_groups)
 
-    # Add job
+
+def _register_add_job(subparsers: argparse._SubParsersAction) -> None:
     add_parser = subparsers.add_parser("add-job", help="Add a new extraction job")
+    add_parser.set_defaults(func=cmd_add_job)
     add_parser.add_argument("--name", "-n", required=True, help="Job name (unique)")
     add_parser.add_argument("--group", "-g", required=True, help="Instrument group")
     add_parser.add_argument(
         "--granularity",
         required=True,
-        choices=[
-            "daily",
-            "weekly",
-            "monthly",
-            "hourly",
-            "30min",
-            "10min",
-            "5min",
-            "1min",
-        ],
+        choices=[value.value for value in Granularity if value != Granularity.TICK],
         help="Data granularity (tick excluded - use lseg-extract for tick data)",
     )
     add_parser.add_argument(
@@ -105,11 +123,12 @@ def main() -> int:
         "--chunk-days", type=int, default=30, help="Max days per extraction chunk"
     )
 
-    # Seed default FF strip jobs
+
+def _register_seed(subparsers: argparse._SubParsersAction) -> None:
     subparsers.add_parser(
         "seed-ff-strip",
         help="Create the default FF strip daily/hourly jobs if missing",
-    )
+    ).set_defaults(func=cmd_seed_ff_strip)
 
     # Seed rate-decision-modeling jobs
     seed_rd_parser = subparsers.add_parser(
@@ -119,6 +138,7 @@ def main() -> int:
             "(OIS USD/EUR/GBP/G7, benchmark fixings, EURIBOR fixings)"
         ),
     )
+    seed_rd_parser.set_defaults(func=cmd_seed_rate_decision_modeling)
     seed_rd_parser.add_argument(
         "--skip-eur-ois",
         action="store_true",
@@ -130,15 +150,16 @@ def main() -> int:
         help="Force ois_eur_daily even if EUR_OIS_TENORS is empty",
     )
 
-    # Enable/disable job
-    enable_parser = subparsers.add_parser("enable", help="Enable a job")
-    enable_parser.add_argument("name", help="Job name")
 
-    disable_parser = subparsers.add_parser("disable", help="Disable a job")
-    disable_parser.add_argument("name", help="Job name")
+def _register_job_actions(subparsers: argparse._SubParsersAction) -> None:
+    for command in ("enable", "disable"):
+        toggle = subparsers.add_parser(command, help=f"{command.title()} a job")
+        toggle.set_defaults(func=cmd_set_enabled, enabled=command == "enable")
+        toggle.add_argument("name", help="Job name")
 
     # Delete job
     delete_parser = subparsers.add_parser("delete-job", help="Delete a job")
+    delete_parser.set_defaults(func=cmd_delete_job)
     delete_parser.add_argument("name", help="Job name")
     delete_parser.add_argument(
         "--force", "-f", action="store_true", help="Skip confirmation"
@@ -146,10 +167,13 @@ def main() -> int:
 
     # Run job manually
     run_parser = subparsers.add_parser("run", help="Run a job manually")
+    run_parser.set_defaults(func=cmd_run)
     run_parser.add_argument("name", help="Job name")
 
-    # Show state
+
+def _register_state(subparsers: argparse._SubParsersAction) -> None:
     state_parser = subparsers.add_parser("state", help="Show extraction state")
+    state_parser.set_defaults(func=cmd_state)
     state_parser.add_argument("--job", "-j", help="Filter by job name")
     state_parser.add_argument(
         "--failed", "-f", action="store_true", help="Show only failed instruments"
@@ -159,17 +183,21 @@ def main() -> int:
     reset_parser = subparsers.add_parser(
         "reset", help="Reset failure count for an instrument"
     )
+    reset_parser.set_defaults(func=cmd_reset)
     reset_parser.add_argument("--job", "-j", required=True, help="Job name")
     reset_parser.add_argument("--symbol", "-s", required=True, help="Instrument symbol")
 
     # History
     history_parser = subparsers.add_parser("history", help="Show job run history")
+    history_parser.set_defaults(func=cmd_history)
     history_parser.add_argument("--job", "-j", help="Filter by job name")
     history_parser.add_argument(
-        "--limit", "-l", type=int, default=20, help="Number of runs to show"
+        "--limit", "-l", type=_positive_limit, default=20, help="Number of runs to show"
     )
 
-    args = parser.parse_args()
+
+def main() -> int:
+    args = create_parser().parse_args()
 
     # Configure logging
     log_level = logging.DEBUG if args.verbose else logging.INFO
@@ -180,37 +208,7 @@ def main() -> int:
 
     # Dispatch to command handlers
     try:
-        if args.command == "start":
-            return cmd_start(args)
-        elif args.command == "status":
-            return cmd_status(args)
-        elif args.command == "jobs":
-            return cmd_jobs(args)
-        elif args.command == "groups":
-            return cmd_groups(args)
-        elif args.command == "add-job":
-            return cmd_add_job(args)
-        elif args.command == "seed-ff-strip":
-            return cmd_seed_ff_strip(args)
-        elif args.command == "seed-rate-decision-modeling":
-            return cmd_seed_rate_decision_modeling(args)
-        elif args.command == "enable":
-            return cmd_enable(args)
-        elif args.command == "disable":
-            return cmd_disable(args)
-        elif args.command == "delete-job":
-            return cmd_delete_job(args)
-        elif args.command == "run":
-            return cmd_run(args)
-        elif args.command == "state":
-            return cmd_state(args)
-        elif args.command == "reset":
-            return cmd_reset(args)
-        elif args.command == "history":
-            return cmd_history(args)
-        else:
-            parser.print_help()
-            return 1
+        return args.func(args)
     except KeyboardInterrupt:
         print("\nInterrupted")
         return 130
@@ -221,7 +219,7 @@ def main() -> int:
         return 1
 
 
-def cmd_start(args) -> int:
+def cmd_start(_args) -> int:
     """Start the scheduler daemon."""
     from lseg_toolkit.timeseries.scheduler.daemon import run_daemon
 
@@ -230,7 +228,7 @@ def cmd_start(args) -> int:
     return 0
 
 
-def cmd_status(args) -> int:
+def cmd_status(_args) -> int:
     """Show daemon status and scheduled jobs."""
     db_config = DatabaseConfig.from_env()
 
@@ -246,7 +244,8 @@ def cmd_status(args) -> int:
         print("-" * 60)
         for job in jobs:
             print(
-                f"{job['name']:<25} {job['instrument_group']:<20} {job['schedule_cron']:<15}"
+                f"{job['name']:<25} {job['instrument_group']:<20} "
+                f"{job['schedule_cron']:<15}"
             )
     else:
         print("No jobs configured.")
@@ -264,7 +263,8 @@ def cmd_status(args) -> int:
                 else "N/A"
             )
             print(
-                f"{run['job_name']:<20} {started:<20} {run['status']:<10} {run['instruments_success'] or 0:<8}"
+                f"{run['job_name']:<20} {started:<20} {run['status']:<10} "
+                f"{run['instruments_success'] or 0:<8}"
             )
     else:
         print("No recent runs.")
@@ -277,24 +277,15 @@ def cmd_jobs(args) -> int:
     db_config = DatabaseConfig.from_env()
 
     with get_connection(config=db_config) as conn:
-        with conn.cursor() as cur:
-            query = """
-                SELECT name, instrument_group, granularity, schedule_cron,
-                       priority, enabled
-                FROM scheduler_jobs
-            """
-            if not args.all:
-                query += " WHERE enabled = TRUE"
-            query += " ORDER BY priority, name"
-            cur.execute(query)
-            rows = list(cur.fetchall())
+        rows = get_all_jobs(conn, enabled_only=not args.all)
 
     if not rows:
         print("No jobs found.")
         return 0
 
     print(
-        f"\n{'Name':<25} {'Group':<20} {'Gran':<8} {'Schedule':<15} {'Pri':<4} {'On':<3}"
+        f"\n{'Name':<25} {'Group':<20} {'Gran':<8} "
+        f"{'Schedule':<15} {'Pri':<4} {'On':<3}"
     )
     print("-" * 80)
 
@@ -309,7 +300,7 @@ def cmd_jobs(args) -> int:
     return 0
 
 
-def cmd_groups(args) -> int:
+def cmd_groups(_args) -> int:
     """List available instrument groups."""
     groups = get_available_groups()
 
@@ -324,24 +315,17 @@ def cmd_groups(args) -> int:
 
 def cmd_add_job(args) -> int:
     """Add a new extraction job."""
-    # Validate group exists
-    available_groups = get_available_groups()
-    if args.group not in available_groups:
-        print(f"Error: Unknown group '{args.group}'")
-        print(f"Available groups: {', '.join(available_groups)}")
-        return 1
-
+    job = JobDefinition(
+        name=args.name,
+        instrument_group=args.group,
+        granularity=args.granularity,
+        schedule=JobSchedule(cron=args.cron),
+        description=args.description,
+        priority=args.priority,
+        lookback_days=args.lookback,
+        max_chunk_days=args.chunk_days,
+    )
     db_config = DatabaseConfig.from_env()
-
-    # Validate cron expression before creating job
-    try:
-        from apscheduler.triggers.cron import CronTrigger
-
-        CronTrigger.from_crontab(args.cron)
-    except (ValueError, KeyError) as e:
-        print(f"Error: Invalid cron expression '{args.cron}': {e}")
-        return 1
-
     with get_connection(config=db_config) as conn:
         # Check if job already exists
         existing = get_job_by_name(conn, args.name)
@@ -349,17 +333,7 @@ def cmd_add_job(args) -> int:
             print(f"Error: Job '{args.name}' already exists")
             return 1
 
-        job_id = create_job(
-            conn,
-            name=args.name,
-            instrument_group=args.group,
-            granularity=args.granularity,
-            schedule_cron=args.cron,
-            description=args.description,
-            priority=args.priority,
-            lookback_days=args.lookback,
-            max_chunk_days=args.chunk_days,
-        )
+        job_id = insert_job(conn, job)
         conn.commit()
 
     print(f"Created job '{args.name}' (id={job_id})")
@@ -371,7 +345,7 @@ def cmd_add_job(args) -> int:
     return 0
 
 
-def cmd_seed_ff_strip(args) -> int:
+def cmd_seed_ff_strip(_args) -> int:
     """Create the default FF strip jobs if they do not exist."""
     db_config = DatabaseConfig.from_env()
 
@@ -420,8 +394,8 @@ def cmd_seed_rate_decision_modeling(args) -> int:
     return 0
 
 
-def cmd_enable(args) -> int:
-    """Enable a job."""
+def cmd_set_enabled(args) -> int:
+    """Enable or disable a job."""
     db_config = DatabaseConfig.from_env()
 
     with get_connection(config=db_config) as conn:
@@ -430,27 +404,11 @@ def cmd_enable(args) -> int:
             print(f"Error: Job '{args.name}' not found")
             return 1
 
-        update_job_enabled(conn, job["id"], True)
+        update_job_enabled(conn, job["id"], args.enabled)
         conn.commit()
 
-    print(f"Enabled job '{args.name}'")
-    return 0
-
-
-def cmd_disable(args) -> int:
-    """Disable a job."""
-    db_config = DatabaseConfig.from_env()
-
-    with get_connection(config=db_config) as conn:
-        job = get_job_by_name(conn, args.name)
-        if not job:
-            print(f"Error: Job '{args.name}' not found")
-            return 1
-
-        update_job_enabled(conn, job["id"], False)
-        conn.commit()
-
-    print(f"Disabled job '{args.name}'")
+    action = "Enabled" if args.enabled else "Disabled"
+    print(f"{action} job '{args.name}'")
     return 0
 
 
@@ -479,8 +437,6 @@ def cmd_delete_job(args) -> int:
 
 def cmd_run(args) -> int:
     """Run a job manually."""
-    import lseg.data as rd
-
     from lseg_toolkit.timeseries.client import LSEGDataClient
     from lseg_toolkit.timeseries.scheduler.jobs import run_job_now
 
@@ -494,20 +450,16 @@ def cmd_run(args) -> int:
             return 1
 
         print(f"Running job '{args.name}'...")
-        print("Opening LSEG session...")
-
-        rd.open_session()
-        try:
-            client = LSEGDataClient()
+        with LSEGDataClient(config=config.client_config()) as client:
             result = run_job_now(conn, job["id"], client, config)
-        finally:
-            rd.close_session()
 
     print("\nJob completed:")
     print(f"  Status: {result.status}")
     print(
-        f"  Instruments: {result.instruments_success}/{result.instruments_total} success"
+        f"  Instruments: {result.instruments_success}/"
+        f"{result.instruments_total} success"
     )
+    print(f"  Skipped: {result.instruments_skipped}")
     print(f"  Rows extracted: {result.rows_extracted}")
 
     if result.errors:
@@ -530,22 +482,9 @@ def cmd_state(args) -> int:
                 print(f"Error: Job '{args.job}' not found")
                 return 1
 
+        job_id = job["id"] if job else None
         if args.failed:
-            # Show failed instruments
-            if job:
-                rows = get_failed_instruments(conn, job["id"])
-            else:
-                # Get failed from all jobs
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        SELECT s.*, i.symbol, j.name as job_name
-                        FROM scheduler_state s
-                        JOIN instruments i ON s.instrument_id = i.id
-                        JOIN scheduler_jobs j ON s.job_id = j.id
-                        WHERE s.consecutive_failures > 0
-                        ORDER BY s.consecutive_failures DESC
-                    """)
-                    rows = list(cur.fetchall())
+            rows = get_failed_instruments(conn, job_id)
 
             if not rows:
                 print("No failed instruments.")
@@ -562,35 +501,12 @@ def cmd_state(args) -> int:
                     else row.get("error_message", "")
                 )
                 print(
-                    f"{job_name:<20} {row['symbol']:<15} {row['consecutive_failures']:<8} {error:<40}"
+                    f"{job_name:<20} {row['symbol']:<15} "
+                    f"{row['consecutive_failures']:<8} {error:<40}"
                 )
 
         else:
-            # Show general state
-            with conn.cursor() as cur:
-                if job:
-                    cur.execute(
-                        """
-                        SELECT j.name as job_name, COUNT(*) as instruments,
-                               SUM(CASE WHEN s.consecutive_failures = 0 THEN 1 ELSE 0 END) as healthy,
-                               MAX(s.last_success_date) as last_success
-                        FROM scheduler_state s
-                        JOIN scheduler_jobs j ON s.job_id = j.id
-                        WHERE j.id = %s
-                        GROUP BY j.name ORDER BY j.name
-                        """,
-                        [job["id"]],
-                    )
-                else:
-                    cur.execute("""
-                        SELECT j.name as job_name, COUNT(*) as instruments,
-                               SUM(CASE WHEN s.consecutive_failures = 0 THEN 1 ELSE 0 END) as healthy,
-                               MAX(s.last_success_date) as last_success
-                        FROM scheduler_state s
-                        JOIN scheduler_jobs j ON s.job_id = j.id
-                        GROUP BY j.name ORDER BY j.name
-                    """)
-                rows = list(cur.fetchall())
+            rows = get_state_summary(conn, job_id)
 
             if not rows:
                 print("No state data yet.")
@@ -604,7 +520,8 @@ def cmd_state(args) -> int:
             for row in rows:
                 last = row["last_success"].isoformat() if row["last_success"] else "N/A"
                 print(
-                    f"{row['job_name']:<25} {row['instruments']:<12} {row['healthy']:<8} {last:<15}"
+                    f"{row['job_name']:<25} {row['instruments']:<12} "
+                    f"{row['healthy']:<8} {last:<15}"
                 )
 
     return 0
@@ -620,14 +537,10 @@ def cmd_reset(args) -> int:
             print(f"Error: Job '{args.job}' not found")
             return 1
 
-        # Find instrument
-        with conn.cursor() as cur:
-            cur.execute("SELECT id FROM instruments WHERE symbol = %s", [args.symbol])
-            result = cur.fetchone()
-            if not result:
-                print(f"Error: Instrument '{args.symbol}' not found")
-                return 1
-            instrument_id = result["id"]
+        instrument_id = get_instrument_id(conn, args.symbol)
+        if instrument_id is None:
+            print(f"Error: Instrument '{args.symbol}' not found")
+            return 1
 
         reset_instrument_failures(conn, job["id"], instrument_id)
         conn.commit()

@@ -12,22 +12,32 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from lseg_toolkit.timeseries.cache import _fetch_ff_batch, get_registry
+from lseg_toolkit.timeseries.calendars import sessions_in_range
 from lseg_toolkit.timeseries.client import get_client
 from lseg_toolkit.timeseries.config import TimeSeriesConfig
-from lseg_toolkit.timeseries.constants import TREASURY_FUTURES_MAPPING
-from lseg_toolkit.timeseries.enums import AssetClass, Granularity, RollMethod
+from lseg_toolkit.timeseries.constants import (
+    EUROPEAN_FUTURES_MAPPING,
+    STIR_CME_TO_LSEG,
+    TREASURY_FUTURES_MAPPING,
+    get_fra_ric,
+    get_ois_ric,
+)
+from lseg_toolkit.timeseries.enums import AssetClass, DataShape, Granularity, RollMethod
 from lseg_toolkit.timeseries.export import export_to_parquet
 from lseg_toolkit.timeseries.fed_funds import (
     fetch_fed_funds_daily,
     fetch_fed_funds_hourly,
+    fetch_fed_funds_strip,
     get_ff_continuous_symbol,
     parse_ff_continuous_rank,
 )
 from lseg_toolkit.timeseries.fetch import (
+    GOVT_YIELD_SYMBOL_PATTERN,
+    _clamp_frame,
     fetch_fras,
     fetch_futures,
     fetch_fx,
@@ -37,17 +47,17 @@ from lseg_toolkit.timeseries.fetch import (
     parse_govt_yield_symbol,
     resolve_ric,
 )
+from lseg_toolkit.timeseries.models import RollEvent
+from lseg_toolkit.timeseries.models.instruments import futures_root
 from lseg_toolkit.timeseries.rolling import build_continuous
 from lseg_toolkit.timeseries.storage import (
     get_connection,
     log_extraction,
     save_instrument,
-    save_roll_event,
+    save_roll_events,
     save_timeseries,
 )
-
-if TYPE_CHECKING:
-    pass
+from lseg_toolkit.timeseries.storage.field_mapping import FieldMapper
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +84,10 @@ class ExtractionResult:
     error: str | None = None
     roll_events: int = 0
     parquet_path: Path | None = None
+
+
+def _failure(symbol: str, error: str) -> ExtractionResult:
+    return ExtractionResult(symbol, 0, None, None, False, error=error)
 
 
 @dataclass
@@ -120,6 +134,7 @@ class TimeSeriesExtractionPipeline:
         """
         self.config = config
         self.verbose = verbose
+        self._closed_sessions: set[date] | None = None
 
     def run(self) -> PipelineResult:
         """
@@ -128,6 +143,7 @@ class TimeSeriesExtractionPipeline:
         Returns:
             PipelineResult with extraction details.
         """
+        self._closed_sessions = None
         start_time = time.time()
         result = PipelineResult(config=self.config)
 
@@ -140,25 +156,19 @@ class TimeSeriesExtractionPipeline:
             if asset_class is None:
                 asset_class = self._detect_asset_class(self.config.symbols)
 
-            # Fetch data based on asset class
-            if asset_class == AssetClass.BOND_FUTURES:
-                extraction_results = self._extract_futures()
-            elif asset_class == AssetClass.FX_SPOT:
-                extraction_results = self._extract_fx()
-            elif asset_class == AssetClass.STIR_FUTURES:
-                extraction_results = self._extract_stir_futures()
-            elif asset_class == AssetClass.OIS:
-                extraction_results = self._extract_ois()
-            elif asset_class == AssetClass.GOVT_YIELD:
-                extraction_results = self._extract_treasury_yields()
-            elif asset_class == AssetClass.FRA:
-                extraction_results = self._extract_fras()
-            else:
-                # Generic extraction
-                extraction_results = self._extract_generic()
-
-            result.results = extraction_results
-            result.total_rows = sum(r.rows_fetched for r in extraction_results)
+            extractors = {
+                AssetClass.BOND_FUTURES: self._extract_futures,
+                AssetClass.INDEX_FUTURES: self._extract_futures,
+                AssetClass.FX_FUTURES: self._extract_futures,
+                AssetClass.COMMODITY_FUTURES: self._extract_futures,
+                AssetClass.FX_SPOT: self._extract_fx,
+                AssetClass.STIR_FUTURES: self._extract_stir_futures,
+                AssetClass.OIS: self._extract_ois,
+                AssetClass.GOVT_YIELD: self._extract_treasury_yields,
+                AssetClass.FRA: self._extract_fras,
+            }
+            result.results = extractors.get(asset_class, self._extract_generic)()
+            result.total_rows = sum(r.rows_fetched for r in result.results)
 
             if self.config.export_parquet:
                 for extraction in result.results:
@@ -200,7 +210,7 @@ class TimeSeriesExtractionPipeline:
         if not symbols:
             return AssetClass.BOND_FUTURES
 
-        sample = symbols[0].upper()
+        sample = symbols[0].upper().removesuffix("=")
 
         # Check for OIS pattern
         if "OIS" in sample:
@@ -210,7 +220,9 @@ class TimeSeriesExtractionPipeline:
         if len(sample) == 6 and sample.isalpha():
             return AssetClass.FX_SPOT
 
-        if parse_ff_continuous_rank(sample) is not None:
+        if parse_ff_continuous_rank(sample) is not None or sample.startswith(
+            ("FF_CONTINUOUS", "FFC")
+        ):
             return AssetClass.STIR_FUTURES
 
         # Check for FRA pattern (contains X)
@@ -218,7 +230,7 @@ class TimeSeriesExtractionPipeline:
             return AssetClass.FRA
 
         # Check for Treasury yield pattern
-        if sample.endswith("T") or "YT" in sample:
+        if GOVT_YIELD_SYMBOL_PATTERN.fullmatch(sample):
             return AssetClass.GOVT_YIELD
 
         # Default to futures
@@ -229,75 +241,64 @@ class TimeSeriesExtractionPipeline:
         results: list[ExtractionResult] = []
 
         client = get_client()
+        fetch = {
+            Granularity.DAILY: fetch_fed_funds_daily,
+            Granularity.HOURLY: fetch_fed_funds_hourly,
+        }.get(self.config.granularity)
+        start, end = self.config.start_date, self.config.end_date
+        symbols = [
+            (symbol, parse_ff_continuous_rank(symbol)) for symbol in self.config.symbols
+        ]
+        ranks = list(dict.fromkeys(rank for _, rank in symbols if rank is not None))
+        strip = {}
+        if fetch is not None and len(ranks) > 1:
+            try:
+                strip = _fetch_ff_batch(
+                    client,
+                    ranks,
+                    start,
+                    end,
+                    self.config.granularity.value,
+                    fetch_fed_funds_strip,
+                )
+            except Exception as exc:
+                logger.warning("Retrying Fed Funds ranks individually: %s", exc)
 
-        for symbol in self.config.symbols:
-            rank = parse_ff_continuous_rank(symbol)
+        for symbol, rank in symbols:
             if rank is None:
+                results.append(_failure(symbol, "Unsupported STIR symbol or rank"))
+                continue
+            canonical = get_ff_continuous_symbol(rank)
+            if fetch is None:
                 results.append(
-                    ExtractionResult(
-                        symbol=symbol,
-                        rows_fetched=0,
-                        start_date=None,
-                        end_date=None,
-                        success=False,
-                        error=(
-                            "Unsupported STIR symbol "
-                            "(currently only FF_CONTINUOUS / FF_CONTINUOUS_<rank>)"
-                        ),
+                    _failure(
+                        canonical, "Fed Funds supports only daily/hourly extraction"
                     )
                 )
                 continue
-
-            canonical_symbol = get_ff_continuous_symbol(rank)
-            ric = f"FFc{rank}"
-            instrument_name = (
-                "30-Day Fed Funds Continuous"
-                if rank == 1
-                else f"30-Day Fed Funds Continuous Rank {rank}"
-            )
-
-            if self.config.granularity.value == "daily":
-                df = fetch_fed_funds_daily(
-                    client,
-                    self.config.start_date,
-                    self.config.end_date,
-                    rank=rank,
-                )
-            elif self.config.granularity.value == "hourly":
-                df = fetch_fed_funds_hourly(
-                    client,
-                    self.config.start_date,
-                    self.config.end_date,
-                    rank=rank,
-                )
-            else:
-                results.append(
-                    ExtractionResult(
-                        symbol=canonical_symbol,
-                        rows_fetched=0,
-                        start_date=None,
-                        end_date=None,
-                        success=False,
-                        error=(
-                            f"{canonical_symbol} currently supports only "
-                            "daily/hourly extraction"
-                        ),
-                    )
-                )
+            try:
+                df = strip.get(f"FFc{rank}")
+                if isinstance(df, Exception):
+                    raise df
+                if df is None or df.empty:
+                    df = fetch(client, start, end, rank=rank)
+                df = _clamp_frame(df, start, end)
+            except Exception as exc:
+                results.append(_failure(canonical, str(exc)))
                 continue
-
-            result = self._store_timeseries(
-                symbol=canonical_symbol,
-                df=df,
-                asset_class=AssetClass.STIR_FUTURES,
-                ric=ric,
-                name=instrument_name,
-                underlying="FF",
-                exchange="CME",
-                continuous_type="continuous",
+            name = "30-Day Fed Funds Continuous"
+            results.append(
+                self._store_timeseries(
+                    symbol=canonical,
+                    df=df,
+                    asset_class=AssetClass.STIR_FUTURES,
+                    ric=f"FFc{rank}",
+                    name=name if rank == 1 else f"{name} Rank {rank}",
+                    underlying="FF",
+                    exchange="CME",
+                    continuous_type="continuous",
+                )
             )
-            results.append(result)
-
         return results
 
     def _extract_futures(self) -> list[ExtractionResult]:
@@ -313,6 +314,8 @@ class TimeSeriesExtractionPipeline:
                             "expiry/first-notice/fixed-day rolling requires verified "
                             "exchange expiry metadata, not the end of a fetch window."
                         )
+                    if self.config.granularity != Granularity.DAILY:
+                        raise ValueError("Custom volume rolling requires daily data")
                     contracts = get_bond_contract_chain(
                         symbol, self.config.start_date, self.config.end_date
                     )
@@ -335,31 +338,35 @@ class TimeSeriesExtractionPipeline:
                         )
                     result = self._build_and_store_continuous(symbol, data)
                 except Exception as exc:
-                    result = ExtractionResult(
-                        symbol=symbol,
-                        rows_fetched=0,
-                        start_date=None,
-                        end_date=None,
-                        success=False,
-                        error=str(exc),
-                    )
+                    result = _failure(symbol, str(exc))
                 results.append(result)
         else:
+            registry = get_registry()
+            # Pass direct RICs for aliases outside fetch_futures' exchange map.
+            requests = {
+                symbol: registry.provider_ric(symbol)
+                if symbol == "HSI_FUT" or symbol in STIR_CME_TO_LSEG
+                else symbol
+                for symbol in self.config.symbols
+            }
             with timer("Fetching futures data", self.verbose):
                 data = fetch_futures(
-                    self.config.symbols,
+                    list(requests.values()),
                     self.config.start_date,
                     self.config.end_date,
                     self.config.granularity,
                     continuous=True,
                 )
             for symbol in self.config.symbols:
+                request = requests[symbol]
+                ric = resolve_ric(request, AssetClass.BOND_FUTURES)
+                asset = registry.get_asset_class(f"{futures_root(ric)}c1")
                 results.append(
                     self._store_timeseries(
-                        symbol=symbol,
-                        df=data.get(symbol, pd.DataFrame()),
-                        asset_class=AssetClass.BOND_FUTURES,
-                        ric=resolve_ric(symbol, AssetClass.BOND_FUTURES),
+                        symbol="HSI_FUT" if symbol == "HSI" else symbol,
+                        df=data.get(request, pd.DataFrame()),
+                        asset_class=asset or AssetClass.BOND_FUTURES,
+                        ric=ric,
                     )
                 )
 
@@ -378,6 +385,11 @@ class TimeSeriesExtractionPipeline:
                     roll_days_before=self.config.roll_days_before,
                 )
 
+            writable = FieldMapper.writable_frame(continuous_df, DataShape.OHLCV)
+            if writable.empty or len(writable) != len(continuous_df):
+                raise ValueError(
+                    "Continuous history contains missing prices or duplicate timestamps"
+                )
             # A nonempty chain alone does not prove the stitched output covers
             # its observations. Missing crossovers can silently truncate a tail.
             observed_dates = {
@@ -386,68 +398,56 @@ class TimeSeriesExtractionPipeline:
                 for day in pd.to_datetime(df.index).date
                 if self.config.start_date <= day <= self.config.end_date
             }
-            output_dates = set(pd.to_datetime(continuous_df.index).date)
+            output_dates = set(pd.DatetimeIndex(writable.index).date)
             if observed_dates - output_dates:
                 raise ValueError(
                     "Continuous history drops observed dates; incomplete roll coverage"
                 )
 
-            if self.config.granularity == Granularity.DAILY and (
-                symbol.upper() in TREASURY_FUTURES_MAPPING
-                or symbol in {f"{root}c1" for root in TREASURY_FUTURES_MAPPING.values()}
-            ):
-                import exchange_calendars as xcals
-
-                sessions = xcals.get_calendar("CME").sessions_in_range(
-                    self.config.start_date, self.config.end_date
-                )
-                expected_dates = {
-                    day for day in sessions.date if day < datetime.now(UTC).date()
-                }
-                if expected_dates - output_dates:
+            ric = resolve_ric(symbol, AssetClass.BOND_FUTURES)
+            underlying = futures_root(ric)
+            if underlying in TREASURY_FUTURES_MAPPING.values():
+                exchange = "CME"
+                if self._closed_sessions is None:
+                    sessions = sessions_in_range(
+                        "CME", self.config.start_date, self.config.end_date
+                    )
+                    today = datetime.now(UTC).date()
+                    self._closed_sessions = {
+                        day for day in sessions.date if day < today
+                    }
+                if self._closed_sessions - output_dates:
                     raise ValueError(
                         "Continuous history is missing closed CME sessions"
                     )
+            elif underlying in EUROPEAN_FUTURES_MAPPING.values():
+                exchange = "ICE" if underlying == "FLG" else "EUREX"
+            elif underlying == "JGB":
+                exchange = "OSE"
+            else:
+                raise ValueError(f"Unknown bond futures exchange for {underlying}")
 
-            # Store to database
-            result = self._store_timeseries(
-                symbol=symbol,
-                df=continuous_df,
+            # Storage keys by symbol. Isolate custom series from vendor history
+            # and from each other, including aliases such as ZN and TYc1.
+            method = self.config.roll_method.value.upper()
+            adjustment = self.config.continuous_type.value
+            # Derived series have no vendor RIC. Use the same synthetic key
+            # for both lookup columns so resolving TYc1 cannot return a custom series.
+            base = underlying if ric == f"{underlying}c1" else ric
+            series = f"{base}_{method}_{adjustment.upper()}"
+            return self._store_timeseries(
+                symbol=series,
+                df=writable,
                 asset_class=AssetClass.BOND_FUTURES,
-                ric=resolve_ric(symbol, AssetClass.BOND_FUTURES),
-                continuous_type=self.config.continuous_type.value,
+                ric=series,
+                underlying=underlying,
+                exchange=exchange,
+                continuous_type=adjustment,
+                roll_events=roll_events,
             )
-
-            if not result.success:
-                return result
-
-            # Store roll events
-            with get_connection() as conn:
-                for event in roll_events:
-                    save_roll_event(
-                        conn,
-                        symbol,
-                        event.roll_date,
-                        event.from_contract,
-                        event.to_contract,
-                        event.from_price,
-                        event.to_price,
-                        event.roll_method,
-                    )
-
-            result.roll_events = len(roll_events)
-            return result
-
-        except Exception as e:
-            logger.error(f"Failed to build continuous for {symbol}: {e}")
-            return ExtractionResult(
-                symbol=symbol,
-                rows_fetched=0,
-                start_date=None,
-                end_date=None,
-                success=False,
-                error=str(e),
-            )
+        except Exception as exc:
+            logger.error("Failed to build continuous for %s: %s", symbol, exc)
+            return _failure(symbol, str(exc))
 
     def _extract_fx(self) -> list[ExtractionResult]:
         """Extract FX data."""
@@ -476,40 +476,51 @@ class TimeSeriesExtractionPipeline:
         return results
 
     def _extract_ois(self) -> list[ExtractionResult]:
-        """Extract OIS curve data."""
-        results: list[ExtractionResult] = []
+        return self._extract_usd_rates(AssetClass.OIS)
 
-        # Parse symbols as tenors (e.g., ['1M', '3M', '1Y'])
-        tenors = self.config.symbols
+    def _extract_fras(self) -> list[ExtractionResult]:
+        return self._extract_usd_rates(AssetClass.FRA)
 
-        with timer("Fetching OIS data", self.verbose):
-            data = fetch_ois(
-                "USD",  # TODO: Make configurable
-                tenors,
-                self.config.start_date,
-                self.config.end_date,
+    def _extract_usd_rates(self, asset_class: AssetClass) -> list[ExtractionResult]:
+        if self.config.granularity != Granularity.DAILY:
+            return self._daily_only_failures()
+        is_ois = asset_class == AssetClass.OIS
+        suffix = "OIS" if is_ois else "F"
+        fetch = fetch_ois if is_ois else fetch_fras
+        get_ric = get_ois_ric if is_ois else get_fra_ric
+        tenors = [
+            symbol.upper().removesuffix("=").removeprefix("USD").removesuffix(suffix)
+            for symbol in self.config.symbols
+        ]
+        data = fetch("USD", tenors, self.config.start_date, self.config.end_date)
+        results = []
+        for tenor in tenors:
+            ric = get_ric("USD", tenor)
+            results.append(
+                self._store_timeseries(
+                    symbol=ric.removesuffix("="),
+                    df=data.get(tenor, pd.DataFrame()),
+                    asset_class=asset_class,
+                    ric=ric,
+                    currency="USD",
+                    tenor=tenor,
+                    reference_rate="SOFR" if is_ois else None,
+                )
             )
-
-        for tenor in self.config.symbols:
-            df = data.get(tenor, pd.DataFrame())
-            symbol = f"USD{tenor}OIS"
-            result = self._store_timeseries(
-                symbol=symbol,
-                df=df,
-                asset_class=AssetClass.OIS,
-                ric=f"{symbol}=",
-                currency="USD",
-                tenor=tenor,
-                reference_rate="SOFR",
-            )
-            results.append(result)
-
         return results
+
+    def _daily_only_failures(self) -> list[ExtractionResult]:
+        return [
+            _failure(symbol, "Only daily data is supported for this asset class")
+            for symbol in self.config.symbols
+        ]
 
     def _extract_treasury_yields(self) -> list[ExtractionResult]:
         """Extract government yield curves, defaulting bare tenors to US Treasuries."""
         results: list[ExtractionResult] = []
 
+        if self.config.granularity != Granularity.DAILY:
+            return self._daily_only_failures()
         with timer("Fetching Treasury yield data", self.verbose):
             data = fetch_govt_yields(
                 self.config.symbols,
@@ -532,51 +543,11 @@ class TimeSeriesExtractionPipeline:
 
         return results
 
-    def _extract_fras(self) -> list[ExtractionResult]:
-        """Extract FRA data."""
-        results: list[ExtractionResult] = []
-
-        # Parse symbols as tenors (e.g., ['1X4', '3X6'])
-        tenors = self.config.symbols
-
-        with timer("Fetching FRA data", self.verbose):
-            data = fetch_fras(
-                "USD",  # TODO: Make configurable
-                tenors,
-                self.config.start_date,
-                self.config.end_date,
-            )
-
-        for tenor in self.config.symbols:
-            df = data.get(tenor, pd.DataFrame())
-            symbol = f"USD{tenor}F"
-            result = self._store_timeseries(
-                symbol=symbol,
-                df=df,
-                asset_class=AssetClass.FRA,
-                ric=f"{symbol}=",
-                currency="USD",
-                tenor=tenor,
-            )
-            results.append(result)
-
-        return results
-
     def _extract_generic(self) -> list[ExtractionResult]:
-        """Generic extraction for other asset classes."""
-        results: list[ExtractionResult] = []
-
-        for symbol in self.config.symbols:
-            ric = resolve_ric(symbol, self.config.asset_class)
-            result = self._store_timeseries(
-                symbol=symbol,
-                df=pd.DataFrame(),  # TODO: Implement generic fetch
-                asset_class=self.config.asset_class or AssetClass.BOND_FUTURES,
-                ric=ric,
-            )
-            results.append(result)
-
-        return results
+        return [
+            _failure(symbol, f"Unsupported asset class: {self.config.asset_class}")
+            for symbol in self.config.symbols
+        ]
 
     def _store_timeseries(
         self,
@@ -584,18 +555,12 @@ class TimeSeriesExtractionPipeline:
         df: pd.DataFrame,
         asset_class: AssetClass,
         ric: str,
+        roll_events: list[RollEvent] | None = None,
         **kwargs,
     ) -> ExtractionResult:
         """Store time series data to database."""
         if df.empty:
-            return ExtractionResult(
-                symbol=symbol,
-                rows_fetched=0,
-                start_date=None,
-                end_date=None,
-                success=False,
-                error="No data returned",
-            )
+            return _failure(symbol, "No data returned")
 
         try:
             with get_connection() as conn:
@@ -617,6 +582,15 @@ class TimeSeriesExtractionPipeline:
                     df,
                     self.config.granularity,
                 )
+
+                if not rows or rows != len(df):
+                    raise ValueError(
+                        f"Incomplete save for {symbol}: wrote {rows} of {len(df)} rows"
+                    )
+                if roll_events and save_roll_events(conn, symbol, roll_events) != len(
+                    roll_events
+                ):
+                    raise ValueError(f"Incomplete roll event save for {symbol}")
 
                 # Log extraction
                 log_extraction(
@@ -646,18 +620,12 @@ class TimeSeriesExtractionPipeline:
                 start_date=start_date,
                 end_date=end_date,
                 success=True,
+                roll_events=len(roll_events or []),
             )
 
         except Exception as e:
             logger.error(f"Failed to store {symbol}: {e}")
-            return ExtractionResult(
-                symbol=symbol,
-                rows_fetched=0,
-                start_date=None,
-                end_date=None,
-                success=False,
-                error=str(e),
-            )
+            return _failure(symbol, str(e))
 
     def _print_config(self) -> None:
         """Print extraction configuration."""

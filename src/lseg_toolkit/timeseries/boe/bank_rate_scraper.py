@@ -11,17 +11,15 @@ from __future__ import annotations
 import re
 from datetime import date
 
-import httpx
+from lseg_toolkit.timeseries._meetings.calendar import MONTH_ABBR, MONTHS, fetch_html
+from lseg_toolkit.timeseries._meetings.history import (
+    derive_decision_dates as derive_decision_dates,
+)
 
 BOE_IADB_URL = (
     "https://www.bankofengland.co.uk/boeapps/database/_iadb-fromshowcolumns.asp"
 )
 BOE_BANK_RATE_SERIES = "IUDBEDR"
-
-_BROWSER_UA = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-)
 
 # Rows look like:
 #   <td ...>23 Apr 26</td><td align="right">\n\t\t\t\t\t3.75\n\t\t\t\t</td>
@@ -33,47 +31,18 @@ _ROW_RE = re.compile(
     re.IGNORECASE,
 )
 
-_MONTHS = {
-    "jan": 1,
-    "feb": 2,
-    "mar": 3,
-    "apr": 4,
-    "may": 5,
-    "jun": 6,
-    "jul": 7,
-    "aug": 8,
-    "sep": 9,
-    "oct": 10,
-    "nov": 11,
-    "dec": 12,
-}
-
 
 def _build_iadb_params(start: date, end: date) -> dict[str, str]:
-    months = [
-        "Jan",
-        "Feb",
-        "Mar",
-        "Apr",
-        "May",
-        "Jun",
-        "Jul",
-        "Aug",
-        "Sep",
-        "Oct",
-        "Nov",
-        "Dec",
-    ]
     return {
         "Travel": "NIxAZxSUx",
         "FromSeries": "1",
         "ToSeries": "50",
         "DAT": "RNG",
         "FD": str(start.day),
-        "FM": months[start.month - 1],
+        "FM": MONTH_ABBR[start.month - 1],
         "FY": str(start.year),
         "TD": str(end.day),
-        "TM": months[end.month - 1],
+        "TM": MONTH_ABBR[end.month - 1],
         "TY": str(end.year),
         "FNY": "Y",
         "CSVF": "TN",
@@ -97,15 +66,9 @@ def fetch_boe_bank_rate_html(
         start_date = date(1995, 1, 1)
     if end_date is None:
         end_date = date(date.today().year + 5, 12, 31)
-    response = httpx.get(
-        url,
-        params=_build_iadb_params(start_date, end_date),
-        timeout=60.0,
-        follow_redirects=True,
-        headers={"User-Agent": _BROWSER_UA},
+    return fetch_html(
+        url, params=_build_iadb_params(start_date, end_date), timeout=60.0
     )
-    response.raise_for_status()
-    return response.text
 
 
 def parse_boe_bank_rate_html(html: str) -> dict[date, float]:
@@ -115,7 +78,7 @@ def parse_boe_bank_rate_html(html: str) -> dict[date, float]:
         year = int(match.group("year"))
         if year < 100:  # 2-digit year — BoE uses YY format
             year += 2000 if year < 70 else 1900
-        d = date(year, _MONTHS[match.group("month").lower()], int(match.group("day")))
+        d = date(year, MONTHS[match.group("month").lower()], int(match.group("day")))
         history[d] = float(match.group("rate"))
     return history
 
@@ -126,14 +89,3 @@ def fetch_boe_bank_rate_history(
 ) -> dict[date, float]:
     """Return the full Bank Rate history from BoE's Interactive Database."""
     return parse_boe_bank_rate_html(fetch_boe_bank_rate_html(start_date, end_date))
-
-
-def derive_decision_dates(rate_history: dict[date, float]) -> list[date]:
-    """Return the dates on which the Bank Rate changed (decision days)."""
-    dates: list[date] = []
-    prev: float | None = None
-    for d in sorted(rate_history):
-        if prev is None or rate_history[d] != prev:
-            dates.append(d)
-            prev = rate_history[d]
-    return dates

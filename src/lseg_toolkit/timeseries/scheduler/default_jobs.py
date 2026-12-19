@@ -6,7 +6,7 @@ Provides convenience helpers for creating standard job sets in the scheduler DB.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from lseg_toolkit.timeseries.scheduler.state import create_job, get_job_by_name
 
@@ -56,27 +56,21 @@ def ensure_ff_strip_jobs(conn) -> dict[str, str]:
     Returns:
         Mapping of job name to action: ``created`` or ``exists``.
     """
+    return _ensure_jobs(conn, FF_STRIP_JOB_SPECS)
+
+
+def _ensure_jobs(
+    conn, specs: list[DefaultJobSpec], *, skip_eur_ois: bool = False
+) -> dict[str, str]:
     results: dict[str, str] = {}
-
-    for spec in FF_STRIP_JOB_SPECS:
-        existing = get_job_by_name(conn, spec.name)
-        if existing:
+    for spec in specs:
+        if skip_eur_ois and spec.name == "ois_eur_daily":
+            results[spec.name] = "skipped"
+        elif get_job_by_name(conn, spec.name):
             results[spec.name] = "exists"
-            continue
-
-        create_job(
-            conn,
-            name=spec.name,
-            instrument_group=spec.instrument_group,
-            granularity=spec.granularity,
-            schedule_cron=spec.schedule_cron,
-            description=spec.description,
-            priority=spec.priority,
-            lookback_days=spec.lookback_days,
-            max_chunk_days=spec.max_chunk_days,
-        )
-        results[spec.name] = "created"
-
+        else:
+            create_job(conn, **asdict(spec))
+            results[spec.name] = "created"
     return results
 
 
@@ -113,7 +107,7 @@ RATE_DECISION_JOB_SPECS: list[DefaultJobSpec] = [
     ),
     DefaultJobSpec(
         name="ois_g7_daily",
-        instrument_group="ois_g7",
+        instrument_group="ois_g7_other",
         granularity="daily",
         schedule_cron="0 22 * * mon-fri",
         description="Daily G7 OIS (covers CAD, JPY, CHF, AUD, NZD)",
@@ -170,24 +164,4 @@ def ensure_rate_decision_jobs(
     if skip_eur_ois is None:
         skip_eur_ois = _eur_ois_unwired()
 
-    results: dict[str, str] = {}
-    for spec in RATE_DECISION_JOB_SPECS:
-        if spec.name == "ois_eur_daily" and skip_eur_ois:
-            results[spec.name] = "skipped"
-            continue
-        if get_job_by_name(conn, spec.name):
-            results[spec.name] = "exists"
-            continue
-        create_job(
-            conn,
-            name=spec.name,
-            instrument_group=spec.instrument_group,
-            granularity=spec.granularity,
-            schedule_cron=spec.schedule_cron,
-            description=spec.description,
-            priority=spec.priority,
-            lookback_days=spec.lookback_days,
-            max_chunk_days=spec.max_chunk_days,
-        )
-        results[spec.name] = "created"
-    return results
+    return _ensure_jobs(conn, RATE_DECISION_JOB_SPECS, skip_eur_ois=skip_eur_ois)

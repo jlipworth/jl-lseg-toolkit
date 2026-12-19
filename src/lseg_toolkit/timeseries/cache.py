@@ -21,27 +21,40 @@ Example:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
+from itertools import batched
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from lseg_toolkit.exceptions import DataRetrievalError
+from lseg_toolkit.exceptions import DataRetrievalError, InstrumentNotFoundError
 from lseg_toolkit.timeseries import storage
+from lseg_toolkit.timeseries._registry import InstrumentRegistry as InstrumentRegistry
+from lseg_toolkit.timeseries.calendars import sessions_in_range
 from lseg_toolkit.timeseries.client import LSEGDataClient, get_client
-from lseg_toolkit.timeseries.constants import (
-    ALL_FUTURES_MAPPING,
+
+# Preserve the original cache module's constants for callers importing them here.
+from lseg_toolkit.timeseries.constants import (  # noqa: F401
+    ASIAN_BOND_FUTURES_MAPPING,
     BENCHMARK_FIXINGS,
+    COMMODITY_FUTURES_MAPPING,
+    EQUITY_INDEX_RICS,
     EUR_FRA_TENORS,
     EUR_IRS_TENORS,
+    EUR_OIS_TENORS,
     EURIBOR_RICS,
+    EUROPEAN_FUTURES_MAPPING,
     FRA_CURRENCIES,
     FRA_TENORS,
+    FX_FUTURES_MAPPING,
     FX_SPOT_RICS,
     G7_IRS_CURRENCIES,
     G7_IRS_TENORS,
@@ -50,7 +63,10 @@ from lseg_toolkit.timeseries.constants import (
     GBP_FRA_TENORS,
     GBP_IRS_TENORS,
     GBP_OIS_TENORS,
+    INDEX_FUTURES_MAPPING,
+    SOFR_FIXING_RICS,
     SOVEREIGN_YIELD_RICS,
+    STIR_CME_TO_LSEG,
     STIR_FUTURES_RICS,
     TREASURY_FUTURES_MAPPING,
     USD_DEPOSIT_TENORS,
@@ -58,19 +74,39 @@ from lseg_toolkit.timeseries.constants import (
     USD_IRS_TENORS,
     USD_OIS_TENORS,
     USD_REPO_RICS,
+    VOLATILITY_INDEX_RICS,
+    get_eur_ois_ric,
 )
-from lseg_toolkit.timeseries.enums import AssetClass, Granularity
+from lseg_toolkit.timeseries.enums import AssetClass, DataShape, Granularity
+from lseg_toolkit.timeseries.fed_funds import (
+    fetch_fed_funds_daily,
+    fetch_fed_funds_hourly,
+    fetch_fed_funds_strip,
+    parse_ff_continuous_rank,
+)
+from lseg_toolkit.timeseries.fetch import (
+    _call_get_history,
+    _clamp_frame,
+    _lseg_history_bounds,
+    _split_multi_ric_response,
+)
 from lseg_toolkit.timeseries.storage import (
+    FieldMapper,
     get_data_shape,
+    get_instrument,
     get_instrument_id,
     load_timeseries,
-    save_instrument,
+    load_timestamps,
     save_timeseries,
+)
+from lseg_toolkit.timeseries.storage import (
+    save_instrument as save_instrument,
 )
 from lseg_toolkit.timeseries.storage.fetch_coverage import (
     load_fetch_coverage,
     save_fetch_coverage,
 )
+from lseg_toolkit.timeseries.storage.types import SHAPES
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -80,26 +116,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# =============================================================================
-# Exceptions
-# =============================================================================
-
-
-class InstrumentNotFoundError(Exception):
-    """Raised when a RIC is not in the known instrument set."""
-
-    pass
-
-
 class CacheError(Exception):
     """Base exception for cache operations."""
-
-    pass
-
-
-# =============================================================================
-# Result Types
-# =============================================================================
 
 
 class FetchStatus(StrEnum):
@@ -127,8 +145,26 @@ class FetchResult:
 
     @property
     def total_rows(self) -> int:
-        """Total rows retrieved (cache + fetched)."""
-        return self.rows_from_cache + self.rows_fetched
+        """Number of distinct observations returned to the caller."""
+        return len(self.data) if self.data is not None else 0
+
+    def unwrap(self) -> pd.DataFrame:
+        """Raise the appropriate public exception for failed single requests."""
+        if self.status == FetchStatus.NOT_FOUND:
+            raise InstrumentNotFoundError(
+                self.error or f"Unknown instrument: {self.ric}"
+            )
+        if not self.success:
+            raise DataRetrievalError(self.error or f"Failed to fetch {self.ric}")
+        return self.data if self.data is not None else pd.DataFrame()
+
+    def batch_frame(self) -> pd.DataFrame:
+        """Keep a failed symbol in a batch without discarding other results."""
+        try:
+            return self.unwrap()
+        except (InstrumentNotFoundError, DataRetrievalError) as exc:
+            logger.warning("Failed to fetch %s: %s", self.ric, exc)
+            return pd.DataFrame()
 
     @property
     def success(self) -> bool:
@@ -143,11 +179,6 @@ class FetchResult:
                 FetchStatus.PARTIAL,
             )
         )
-
-
-# =============================================================================
-# Configuration
-# =============================================================================
 
 
 @dataclass
@@ -166,256 +197,6 @@ class CacheConfig:
     ) = None
 
 
-# =============================================================================
-# Instrument Registry
-# =============================================================================
-
-
-class InstrumentRegistry:
-    """
-    Registry for validating instruments against known set.
-
-    Validates RICs against all known instruments from constants.py:
-    - Futures (ALL_FUTURES_MAPPING)
-    - FX Spot (FX_SPOT_RICS)
-    - OIS tenors
-    - IRS tenors
-    - FRA tenors
-    - Government yields
-    - Fixings
-    """
-
-    def __init__(self) -> None:
-        self._known_instruments: set[str] | None = None
-        self._ric_to_asset_class: dict[str, AssetClass] = {}
-        self._ric_patterns: list[tuple[re.Pattern, AssetClass]] = []
-        self._build_registry()
-
-    def _build_registry(self) -> None:
-        """Build the set of known instruments from constants."""
-        known: set[str] = set()
-
-        # --- Futures (continuous contracts) ---
-        for cme_symbol, lseg_root in ALL_FUTURES_MAPPING.items():
-            # Add continuous contract symbols
-            for suffix in ["c1", "c2", "c3"]:
-                ric = f"{lseg_root}{suffix}"
-                known.add(ric)
-                known.add(cme_symbol)  # Allow CME symbol too
-                # Determine asset class from the mapping source
-                if cme_symbol in ("ZT", "Z3N", "ZF", "ZN", "TN", "TWE", "ZB", "UB"):
-                    self._ric_to_asset_class[ric] = AssetClass.BOND_FUTURES
-                    self._ric_to_asset_class[cme_symbol] = AssetClass.BOND_FUTURES
-                elif cme_symbol in ("ES", "NQ", "RTY", "YM", "FESX", "FDAX"):
-                    self._ric_to_asset_class[ric] = AssetClass.INDEX_FUTURES
-                    self._ric_to_asset_class[cme_symbol] = AssetClass.INDEX_FUTURES
-                elif cme_symbol in ("6E", "6B", "6J", "6A", "6C", "6S"):
-                    self._ric_to_asset_class[ric] = AssetClass.FX_FUTURES
-                    self._ric_to_asset_class[cme_symbol] = AssetClass.FX_FUTURES
-                elif cme_symbol in ("CL", "NG", "GC", "SI", "HG", "ZC", "ZW", "ZS"):
-                    self._ric_to_asset_class[ric] = AssetClass.COMMODITY
-                    self._ric_to_asset_class[cme_symbol] = AssetClass.COMMODITY
-
-        # --- FX Spot ---
-        for symbol, ric in FX_SPOT_RICS.items():
-            known.add(ric)
-            known.add(symbol)
-            self._ric_to_asset_class[ric] = AssetClass.FX_SPOT
-            self._ric_to_asset_class[symbol] = AssetClass.FX_SPOT
-
-        # --- OIS Tenors (all G7 currencies) ---
-        for ccy in G7_OIS_CURRENCIES:
-            for tenor in G7_OIS_TENORS:
-                ric = f"{ccy}{tenor}OIS="
-                known.add(ric)
-                self._ric_to_asset_class[ric] = AssetClass.OIS
-        # USD OIS extended tenors
-        for tenor in USD_OIS_TENORS:
-            ric = f"USD{tenor}OIS="
-            known.add(ric)
-            self._ric_to_asset_class[ric] = AssetClass.OIS
-        # GBP OIS extended tenors
-        for tenor in GBP_OIS_TENORS:
-            ric = f"GBP{tenor}OIS="
-            known.add(ric)
-            self._ric_to_asset_class[ric] = AssetClass.OIS
-
-        # --- IRS Tenors ---
-        # EUR IRS
-        for tenor in EUR_IRS_TENORS:
-            ric = f"EURIRS{tenor}="
-            known.add(ric)
-            self._ric_to_asset_class[ric] = AssetClass.IRS
-        # USD IRS
-        for tenor in USD_IRS_TENORS:
-            ric = f"USDIRS{tenor}="
-            known.add(ric)
-            self._ric_to_asset_class[ric] = AssetClass.IRS
-        # GBP IRS (GBPSB6L pattern)
-        for tenor in GBP_IRS_TENORS:
-            ric = f"GBPSB6L{tenor}="
-            known.add(ric)
-            self._ric_to_asset_class[ric] = AssetClass.IRS
-        # G7 IRS generic pattern
-        for ccy in G7_IRS_CURRENCIES:
-            for tenor in G7_IRS_TENORS:
-                if ccy != "GBP":  # GBP uses different pattern
-                    ric = f"{ccy}IRS{tenor}="
-                    known.add(ric)
-                    self._ric_to_asset_class[ric] = AssetClass.IRS
-
-        # --- FRA Tenors ---
-        for ccy in FRA_CURRENCIES:
-            tenors = FRA_TENORS
-            if ccy == "USD":
-                tenors = USD_FRA_TENORS
-            elif ccy == "EUR":
-                tenors = EUR_FRA_TENORS
-            elif ccy == "GBP":
-                tenors = GBP_FRA_TENORS
-            for tenor in tenors:
-                ric = f"{ccy}{tenor}F="
-                known.add(ric)
-                self._ric_to_asset_class[ric] = AssetClass.FRA
-
-        # --- Deposits ---
-        for tenor in USD_DEPOSIT_TENORS:
-            ric = f"USD{tenor}D="
-            known.add(ric)
-            self._ric_to_asset_class[ric] = AssetClass.DEPOSIT
-
-        # --- Repos ---
-        for _tenor, ric in USD_REPO_RICS.items():
-            known.add(ric)
-            self._ric_to_asset_class[ric] = AssetClass.REPO
-
-        # --- Government Yields ---
-        for country, tenor_rics in SOVEREIGN_YIELD_RICS.items():
-            for _tenor, ric in tenor_rics.items():
-                known.add(ric)
-                self._ric_to_asset_class[ric] = AssetClass.GOVT_YIELD
-                # Also add =RRPS variant for US
-                if country == "US":
-                    rrps_ric = ric.replace("=RR", "=RRPS")
-                    known.add(rrps_ric)
-                    self._ric_to_asset_class[rrps_ric] = AssetClass.GOVT_YIELD
-
-        # --- Fixings (SOFR, ESTR, etc.) ---
-        for _name, ric in BENCHMARK_FIXINGS.items():
-            known.add(ric)
-            self._ric_to_asset_class[ric] = AssetClass.FIXING
-        for _tenor, ric in EURIBOR_RICS.items():
-            known.add(ric)
-            self._ric_to_asset_class[ric] = AssetClass.FIXING
-
-        # --- STIR Futures ---
-        for _name, ric in STIR_FUTURES_RICS.items():
-            if not ric.startswith("0#"):  # Skip chain RICs
-                known.add(ric)
-                self._ric_to_asset_class[ric] = AssetClass.STIR_FUTURES
-
-        self._known_instruments = known
-
-        # Build regex patterns for flexible matching
-        self._ric_patterns = [
-            # Futures: {root}c{n} or {root}{month}{year}
-            (re.compile(r"^[A-Z]{1,4}c[1-9]$"), AssetClass.BOND_FUTURES),
-            # OIS: {CCY}{tenor}OIS=
-            (re.compile(r"^[A-Z]{3}[0-9]+[YM]OIS=$"), AssetClass.OIS),
-            # IRS: {CCY}IRS{tenor}= or GBPSB6L{tenor}=
-            (re.compile(r"^[A-Z]{3}IRS[0-9]+[YM]=$"), AssetClass.IRS),
-            (re.compile(r"^GBPSB6L[0-9]+[YM]=$"), AssetClass.IRS),
-            # FRA: {CCY}{tenor}F=
-            (re.compile(r"^[A-Z]{3}[0-9]+X[0-9]+F=$"), AssetClass.FRA),
-            # Govt Yield: {CC}{tenor}T=RR or =RRPS
-            (re.compile(r"^[A-Z]{2}[0-9]+[YM]T=RR(PS)?$"), AssetClass.GOVT_YIELD),
-            # FX Spot: {CCY}= or {CCYCCY}=
-            (re.compile(r"^[A-Z]{3}=$"), AssetClass.FX_SPOT),
-            (re.compile(r"^[A-Z]{6}=$"), AssetClass.FX_SPOT),
-        ]
-
-    @property
-    def known_instruments(self) -> set[str]:
-        """Set of all known instrument symbols/RICs."""
-        if self._known_instruments is None:
-            self._build_registry()
-        return self._known_instruments  # type: ignore
-
-    def is_valid(self, ric: str) -> bool:
-        """Check if a RIC is in the known instrument set."""
-        # Direct lookup
-        if ric in self.known_instruments:
-            return True
-
-        # Pattern matching for flexible RICs
-        for pattern, _ in self._ric_patterns:
-            if pattern.match(ric):
-                return True
-
-        return False
-
-    def validate(self, ric: str) -> None:
-        """
-        Validate a RIC against the known instrument set.
-
-        Raises:
-            InstrumentNotFoundError: If RIC is not in known set.
-        """
-        if not self.is_valid(ric):
-            raise InstrumentNotFoundError(
-                f"Unknown instrument: {ric}. "
-                f"RIC must be in the known instrument set from constants.py"
-            )
-
-    def get_asset_class(self, ric: str) -> AssetClass | None:
-        """Infer asset class from RIC."""
-        # Direct lookup
-        if ric in self._ric_to_asset_class:
-            return self._ric_to_asset_class[ric]
-
-        # Pattern matching
-        for pattern, asset_class in self._ric_patterns:
-            if pattern.match(ric):
-                return asset_class
-
-        return None
-
-    def register_instrument(
-        self,
-        conn: psycopg.Connection[dict[str, Any]],
-        symbol: str,
-        ric: str | None = None,
-    ) -> int:
-        """
-        Register an instrument in the database.
-
-        Args:
-            conn: Database connection.
-            symbol: Symbol to register.
-            ric: LSEG RIC (defaults to symbol if not provided).
-
-        Returns:
-            Instrument ID.
-
-        Raises:
-            InstrumentNotFoundError: If symbol is not in known set.
-        """
-        self.validate(symbol)
-
-        ric = ric or symbol
-        asset_class = self.get_asset_class(symbol) or AssetClass.EQUITY
-        data_shape = get_data_shape(asset_class)
-
-        return save_instrument(
-            conn=conn,
-            symbol=symbol,
-            name=symbol,
-            asset_class=asset_class,
-            lseg_ric=ric,
-            data_shape=data_shape,
-        )
-
-
 # Module-level singleton registry
 _registry: InstrumentRegistry | None = None
 
@@ -428,9 +209,156 @@ def get_registry() -> InstrumentRegistry:
     return _registry
 
 
-# =============================================================================
-# Gap Detection
-# =============================================================================
+def _single_frame(raw: pd.DataFrame, ric: str, start: date, end: date) -> pd.DataFrame:
+    if isinstance(raw.index, pd.MultiIndex) or "Instrument" in raw:
+        frames = _split_multi_ric_response(raw, {ric: ric})
+        if not raw.empty and ric not in frames:
+            raise DataRetrievalError(f"No usable history for {ric}")
+        raw = frames.get(ric, pd.DataFrame())
+    return _clamp_frame(FieldMapper.single_instrument(raw, ric), start, end)
+
+
+def fetch_single_history(
+    client: LSEGDataClient, ric: str, start: date, end: date, granularity: Granularity
+) -> pd.DataFrame:
+    """Fetch one cache or scheduler chunk with strict provider response handling."""
+    req_start, req_end = _lseg_history_bounds(start, end, granularity)
+    rank = parse_ff_continuous_rank(ric)
+    if rank is None:
+        raw = _call_get_history(
+            client,
+            rics=ric,
+            start=req_start,
+            end=req_end,
+            fields=None,
+            interval=granularity.value,
+            raise_on_none=True,
+        )
+        return _single_frame(raw, ric, start, end)
+
+    fetch = {
+        Granularity.DAILY: fetch_fed_funds_daily,
+        Granularity.HOURLY: fetch_fed_funds_hourly,
+    }.get(granularity)
+    if fetch is None:
+        raise DataRetrievalError(f"{ric} supports only daily/hourly extraction")
+    had_rows = False
+
+    def get_history(**kwargs: Any) -> pd.DataFrame:
+        nonlocal had_rows
+        kwargs["raise_on_none"] = True
+        raw = _call_get_history(client, **kwargs)
+        frame = _single_frame(raw, kwargs["rics"], start, end)
+        had_rows = not frame.empty
+        return frame
+
+    view: Any = SimpleNamespace(get_history=get_history)
+    result = fetch(view, start, end, rank=rank)
+    if had_rows and result.empty:
+        raise DataRetrievalError(f"No usable Fed Funds prices for {ric}")
+    return _clamp_frame(result, start, end)
+
+
+def _fetch_ff_batch(
+    client: LSEGDataClient,
+    ranks: list[int],
+    start: date,
+    end: date,
+    interval: str,
+    fetch_strip: Callable[..., dict[str, pd.DataFrame]],
+) -> dict[str, pd.DataFrame | Exception]:
+    """Keep successful strip members when the strip's own single-RIC retry fails."""
+    errors: dict[str, Exception] = {}
+
+    def get_history(**kwargs: Any) -> pd.DataFrame:
+        kwargs["raise_on_none"] = True
+        try:
+            return _call_get_history(client, **kwargs)
+        except Exception as exc:
+            ric = kwargs["rics"]
+            if not isinstance(ric, str):
+                raise
+            # Let the strip finish normalizing the other ranks, then restore this error.
+            errors[ric] = exc
+            return pd.DataFrame()
+
+    view = SimpleNamespace(get_history=get_history)
+    frames = fetch_strip(view, start, end, ranks=ranks, interval=interval)
+    return {**frames, **errors}
+
+
+def fetch_batch_history(
+    client: LSEGDataClient,
+    rics: list[str],
+    start: date,
+    end: date,
+    granularity: Granularity,
+    *,
+    max_batch_size: int | None = None,
+) -> dict[str, pd.DataFrame | Exception]:
+    """Fetch compatible histories, isolating SDK failures to individual RICs."""
+    if max_batch_size is None:
+        limit = getattr(getattr(client, "config", None), "max_rics_per_request", None)
+        max_batch_size = limit if isinstance(limit, int) else 100
+    req_start, req_end = _lseg_history_bounds(start, end, granularity)
+    regular: list[str] = []
+    funds: dict[str, int] = {}
+    for ric in dict.fromkeys(rics):
+        rank = parse_ff_continuous_rank(ric)
+        if rank is None:
+            regular.append(ric)
+        else:
+            funds[ric] = rank
+
+    results: dict[str, pd.DataFrame | Exception] = {}
+    for group in (regular, list(funds)):
+        for chunk in batched(group, max_batch_size):
+            if len(chunk) == 1:
+                continue
+            try:
+                if chunk[0] in funds:
+                    strip = _fetch_ff_batch(
+                        client,
+                        [funds[ric] for ric in chunk],
+                        start,
+                        end,
+                        granularity.value,
+                        fetch_fed_funds_strip,
+                    )
+                    frames = {ric: strip.get(f"FFc{funds[ric]}") for ric in chunk}
+                else:
+                    raw = _call_get_history(
+                        client,
+                        rics=list(chunk),
+                        start=req_start,
+                        end=req_end,
+                        fields=None,
+                        interval=granularity.value,
+                        raise_on_none=True,
+                    )
+                    frames = dict(
+                        _split_multi_ric_response(raw, {ric: ric for ric in chunk})
+                    )
+                for ric, frame in frames.items():
+                    if isinstance(frame, Exception):
+                        results[ric] = frame
+                    elif frame is not None:
+                        frame = _single_frame(frame, ric, start, end)
+                        if not frame.empty:
+                            results[ric] = frame
+            except Exception as exc:
+                # A single invalid RIC can crash the SDK's whole frame builder.
+                logger.warning("Retrying unresolved histories individually: %s", exc)
+
+    for ric in rics:
+        if ric not in results:
+            try:
+                results[ric] = fetch_single_history(
+                    client, ric, start, end, granularity
+                )
+            except Exception as exc:
+                results[ric] = exc
+    return {ric: results[ric] for ric in rics}
 
 
 @dataclass
@@ -446,12 +374,48 @@ class DateGap:
         return (self.end - self.start).days + 1
 
 
-def _clamp_frame(df: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
-    """Restrict rows to inclusive requested dates without changing their timezone."""
-    if df.empty:
-        return df
-    dates = pd.to_datetime(df.index).date
-    return df.loc[(dates >= start) & (dates <= end)]
+def _schedule(
+    symbol: str, start: date, end: date, granularity: Granularity, exchange: str | None
+) -> pd.DatetimeIndex | None:
+    if granularity != Granularity.DAILY:
+        return None
+    if exchange is None and (
+        symbol in TREASURY_FUTURES_MAPPING
+        or re.sub(r"c\d+$", "", symbol) in TREASURY_FUTURES_MAPPING.values()
+    ):
+        exchange = "CME"
+    return sessions_in_range(exchange, start, end) if exchange else None
+
+
+def _scheduled_gaps(
+    expected_timestamps: pd.DatetimeIndex,
+    actual_index: pd.Index,
+    start_date: date,
+    end_date: date,
+    granularity: Granularity,
+    today: date,
+    refresh_mutable: bool,
+) -> list[DateGap]:
+    expected = pd.DatetimeIndex(pd.to_datetime(expected_timestamps, utc=True))
+    expected = expected[(expected.date >= start_date) & (expected.date <= end_date)]
+    if not refresh_mutable:
+        # Post-fetch completeness only judges closed dates. An open session
+        # or future trading day cannot yet have a complete set of bars.
+        expected = expected[expected.date < today]
+    actual = pd.DatetimeIndex(pd.to_datetime(actual_index, utc=True))
+    if granularity == Granularity.DAILY:
+        expected, actual = expected.normalize(), actual.normalize()
+    missing = set(expected.difference(actual).date)
+    if refresh_mutable and end_date >= today:
+        missing.update(pd.date_range(max(start_date, today), end_date).date)
+    missing_days = sorted(missing)
+    gaps: list[DateGap] = []
+    for day in missing_days:
+        if gaps and day == gaps[-1].end + timedelta(days=1):
+            gaps[-1].end = day
+        else:
+            gaps.append(DateGap(start=day, end=day))
+    return gaps
 
 
 def detect_gaps(
@@ -482,44 +446,25 @@ def detect_gaps(
         end_date = min(end_date, today - timedelta(days=1))
         if start_date > end_date:
             return []
-    if expected_timestamps is None and granularity == Granularity.DAILY:
-        root = re.sub(r"c\d+$", "", symbol)
-        if exchange_calendar is None and (
-            symbol in TREASURY_FUTURES_MAPPING
-            or root in TREASURY_FUTURES_MAPPING.values()
-        ):
-            exchange_calendar = "CME"
-        if exchange_calendar:
-            import exchange_calendars as xcals
-
-            calendar = xcals.get_calendar(exchange_calendar)
-            expected_timestamps = calendar.sessions_in_range(start_date, end_date)
-
+    if expected_timestamps is None:
+        expected_timestamps = _schedule(
+            symbol, start_date, end_date, granularity, exchange_calendar
+        )
     if expected_timestamps is not None:
-        if cached_data is None:
-            cached_data = load_timeseries(
-                conn, symbol, start_date, end_date, granularity
-            )
-        expected = pd.DatetimeIndex(pd.to_datetime(expected_timestamps, utc=True))
-        expected = expected[(expected.date >= start_date) & (expected.date <= end_date)]
-        if not refresh_mutable:
-            # Post-fetch completeness only judges closed dates. An open session
-            # or future trading day cannot yet have a complete set of bars.
-            expected = expected[expected.date < today]
-        actual = pd.DatetimeIndex(pd.to_datetime(cached_data.index, utc=True))
-        if granularity == Granularity.DAILY:
-            expected, actual = expected.normalize(), actual.normalize()
-        missing = set(expected.difference(actual).date)
-        if refresh_mutable and end_date >= today:
-            missing.update(pd.date_range(max(start_date, today), end_date).date)
-        missing_days = sorted(missing)
-        gaps: list[DateGap] = []
-        for day in missing_days:
-            if gaps and day == gaps[-1].end + timedelta(days=1):
-                gaps[-1].end = day
-            else:
-                gaps.append(DateGap(start=day, end=day))
-        return gaps
+        actual_index = (
+            cached_data.index
+            if cached_data is not None
+            else load_timestamps(conn, symbol, start_date, end_date, granularity)
+        )
+        return _scheduled_gaps(
+            expected_timestamps,
+            actual_index,
+            start_date,
+            end_date,
+            granularity,
+            today,
+            refresh_mutable,
+        )
 
     # Subtract the UNION of covered intervals, retaining all disjoint holes.
     # A cursor also merges overlapping/adjacent ranges without database rewrites.
@@ -530,6 +475,15 @@ def detect_gaps(
             if instrument_id is not None
             else []
         )
+    return _uncovered_ranges(start_date, end_date, covered_ranges, today)
+
+
+def _uncovered_ranges(
+    start_date: date,
+    end_date: date,
+    covered_ranges: list[tuple[date, date]],
+    today: date,
+) -> list[DateGap]:
     cursor = start_date
     gaps = []
     for covered_start, covered_end in sorted(covered_ranges):
@@ -546,33 +500,24 @@ def detect_gaps(
     return gaps
 
 
-# =============================================================================
-# Data Cache
-# =============================================================================
+@dataclass
+class _CacheState:
+    ric: str
+    start: date
+    end: date
+    granularity: Granularity
+    instrument_id: int | None
+    shape: DataShape
+    provider: str
+    cached: pd.DataFrame
+    expected: pd.DatetimeIndex | None
+    gaps: list[DateGap]
+    fetched: list[tuple[DateGap, pd.DataFrame]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 class DataCache:
-    """
-    Cache-first data retrieval with async support.
-
-    Provides:
-    - Sync API: get_or_fetch(), get_or_fetch_many()
-    - Async API: async_get_or_fetch(), async_get_or_fetch_many()
-    - Granularity-aware gap detection
-    - Instrument validation against known set
-    - Progress tracking
-
-    Example:
-        >>> cache = DataCache()
-        >>> df = cache.get_or_fetch("TYc1", start="2024-01-01", end="2024-12-31")
-
-        >>> # Async batch fetch
-        >>> results = await cache.async_get_or_fetch_many(
-        ...     rics=["TYc1", "USc1", "FVc1"],
-        ...     start="2024-01-01",
-        ...     end="2024-12-31"
-        ... )
-    """
+    """Fetch missing observations on demand with sync and async batch support."""
 
     def __init__(
         self,
@@ -665,13 +610,7 @@ class DataCache:
             DataRetrievalError: If fetch fails.
         """
         result = self._get_or_fetch_single(ric, start, end, granularity)
-        if result.success and result.data is not None:
-            return result.data
-        elif result.status == FetchStatus.NOT_FOUND:
-            raise InstrumentNotFoundError(result.error or f"Unknown instrument: {ric}")
-        elif result.error:
-            raise DataRetrievalError(result.error)
-        return pd.DataFrame()
+        return result.unwrap()
 
     def get_or_fetch_many(
         self,
@@ -692,15 +631,12 @@ class DataCache:
         Returns:
             Dict mapping RIC to DataFrame.
         """
-        results: dict[str, pd.DataFrame] = {}
-        for ric in rics:
-            try:
-                df = self.get_or_fetch(ric, start, end, granularity)
-                results[ric] = df
-            except (InstrumentNotFoundError, DataRetrievalError) as e:
-                logger.warning(f"Failed to fetch {ric}: {e}")
-                results[ric] = pd.DataFrame()
-        return results
+        return {
+            ric: result.batch_frame()
+            for ric, result in self._get_or_fetch_results(
+                rics, start, end, granularity
+            ).items()
+        }
 
     def _get_or_fetch_single(
         self,
@@ -710,163 +646,270 @@ class DataCache:
         granularity: Granularity,
     ) -> FetchResult:
         """Internal implementation of get_or_fetch."""
-        # Normalize dates
-        if isinstance(start, str):
-            start_date = date.fromisoformat(start)
-        else:
-            start_date = start
-        if isinstance(end, str):
-            end_date = date.fromisoformat(end)
-        else:
-            end_date = end
+        return self._get_or_fetch_results([ric], start, end, granularity)[ric]
 
-        # Validate instrument
-        if self.config.validate_instruments:
-            try:
-                self.registry.validate(ric)
-            except InstrumentNotFoundError as e:
-                return FetchResult(
-                    ric=ric,
-                    status=FetchStatus.NOT_FOUND,
-                    error=str(e),
+    def _get_or_fetch_results(
+        self,
+        rics: list[str],
+        start: str | date,
+        end: str | date,
+        granularity: Granularity,
+    ) -> dict[str, FetchResult]:
+        """Read all cache states, fetch matching gaps together, then write per RIC."""
+        start_date = date.fromisoformat(start) if isinstance(start, str) else start
+        end_date = date.fromisoformat(end) if isinstance(end, str) else end
+        results: dict[str, FetchResult] = {}
+        states: list[_CacheState] = []
+        groups: dict[tuple[date, date, bool], list[tuple[_CacheState, DateGap]]] = {}
+        for ric in dict.fromkeys(rics):
+            if self.config.validate_instruments:
+                try:
+                    self.registry.validate(ric)
+                except InstrumentNotFoundError as exc:
+                    results[ric] = FetchResult(
+                        ric, FetchStatus.NOT_FOUND, error=str(exc)
+                    )
+                    continue
+            state = self._read_cache_state(ric, start_date, end_date, granularity)
+            states.append(state)
+            is_ff = parse_ff_continuous_rank(state.provider) is not None
+            for gap in state.gaps:
+                groups.setdefault((gap.start, gap.end, is_ff), []).append((state, gap))
+
+        for (first, last, _), tasks in groups.items():
+            providers = list(dict.fromkeys(state.provider for state, _ in tasks))
+            batch = {}
+            if len(providers) > 1 and "_fetch_from_lseg" not in vars(self):
+                batch = fetch_batch_history(
+                    self.client, providers, first, last, granularity
                 )
+            for state, gap in tasks:
+                try:
+                    raw = (
+                        batch[state.provider]
+                        if batch
+                        else self._fetch_from_lseg(
+                            state.provider, first, last, granularity
+                        )
+                    )
+                    if isinstance(raw, Exception):
+                        raise raw
+                    frame = FieldMapper.provider_frame(raw, state.shape, state.provider)
+                    state.fetched.append((gap, _clamp_frame(frame, first, last)))
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to fetch %s for gap %s: %s", state.ric, gap, exc
+                    )
+                    state.errors.append(f"{first}..{last}: {exc}")
+
+        for state in states:
+            results[state.ric] = self._finish_fetch(state)
+        return {ric: results[ric] for ric in rics}
+
+    def _finish_fetch(self, state: _CacheState) -> FetchResult:
+        ric = state.ric
+        if not state.gaps:
+            return FetchResult(
+                ric,
+                FetchStatus.FROM_CACHE,
+                state.cached,
+                rows_from_cache=len(state.cached),
+                coverage_verified=state.expected is not None,
+            )
+
+        fetched, errors = state.fetched, state.errors
+        result = self._merge_and_finalize(state, fetched, errors)
+        if state.instrument_id is not None and fetched:
+            try:
+                self._persist_fetched_gaps(state, fetched, result.success)
+            except DataRetrievalError as exc:
+                # The entire write transaction rolled back.
+                errors.append(str(exc))
+                return FetchResult(
+                    ric,
+                    FetchStatus.FAILED,
+                    state.cached,
+                    error="; ".join(errors),
+                    rows_from_cache=len(state.cached),
+                    complete=False,
+                )
+        return result
+
+    def _read_cache_state(
+        self, ric: str, start: date, end: date, granularity: Granularity
+    ) -> _CacheState:
+        if start > end:
+            raise ValueError("start_date must be <= end_date")
+        expected = None
+        if self.config.expected_timestamps:
+            expected = self.config.expected_timestamps(ric, start, end, granularity)
+        if expected is None:
+            expected = _schedule(
+                ric, start, end, granularity, self.config.exchange_calendars.get(ric)
+            )
 
         with storage.get_connection() as conn:
-            # Ensure instrument is registered
-            instrument_id = get_instrument_id(conn, ric)
-            if instrument_id is None and self.config.auto_register_instruments:
-                instrument_id = self.registry.register_instrument(conn, ric)
-
-            # Load once, then assess coverage using the instrument's actual schedule.
-            cached_df = _clamp_frame(
-                load_timeseries(conn, ric, start_date, end_date, granularity),
-                start_date,
-                end_date,
-            )
-            expected = (
-                self.config.expected_timestamps(ric, start_date, end_date, granularity)
-                if self.config.expected_timestamps
-                else None
-            )
-            exchange_calendar = self.config.exchange_calendars.get(ric)
-            known_schedule = expected is not None or (
-                granularity == Granularity.DAILY
-                and (
-                    exchange_calendar is not None
-                    or ric in TREASURY_FUTURES_MAPPING
-                    or re.sub(r"c\d+$", "", ric) in TREASURY_FUTURES_MAPPING.values()
+            instrument = get_instrument(conn, ric)
+            if instrument is None:
+                provider = self.registry.provider_ric(ric)
+                shape = get_data_shape(
+                    self.registry.get_asset_class(ric) or AssetClass.EQUITY
                 )
-            )
+                SHAPES[shape].validate(granularity)
+                instrument_id = None
+                if self.config.auto_register_instruments:
+                    instrument_id = self.registry.register_instrument(
+                        conn, ric, provider, validate=False
+                    )
+            else:
+                instrument_id = instrument["id"]
+                shape = DataShape(instrument["data_shape"])
+                provider = instrument["lseg_ric"]
             coverage = (
-                load_fetch_coverage(
-                    conn, instrument_id, granularity, start_date, end_date
-                )
-                if instrument_id is not None and not known_schedule
+                load_fetch_coverage(conn, instrument_id, granularity, start, end)
+                if instrument_id is not None and expected is None
                 else []
             )
-            gaps = detect_gaps(
-                conn,
-                ric,
-                start_date,
-                end_date,
-                granularity,
-                cached_data=cached_df,
-                expected_timestamps=expected,
-                exchange_calendar=exchange_calendar,
-                covered_ranges=coverage,
-            )
-            rows_from_cache = len(cached_df) if not cached_df.empty else 0
-
-            # If no gaps, return cached data
-            if not gaps:
-                return FetchResult(
-                    ric=ric,
-                    status=FetchStatus.FROM_CACHE,
-                    data=cached_df,
-                    rows_from_cache=rows_from_cache,
-                    coverage_verified=known_schedule,
-                )
-
-            # Fetch missing data
-            rows_fetched = 0
-            fetched_dfs: list[pd.DataFrame] = []
-            errors: list[str] = []
-            completed_gaps: list[DateGap] = []
-
-            for gap in gaps:
-                try:
-                    df = _clamp_frame(
-                        self._fetch_from_lseg(ric, gap.start, gap.end, granularity),
-                        gap.start,
-                        gap.end,
-                    )
-                    if not df.empty:
-                        # Save to database
-                        if instrument_id is not None:
-                            save_timeseries(conn, instrument_id, df, granularity)
-                        fetched_dfs.append(df)
-                        rows_fetched += len(df)
-                    completed_gaps.append(gap)
-                except DataRetrievalError as e:
-                    logger.warning(f"Failed to fetch {ric} for gap {gap}: {e}")
-                    errors.append(f"{gap.start}..{gap.end}: {e}")
-
-            # Combine cached and fetched data
-            all_dfs = [cached_df] + fetched_dfs if not cached_df.empty else fetched_dfs
-            if all_dfs:
-                combined = pd.concat(all_dfs).sort_index()
-                # Remove duplicates (prefer most recent)
-                combined = combined[~combined.index.duplicated(keep="last")]
-            else:
-                combined = pd.DataFrame()
-
-            # A known schedule can establish completeness even after an empty
-            # provider response. Unknown calendars cannot prove interior coverage.
-            if not errors and known_schedule:
-                remaining = detect_gaps(
+            cached = (
+                load_timeseries(
                     conn,
                     ric,
-                    start_date,
-                    end_date,
+                    start,
+                    end,
                     granularity,
-                    cached_data=combined,
-                    expected_timestamps=expected,
-                    exchange_calendar=exchange_calendar,
-                    refresh_mutable=False,
+                    data_shape=shape,
+                    instrument_id=instrument_id,
                 )
-                if remaining:
-                    errors.append("Requested coverage remains incomplete after fetch")
+                if instrument_id is not None
+                else pd.DataFrame()
+            )
 
-            # Unknown schedules use provider-success evidence, including valid
-            # empty results. Never persist known-incomplete or failed requests.
-            if instrument_id is not None and not (known_schedule and errors):
-                for gap in completed_gaps:
+        cached = _clamp_frame(cached, start, end)
+        today = datetime.now(UTC).date()
+        gaps = (
+            _uncovered_ranges(start, end, coverage, today)
+            if expected is None
+            else _scheduled_gaps(
+                expected, cached.index, start, end, granularity, today, True
+            )
+        )
+        return _CacheState(
+            ric,
+            start,
+            end,
+            granularity,
+            instrument_id,
+            shape,
+            provider,
+            cached,
+            expected,
+            gaps,
+        )
+
+    def _persist_fetched_gaps(
+        self,
+        state: _CacheState,
+        fetched: list[tuple[DateGap, pd.DataFrame]],
+        complete: bool,
+    ) -> None:
+        """Commit observations and successful request intervals together."""
+        with storage.get_connection() as conn:
+            # Lock the instrument row across the write transaction so a
+            # concurrent reassignment cannot redirect these observations.
+            try:
+                has_lock = "for_share" in inspect.signature(get_instrument).parameters
+            except (TypeError, ValueError):
+                has_lock = False
+            current = (
+                get_instrument(conn, state.ric, for_share=True)
+                if has_lock
+                else get_instrument(conn, state.ric)
+            )
+            if current is None and self.config.auto_register_instruments:
+                instrument_id = self.registry.register_instrument(
+                    conn, state.ric, state.provider, validate=False
+                )
+                identity = (instrument_id, state.provider, state.shape.value)
+            elif current is not None:
+                instrument_id = current["id"]
+                identity = (instrument_id, current["lseg_ric"], current["data_shape"])
+            else:
+                raise DataRetrievalError(
+                    f"Instrument disappeared during fetch: {state.ric}"
+                )
+            if identity != (state.instrument_id, state.provider, state.shape.value):
+                raise DataRetrievalError(
+                    f"Instrument changed during fetch: {state.ric}"
+                )
+
+            for gap, frame in fetched:
+                if not frame.empty:
+                    rows = save_timeseries(
+                        conn,
+                        instrument_id,
+                        frame,
+                        state.granularity,
+                        data_shape=state.shape,
+                    )
+                    if rows == 0:
+                        raise DataRetrievalError(
+                            f"No observations saved for {state.ric}"
+                        )
+                # A successful empty response is evidence for unknown schedules.
+                if complete or state.expected is None:
                     save_fetch_coverage(
-                        conn, instrument_id, granularity, gap.start, gap.end
+                        conn, instrument_id, state.granularity, gap.start, gap.end
                     )
 
-            # Determine status
-            if errors:
-                status = FetchStatus.FAILED
-            elif rows_fetched > 0 and rows_from_cache > 0:
-                status = FetchStatus.PARTIAL
-            elif rows_fetched > 0:
-                status = FetchStatus.SUCCESS
-            elif rows_from_cache > 0:
-                status = FetchStatus.FROM_CACHE
-            else:
-                status = FetchStatus.SUCCESS  # Successful empty provider response
+    @staticmethod
+    def _merge_and_finalize(
+        state: _CacheState,
+        fetched: list[tuple[DateGap, pd.DataFrame]],
+        errors: list[str],
+    ) -> FetchResult:
+        frames = [frame for _, frame in fetched if not frame.empty]
+        rows_fetched = sum(map(len, frames))
+        if not state.cached.empty:
+            frames.insert(0, state.cached)
+        combined = pd.DataFrame()
+        if frames:
+            combined = pd.concat(frames) if len(frames) > 1 else frames[0]
+            if not combined.index.is_unique:
+                combined = combined[~combined.index.duplicated(keep="last")]
+            if not combined.index.is_monotonic_increasing:
+                combined = combined.sort_index()
 
-            return FetchResult(
-                ric=ric,
-                status=status,
-                data=combined,
-                rows_fetched=rows_fetched,
-                rows_from_cache=rows_from_cache,
-                coverage_verified=known_schedule and not errors,
-                complete=not errors,
-                error="; ".join(errors) if errors else None,
+        if (
+            not errors
+            and state.expected is not None
+            and _scheduled_gaps(
+                state.expected,
+                combined.index,
+                state.start,
+                state.end,
+                state.granularity,
+                datetime.now(UTC).date(),
+                False,
             )
+        ):
+            errors.append("Requested coverage remains incomplete after fetch")
+
+        if errors:
+            status = FetchStatus.FAILED
+        elif state.cached.empty:
+            status = FetchStatus.SUCCESS
+        else:
+            status = FetchStatus.PARTIAL if rows_fetched else FetchStatus.FROM_CACHE
+        return FetchResult(
+            state.ric,
+            status,
+            combined,
+            rows_fetched=rows_fetched,
+            rows_from_cache=len(state.cached),
+            coverage_verified=state.expected is not None and not errors,
+            complete=not errors,
+            error="; ".join(errors) or None,
+        )
 
     def _fetch_from_lseg(
         self,
@@ -880,14 +923,7 @@ class DataCache:
 
         logger.info(f"Fetching {ric} from {start_date} to {end_date} ({interval})")
 
-        df = self.client.get_history(
-            rics=ric,
-            start=start_date.isoformat(),
-            end=end_date.isoformat(),
-            interval=interval,
-        )
-
-        return df
+        return fetch_single_history(self.client, ric, start_date, end_date, granularity)
 
     # -------------------------------------------------------------------------
     # Async API
@@ -919,13 +955,7 @@ class DataCache:
             DataRetrievalError: If fetch fails.
         """
         result = await self._async_get_or_fetch_single(ric, start, end, granularity)
-        if result.success and result.data is not None:
-            return result.data
-        elif result.status == FetchStatus.NOT_FOUND:
-            raise InstrumentNotFoundError(result.error or f"Unknown instrument: {ric}")
-        elif result.error:
-            raise DataRetrievalError(result.error)
-        return pd.DataFrame()
+        return result.unwrap()
 
     async def async_get_or_fetch_many(
         self,
@@ -936,10 +966,7 @@ class DataCache:
         progress_callback: Callable[[str, int, int], None] | None = None,
     ) -> dict[str, pd.DataFrame]:
         """
-        Async version of get_or_fetch_many with parallel fetching.
-
-        Uses asyncio.gather for concurrent fetching with semaphore-based
-        rate limiting.
+        Fetch matching gaps together on a worker thread.
 
         Args:
             rics: List of instrument RICs.
@@ -951,33 +978,16 @@ class DataCache:
         Returns:
             Dict mapping RIC to DataFrame.
         """
-        total = len(rics)
-        completed = 0
-        results: dict[str, pd.DataFrame] = {}
-
-        async def fetch_one(ric: str) -> tuple[str, FetchResult]:
-            async with self.semaphore:
-                result = await self._async_get_or_fetch_single(
-                    ric, start, end, granularity
-                )
-                return ric, result
-
-        # Launch all fetches in parallel
-        tasks = [fetch_one(ric) for ric in rics]
-        for coro in asyncio.as_completed(tasks):
-            ric, result = await coro
-            completed += 1
-
-            if result.success and result.data is not None:
-                results[ric] = result.data
-            else:
-                results[ric] = pd.DataFrame()
-                if result.error:
-                    logger.warning(f"Failed to fetch {ric}: {result.error}")
-
-            if progress_callback:
-                progress_callback(ric, completed, total)
-
+        # Take overlapping locks in a stable order, including across single requests.
+        async with self.semaphore, AsyncExitStack() as locks:
+            for ric in sorted(set(rics)):
+                await locks.enter_async_context(self._get_fetch_lock(ric, granularity))
+            results = await asyncio.get_running_loop().run_in_executor(
+                self.executor, self.get_or_fetch_many, rics, start, end, granularity
+            )
+        if progress_callback:
+            for completed, ric in enumerate(rics, 1):
+                progress_callback(ric, completed, len(rics))
         return results
 
     async def async_iter_fetch(

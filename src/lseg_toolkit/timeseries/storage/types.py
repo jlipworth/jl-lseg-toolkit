@@ -7,8 +7,12 @@ enabling IDE autocomplete and static type checking for save_instrument() kwargs.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
+from types import MappingProxyType
 from typing import TypedDict
+
+from lseg_toolkit.timeseries.enums import DataShape, Granularity
 
 
 class FuturesDetails(TypedDict, total=False):
@@ -123,4 +127,117 @@ InstrumentDetails = (
     | EquityDetails
     | ETFDetails
     | IndexDetails
+)
+
+
+@dataclass(frozen=True)
+class ShapeSpec:
+    """Allowlisted storage layout. Only the time key varies within one write."""
+
+    table: str
+    fields: tuple[str, ...]
+    required: str | None = None
+    time_key: str = "ts"
+    midpoints: tuple[tuple[str, str, str], ...] = ()
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        if self.time_key == "date":
+            return ("instrument_id", "date")
+        return ("instrument_id", "ts", "granularity")
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return self.keys + self.fields
+
+    def validate(self, granularity: Granularity) -> None:
+        if self.time_key == "date" and granularity != Granularity.DAILY:
+            raise ValueError("Fixings only support daily granularity")
+
+
+SHAPES = MappingProxyType(
+    {
+        DataShape.OHLCV: ShapeSpec(
+            "timeseries_ohlcv",
+            (
+                "session_date",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "settle",
+                "open_interest",
+                "bid",
+                "ask",
+                "mid",
+                "implied_rate",
+                "vwap",
+                "source_contract",
+                "adjustment_factor",
+            ),
+            "close",
+        ),
+        DataShape.QUOTE: ShapeSpec(
+            "timeseries_quote",
+            (
+                "bid",
+                "ask",
+                "mid",
+                "open_bid",
+                "bid_high",
+                "bid_low",
+                "open_ask",
+                "ask_high",
+                "ask_low",
+                "forward_points",
+            ),
+            midpoints=(("mid", "bid", "ask"),),
+        ),
+        DataShape.RATE: ShapeSpec(
+            "timeseries_rate",
+            (
+                "rate",
+                "bid",
+                "ask",
+                "open_rate",
+                "high_rate",
+                "low_rate",
+                "rate_2",
+                "spread",
+                "reference_rate",
+                "side",
+            ),
+            "rate",
+            midpoints=(("rate", "bid", "ask"), ("open_rate", "open_bid", "open_ask")),
+        ),
+        DataShape.BOND: ShapeSpec(
+            "timeseries_bond",
+            (
+                "price",
+                "dirty_price",
+                "accrued_interest",
+                "bid",
+                "ask",
+                "open_price",
+                "open_yield",
+                "yield",
+                "yield_bid",
+                "yield_ask",
+                "yield_high",
+                "yield_low",
+                "mac_duration",
+                "mod_duration",
+                "convexity",
+                "dv01",
+                "z_spread",
+                "oas",
+            ),
+            "yield",
+            midpoints=(("yield", "yield_bid", "yield_ask"),),
+        ),
+        DataShape.FIXING: ShapeSpec(
+            "timeseries_fixing", ("value", "volume"), "value", "date"
+        ),
+    }
 )

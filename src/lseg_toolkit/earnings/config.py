@@ -5,6 +5,11 @@ Configuration for earnings report generation.
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+import pytz
+
+from ..client.config import validate_market_caps
+from ..exceptions import ConfigurationError
+
 
 def _default_start_date() -> datetime:
     """Get default start date (Monday of current week)."""
@@ -46,44 +51,24 @@ class EarningsConfig:
 
     def __post_init__(self):
         """Calculate consensus snapshot date."""
-        # Set consensus snapshot date
-        self.consensus_date = self._calculate_consensus_date()
-
-    def _calculate_consensus_date(self) -> datetime:
-        """
-        Calculate the date to use for consensus estimate snapshot.
-
-        Logic:
-        - For weekly reports (Mon-Sun): Use Sunday before start_date
-        - For custom date ranges: Use day before start_date
-        - IMPORTANT: Cap to today's date (can't get future estimates)
-
-        This ensures estimates are captured BEFORE any companies report.
-
-        Returns:
-            datetime object for consensus snapshot
-        """
-        # Normalize start_date to date (handles both datetime and date types)
-        start_as_date = (
+        validate_market_caps(self.min_market_cap, self.max_market_cap)
+        if self.timezone not in pytz.all_timezones_set:
+            raise ConfigurationError(f"Invalid timezone: {self.timezone}")
+        start = (
             self.start_date.date()
             if isinstance(self.start_date, datetime)
             else self.start_date
         )
-
-        # Calculate ideal consensus date (day before start)
-        if start_as_date.weekday() == 0:  # Monday
-            # Use Sunday before the week starts
-            ideal_date = start_as_date - timedelta(days=1)
-        else:
-            # Custom date range - use day before start
-            ideal_date = start_as_date - timedelta(days=1)
-
-        # Cap to today - cannot get future estimates
-        today = datetime.now().date()
-        if ideal_date > today:
-            return datetime.combine(today, datetime.min.time())
-        else:
-            return datetime.combine(ideal_date, datetime.min.time())
+        end = (
+            self.end_date.date()
+            if isinstance(self.end_date, datetime)
+            else self.end_date
+        )
+        if start > end:
+            raise ConfigurationError("start_date must be on or before end_date")
+        # Freeze estimates before the first report, capped at today.
+        snapshot = min(start - timedelta(days=1), datetime.now().date())
+        self.consensus_date = datetime.combine(snapshot, datetime.min.time())
 
     def to_dict(self):
         """Convert config to dictionary for summary sheet."""

@@ -5,8 +5,12 @@ from __future__ import annotations
 import re
 from datetime import date
 
-import httpx
-
+from lseg_toolkit.timeseries._meetings.calendar import (
+    MONTH_PATTERN,
+    MONTHS,
+    calendar_text,
+    fetch_html,
+)
 from lseg_toolkit.timeseries.boc.models import BoCMeeting
 
 # /upcoming-events lists each scheduled "Interest Rate Announcement" alongside
@@ -18,43 +22,19 @@ BOC_CALENDAR_URL = (
     "?upcoming_event_category=key-interest-rate-decision"
 )
 
-_BROWSER_UA = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-)
-
 _ROW_RE = re.compile(
-    r"(?P<month>January|February|March|April|May|June|July|August|September|October|November|December)\s+"
+    r"(?P<month>" + MONTH_PATTERN + r")\s+"
     r"(?P<day>\d{1,2}),?\s+"
     r"(?P<year>\d{4})\s*"
     # Description bounded by lookahead at next date or end-of-line so rows
     # never bleed into adjacent entries after whitespace normalization.
-    r"(?P<desc>.*?)(?=\s*(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+\d{4}|$)",
+    r"(?P<desc>.*?)(?=\s*(?:" + MONTH_PATTERN + r")\s+\d{1,2},?\s+\d{4}|$)",
     re.IGNORECASE | re.DOTALL,
 )
 
-_MONTHS = {
-    "january": 1,
-    "february": 2,
-    "march": 3,
-    "april": 4,
-    "may": 5,
-    "june": 6,
-    "july": 7,
-    "august": 8,
-    "september": 9,
-    "october": 10,
-    "november": 11,
-    "december": 12,
-}
-
 
 def fetch_boc_calendar_html(url: str = BOC_CALENDAR_URL) -> str:
-    response = httpx.get(
-        url, timeout=30.0, follow_redirects=True, headers={"User-Agent": _BROWSER_UA}
-    )
-    response.raise_for_status()
-    return response.text
+    return fetch_html(url)
 
 
 def _is_rate_announcement(desc: str) -> bool:
@@ -73,25 +53,20 @@ def parse_future_boc_meetings(
     if today is None:
         today = date.today()
 
-    text = re.sub(r"<[^>]+>", " ", html)
-    text = re.sub(r"\s+", " ", text)
+    text = calendar_text(html)
 
-    seen: set[date] = set()
-    meetings: list[BoCMeeting] = []
+    dates: set[date] = set()
     for match in _ROW_RE.finditer(text):
         if not _is_rate_announcement(match.group("desc")):
             continue
         d = date(
             int(match.group("year")),
-            _MONTHS[match.group("month").lower()],
+            MONTHS[match.group("month").lower()],
             int(match.group("day")),
         )
-        if d < today or d in seen:
-            continue
-        seen.add(d)
-        meetings.append(BoCMeeting(meeting_date=d, source="boc_calendar"))
-    meetings.sort(key=lambda m: m.meeting_date)
-    return meetings
+        if d >= today:
+            dates.add(d)
+    return [BoCMeeting(meeting_date=day) for day in sorted(dates)]
 
 
 def fetch_future_boc_meetings(

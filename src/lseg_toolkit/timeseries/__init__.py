@@ -21,6 +21,7 @@ Example:
     ...     df = storage.load_timeseries(conn, "ZN")
 """
 
+from lseg_toolkit.exceptions import InstrumentNotFoundError
 from lseg_toolkit.timeseries import storage
 from lseg_toolkit.timeseries.cache import (
     CacheConfig,
@@ -29,7 +30,6 @@ from lseg_toolkit.timeseries.cache import (
     DateGap,
     FetchResult,
     FetchStatus,
-    InstrumentNotFoundError,
     InstrumentRegistry,
     detect_gaps,
     get_registry,
