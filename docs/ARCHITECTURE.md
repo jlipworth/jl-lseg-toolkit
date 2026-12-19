@@ -67,7 +67,7 @@ src/lseg_toolkit/
 ### Earnings / screener
 
 ```text
-CLI -> config -> pipeline -> LsegClient -> LSEG Workspace -> DataFrame processing -> Excel export
+CLI -> config -> pipeline -> LsegEquityClient -> LSEG Workspace -> DataFrame processing -> Excel export
 ```
 
 ### Timeseries extraction

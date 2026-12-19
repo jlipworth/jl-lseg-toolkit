@@ -63,9 +63,11 @@ class EarningsConfig:
     def __post_init__(self):
         """Calculate consensus snapshot date."""
         validate_market_caps(self.min_market_cap, self.max_market_cap)
+        if not isinstance(self.timezone, str):
+            raise ConfigurationError(f"Invalid timezone: {self.timezone}")
         try:
             ZoneInfo(self.timezone)
-        except (KeyError, ValueError, ZoneInfoNotFoundError) as exc:
+        except (KeyError, ValueError, OSError, ZoneInfoNotFoundError) as exc:
             raise ConfigurationError(f"Invalid timezone: {self.timezone}") from exc
         start = (
             self.start_date.date()

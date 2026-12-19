@@ -89,3 +89,25 @@ def test_mixed_aware_and_naive_times_preserve_exact_sentinel_and_local_date():
     assert result.at[20, f"{col} (US/Eastern)"].hour == 0
     assert result.at[10, f"{col} (GMT)"].hour == 20
     assert list(df) == [col]
+
+
+def test_convert_datetime_ambiguous_and_spring_forward_dst_transitions():
+    # Fall-back ambiguous local time defaults to standard time (EST -> 06:30 UTC)
+    fall_back = convert_datetime_to_timezone(
+        datetime(2025, 11, 2, 1, 30), from_tz="US/Eastern", to_tz="UTC"
+    )
+    assert fall_back.strftime("%Y-%m-%d %H:%M %Z") == "2025-11-02 06:30 UTC"
+
+    # Spring-forward nonexistent local time uses pre-transition standard offset (EST -> 07:30 UTC)
+    spring_forward = convert_datetime_to_timezone(
+        datetime(2025, 3, 9, 2, 30), from_tz="US/Eastern", to_tz="UTC"
+    )
+    assert spring_forward.strftime("%Y-%m-%d %H:%M %Z") == "2025-03-09 07:30 UTC"
+
+
+def test_add_timezone_converted_columns_accepts_all_zoneinfo_keys():
+    df = pd.DataFrame(
+        {"Event Start Date Time": [datetime(2025, 10, 30, 20), datetime(2025, 10, 30)]}
+    )
+    result = add_timezone_converted_columns(df, "Factory")
+    assert result["Event Start Date Time (Factory)"].dt.hour.tolist() == [20, 0]

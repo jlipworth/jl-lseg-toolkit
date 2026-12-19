@@ -4,18 +4,17 @@ Advanced: Direct client usage for custom data queries.
 
 This example demonstrates:
 - Direct LsegEquityClient usage (without pipelines)
-- Custom field selection
 - Combining multiple data sources
 - Historical snapshots
 
 Usage:
-    python examples/custom_queries.py
+    uv run python examples/custom_queries.py
 """
 
 from lseg_toolkit import LsegEquityClient
 
 
-def main():
+def main() -> None:
     with LsegEquityClient() as client:
         # Example 1: Get index constituents with market cap filter
         print("=" * 60)
@@ -35,7 +34,18 @@ def main():
         print("=" * 60)
 
         companies = client.get_company_data(tickers[:5])
-        print(companies[["Ticker", "Company", "Sector", "Exchange"]].to_string())
+        company_cols = [
+            c
+            for c in (
+                "Instrument",
+                "Company Common Name",
+                "TRBC Economic Sector Name",
+                "Price Close",
+                "Company Market Cap",
+            )
+            if c in companies.columns
+        ]
+        print(companies[company_cols].to_string(index=False))
 
         # Example 3: Get earnings dates
         print("\n" + "=" * 60)
@@ -49,7 +59,16 @@ def main():
             convert_timezone="US/Eastern",
         )
         if not earnings.empty:
-            print(earnings[["Ticker", "Earnings Date", "Earnings Time"]].to_string())
+            earnings_cols = [
+                c
+                for c in (
+                    "Instrument",
+                    "Event Local Date",
+                    "Event Time Display",
+                )
+                if c in earnings.columns
+            ]
+            print(earnings[earnings_cols].to_string(index=False))
         else:
             print("No earnings in date range")
 
@@ -59,9 +78,12 @@ def main():
         print("=" * 60)
 
         ratios = client.get_financial_ratios(tickers[:5])
-        cols = ["Ticker", "P/E LTM", "EV/EBITDA", "P/FCF"]
-        available_cols = [c for c in cols if c in ratios.columns]
-        print(ratios[available_cols].to_string())
+        ratio_cols = [
+            c
+            for c in ("Instrument", "P/E LTM", "EV/EBITDA LTM", "P/FCF LTM")
+            if c in ratios.columns
+        ]
+        print(ratios[ratio_cols].to_string(index=False))
 
         # Example 5: Historical snapshot
         print("\n" + "=" * 60)
@@ -72,7 +94,8 @@ def main():
             tickers=tickers[:5],
             as_of_date="2024-09-30",
         )
-        print(historical[available_cols].to_string())
+        hist_cols = [c for c in ratio_cols if c in historical.columns]
+        print(historical[hist_cols].to_string(index=False))
 
         # Example 6: Consensus estimates
         print("\n" + "=" * 60)
@@ -80,10 +103,18 @@ def main():
         print("=" * 60)
 
         consensus = client.get_consensus_estimates(tickers[:5])
-        est_cols = ["Ticker", "EPS Est", "Revenue Est"]
-        available_est = [c for c in est_cols if c in consensus.columns]
-        if available_est:
-            print(consensus[available_est].to_string())
+        est_cols = [
+            c
+            for c in (
+                "Instrument",
+                "Earnings Per Share - Mean",
+                "Revenue - Mean",
+                "EBITDA - Mean",
+            )
+            if c in consensus.columns
+        ]
+        if est_cols:
+            print(consensus[est_cols].to_string(index=False))
 
         print("\n" + "=" * 60)
         print("Done!")
