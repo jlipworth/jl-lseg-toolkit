@@ -19,12 +19,6 @@ from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries._contracts import validate_ff_rank
 from lseg_toolkit.timeseries.calendars import get_lseg_cme_session_dates
 from lseg_toolkit.timeseries.enums import Granularity
-from lseg_toolkit.timeseries.fetch import (
-    _call_get_history,
-    _clamp_frame,
-    _fetch_raw_histories,
-    _lseg_history_bounds,
-)
 from lseg_toolkit.timeseries.rolling import label_continuous_data
 from lseg_toolkit.timeseries.stir_futures.contracts import (
     get_continuous_rank_contract,
@@ -44,6 +38,12 @@ FF_CONTINUOUS_SYMBOL_PATTERN = re.compile(
     r"^FF_CONTINUOUS(?:_([1-9]\d?))?$", re.IGNORECASE
 )
 FF_CONTINUOUS_RIC_PATTERN = re.compile(r"^FFc([1-9]\d?)$", re.IGNORECASE)
+
+
+def get_ff_display_name(rank: int) -> str:
+    """Return the display name shared by scheduler and pipeline registration."""
+    name = "30-Day Fed Funds Continuous"
+    return name if rank == 1 else f"{name} Rank {rank}"
 
 
 def get_ff_continuous_symbol(rank: int = 1) -> str:
@@ -190,6 +190,9 @@ def fetch_fed_funds_strip(
     RICs if the provider rejects the batch or omits an instrument. Individual
     request failures propagate as they do for single-rank extraction.
     """
+    # Fetch dispatch also uses these rank-specific extractors.
+    from lseg_toolkit.timeseries import fetch
+
     if interval not in ("daily", "hourly"):
         raise ValueError(f"Unsupported interval '{interval}'. Use 'daily' or 'hourly'.")
 
@@ -207,12 +210,14 @@ def fetch_fed_funds_strip(
     if isinstance(start_date, date) and isinstance(end_date, date):
         req_start: str | date
         req_end: str | date
-        req_start, req_end = _lseg_history_bounds(start_date, end_date, granularity)
+        req_start, req_end = fetch._lseg_history_bounds(
+            start_date, end_date, granularity
+        )
     else:
         req_start, req_end = start, end
 
     def history(rics: str | list[str]) -> pd.DataFrame:
-        frame = _call_get_history(
+        frame = fetch._call_get_history(
             client,
             rics=rics,
             start=req_start,
@@ -225,7 +230,7 @@ def fetch_fed_funds_strip(
             raise DataRetrievalError(f"No provider response for {rics}")
         return frame
 
-    frames = _fetch_raw_histories({ric: ric for ric in by_ric}, history)
+    frames = fetch._fetch_raw_histories({ric: ric for ric in by_ric}, history)
     normalized = {
         ric: _normalize_rank(
             frame, by_ric[ric], interval, label_contracts, compute_implied_rate
@@ -234,7 +239,7 @@ def fetch_fed_funds_strip(
     }
     if isinstance(start_date, date) and isinstance(end_date, date):
         return {
-            ric: _clamp_frame(frame, start_date, end_date)
+            ric: fetch._clamp_frame(frame, start_date, end_date)
             for ric, frame in normalized.items()
         }
     return normalized

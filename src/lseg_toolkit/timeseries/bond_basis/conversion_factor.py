@@ -15,7 +15,6 @@ Note: CME publishes CFs at:
 from __future__ import annotations
 
 import csv
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -27,6 +26,7 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from .._contracts import DELIVERY_PATTERN
 from .extractor import get_first_delivery_date
 
 if TYPE_CHECKING:
@@ -202,10 +202,8 @@ def calculate_conversion_factor(
 
 
 def _contract_parts(contract: str) -> tuple[str, date]:
-    match = re.fullmatch(
-        r"([A-Z0-9]+)([HMUZ])([0-9]{2}|[0-9]{4})(?:\^[0-9])?", contract
-    )
-    if not match or match[1] not in CME_SHEET_NAMES:
+    match = DELIVERY_PATTERN.fullmatch(contract)
+    if not match or match[1] not in CME_SHEET_NAMES or len(match[3]) not in (2, 4):
         raise ValueError(f"Invalid Treasury futures contract: {contract}")
     year = int(match[3]) + (2000 if len(match[3]) == 2 else 0)
     return match[1], get_first_delivery_date(match[2], year)
@@ -309,8 +307,6 @@ class ConversionFactorFetcher:
                 )
         return results
 
-    import_cme_csv = parse_csv
-
     def _parse_date(self, date_str: str) -> date:
         """Parse date from various formats."""
         from datetime import datetime
@@ -376,8 +372,6 @@ class ConversionFactorFetcher:
 
         self.conn.commit()
         return len(results)
-
-    save_conversion_factors = store
 
     def get(
         self,

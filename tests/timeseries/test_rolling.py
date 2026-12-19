@@ -444,12 +444,9 @@ def test_no_switch_difference_identity(count):
     assert continuous.adjustment_factor.eq(0).all()
 
 
-def test_revalidate_event_sequence_after_construction(monkeypatch):
-    import lseg_toolkit.timeseries.rolling as rolling
-
-    make_events = rolling._build_roll_events
-    monkeypatch.setattr(
-        rolling, "_build_roll_events", lambda *args: make_events(*args)[1:]
-    )
-    with pytest.raises(RollCalculationError, match="consecutive"):
-        build_continuous(_three_contracts())
+def test_roll_events_preserve_consecutive_transitions():
+    _, events = build_continuous(_three_contracts())
+    assert [(event.from_contract, event.to_contract) for event in events] == [
+        ("TYH26", "TYM26"),
+        ("TYM26", "TYU26"),
+    ]

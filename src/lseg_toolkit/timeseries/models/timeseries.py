@@ -101,19 +101,6 @@ class TimeSeries:
             return None
         return self.data.index.max().date()
 
-    def to_dict(self) -> dict:
-        """Convert to dictionary for serialization."""
-        return {
-            "symbol": self.symbol,
-            "lseg_ric": self.lseg_ric,
-            "granularity": self.granularity.value,
-            "start_date": self.start_date.isoformat(),
-            "end_date": self.end_date.isoformat(),
-            "rows": len(self.data),
-            "first_date": self.first_date.isoformat() if self.first_date else None,
-            "last_date": self.last_date.isoformat() if self.last_date else None,
-        }
-
 
 @dataclass
 class RollEvent:

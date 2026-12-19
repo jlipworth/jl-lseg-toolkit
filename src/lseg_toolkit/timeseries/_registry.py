@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import cache
 from typing import TYPE_CHECKING, Any
 
 from lseg_toolkit.exceptions import InstrumentNotFoundError
@@ -212,3 +213,9 @@ class InstrumentRegistry:
             lseg_ric=ric,
             data_shape=data_shape,
         )
+
+
+@cache
+def get_registry() -> InstrumentRegistry:
+    """Get the instrument registry singleton."""
+    return InstrumentRegistry()

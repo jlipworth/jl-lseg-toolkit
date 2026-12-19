@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from lseg_toolkit.timeseries.cache import _fetch_ff_batch, get_registry
+from lseg_toolkit.timeseries._registry import get_registry
 from lseg_toolkit.timeseries.calendars import sessions_in_range
 from lseg_toolkit.timeseries.client import get_client
 from lseg_toolkit.timeseries.config import TimeSeriesConfig
@@ -28,16 +28,14 @@ from lseg_toolkit.timeseries.constants import (
 )
 from lseg_toolkit.timeseries.enums import AssetClass, DataShape, Granularity, RollMethod
 from lseg_toolkit.timeseries.export import export_to_parquet
-from lseg_toolkit.timeseries.fed_funds import (
-    fetch_fed_funds_daily,
-    fetch_fed_funds_hourly,
-    fetch_fed_funds_strip,
+from lseg_toolkit.timeseries.fed_funds.extraction import (
     get_ff_continuous_symbol,
+    get_ff_display_name,
     parse_ff_continuous_rank,
 )
 from lseg_toolkit.timeseries.fetch import (
     GOVT_YIELD_SYMBOL_PATTERN,
-    _clamp_frame,
+    fetch_batch_history,
     fetch_fras,
     fetch_futures,
     fetch_fx,
@@ -98,7 +96,6 @@ class PipelineResult:
     results: list[ExtractionResult] = field(default_factory=list)
     total_rows: int = 0
     elapsed_seconds: float = 0.0
-    db_path: Path | None = None
     parquet_files: list[Path] = field(default_factory=list)
 
     @property
@@ -193,8 +190,6 @@ class TimeSeriesExtractionPipeline:
                             f"Data stored, but Parquet export failed: {exc}"
                         )
 
-            result.db_path = None
-
         finally:
             get_client().close()
 
@@ -240,60 +235,47 @@ class TimeSeriesExtractionPipeline:
         """Extract STIR futures. Currently supports Fed Funds continuous ranks."""
         results: list[ExtractionResult] = []
 
-        client = get_client()
-        fetch = {
-            Granularity.DAILY: fetch_fed_funds_daily,
-            Granularity.HOURLY: fetch_fed_funds_hourly,
-        }.get(self.config.granularity)
-        start, end = self.config.start_date, self.config.end_date
+        interval = self.config.granularity
         symbols = [
             (symbol, parse_ff_continuous_rank(symbol)) for symbol in self.config.symbols
         ]
-        ranks = list(dict.fromkeys(rank for _, rank in symbols if rank is not None))
-        strip = {}
-        if fetch is not None and len(ranks) > 1:
-            try:
-                strip = _fetch_ff_batch(
-                    client,
-                    ranks,
-                    start,
-                    end,
-                    self.config.granularity.value,
-                    fetch_fed_funds_strip,
-                )
-            except Exception as exc:
-                logger.warning("Retrying Fed Funds ranks individually: %s", exc)
+        rics = [f"FFc{rank}" for _, rank in symbols if rank is not None]
+        supported = interval in (Granularity.DAILY, Granularity.HOURLY)
+        strip = (
+            fetch_batch_history(
+                get_client(),
+                rics,
+                self.config.start_date,
+                self.config.end_date,
+                interval,
+            )
+            if supported and rics
+            else {}
+        )
 
         for symbol, rank in symbols:
             if rank is None:
                 results.append(_failure(symbol, "Unsupported STIR symbol or rank"))
                 continue
             canonical = get_ff_continuous_symbol(rank)
-            if fetch is None:
+            if not supported:
                 results.append(
                     _failure(
                         canonical, "Fed Funds supports only daily/hourly extraction"
                     )
                 )
                 continue
-            try:
-                df = strip.get(f"FFc{rank}")
-                if isinstance(df, Exception):
-                    raise df
-                if df is None or df.empty:
-                    df = fetch(client, start, end, rank=rank)
-                df = _clamp_frame(df, start, end)
-            except Exception as exc:
-                results.append(_failure(canonical, str(exc)))
+            df = strip[f"FFc{rank}"]
+            if isinstance(df, Exception):
+                results.append(_failure(canonical, str(df)))
                 continue
-            name = "30-Day Fed Funds Continuous"
             results.append(
                 self._store_timeseries(
                     symbol=canonical,
                     df=df,
                     asset_class=AssetClass.STIR_FUTURES,
                     ric=f"FFc{rank}",
-                    name=name if rank == 1 else f"{name} Rank {rank}",
+                    name=get_ff_display_name(rank),
                     underlying="FF",
                     exchange="CME",
                     continuous_type="continuous",
@@ -656,7 +638,6 @@ class TimeSeriesExtractionPipeline:
         print(f"Total Rows:   {result.total_rows:,}")
         print(f"Successful:   {result.success_count}/{len(result.results)}")
         print(f"Elapsed:      {result.elapsed_seconds:.2f}s")
-        print(f"Database:     {result.db_path}")
         if result.parquet_files:
             print(f"Parquet:      {len(result.parquet_files)} files")
 

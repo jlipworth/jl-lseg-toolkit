@@ -323,7 +323,7 @@ class TestExtractionMocked:
         assert "FIXING" in df.columns
 
     @patch("lseg_toolkit.timeseries.scheduler.jobs.save_timeseries")
-    @patch("lseg_toolkit.timeseries.cache.fetch_fed_funds_hourly")
+    @patch("lseg_toolkit.timeseries.fed_funds.fetch_fed_funds_hourly")
     def test_ff_continuous_hourly_uses_special_fetcher(
         self, mock_fetch_hourly, mock_save_timeseries
     ):
@@ -365,7 +365,7 @@ class TestExtractionMocked:
         mock_save_timeseries.assert_called_once()
 
     @patch("lseg_toolkit.timeseries.scheduler.jobs.save_timeseries")
-    @patch("lseg_toolkit.timeseries.cache.fetch_fed_funds_hourly")
+    @patch("lseg_toolkit.timeseries.fed_funds.fetch_fed_funds_hourly")
     def test_ff_continuous_rank_two_hourly_uses_special_fetcher(
         self, mock_fetch_hourly, mock_save_timeseries
     ):

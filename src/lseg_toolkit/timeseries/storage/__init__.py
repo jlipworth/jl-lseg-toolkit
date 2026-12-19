@@ -42,13 +42,11 @@ from .instruments import (
 from .maintenance import backfill_ff_continuous_session_dates
 from .pg_schema import SCHEMA_SQL
 from .progress import (
-    create_extraction_progress,
     get_extraction_progress,
     log_extraction,
-    update_extraction_progress,
 )
 from .queries import Queries
-from .reader import get_data_coverage, get_data_range, load_timeseries, load_timestamps
+from .reader import get_data_range, load_timeseries, load_timestamps
 from .resolver import SymbolResolver
 from .roll_events import get_roll_events, save_roll_event, save_roll_events
 from .types import (
@@ -59,7 +57,6 @@ from .types import (
     FuturesDetails,
     FXDetails,
     IndexDetails,
-    InstrumentDetails,
     RateDetails,
 )
 from .writer import SaveContext, save_timeseries
@@ -87,7 +84,6 @@ __all__ = [
     "load_timeseries",
     "load_timestamps",
     "get_data_range",
-    "get_data_coverage",
     # Field Mapping
     "FieldMapper",
     "FieldMapping",
@@ -101,8 +97,6 @@ __all__ = [
     "get_roll_events",
     # Progress
     "log_extraction",
-    "create_extraction_progress",
-    "update_extraction_progress",
     "get_extraction_progress",
     # Types
     "BondDetails",
@@ -112,6 +106,5 @@ __all__ = [
     "FuturesDetails",
     "FXDetails",
     "IndexDetails",
-    "InstrumentDetails",
     "RateDetails",
 ]

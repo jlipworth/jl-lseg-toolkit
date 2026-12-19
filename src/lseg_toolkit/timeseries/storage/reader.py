@@ -16,7 +16,6 @@ import psycopg
 from lseg_toolkit.exceptions import StorageError
 from lseg_toolkit.timeseries.enums import DataShape, Granularity
 
-from .instruments import get_instrument as get_instrument
 from .queries import Queries
 from .types import SHAPES
 
@@ -33,7 +32,9 @@ def _resolve(
         if instrument_id is not None:
             return instrument_id, shape
     with conn.cursor() as cur:
-        cur.execute(*Queries.get_instrument_with_shape(symbol))
+        cur.execute(
+            "SELECT id, data_shape FROM instruments WHERE symbol = %s", [symbol]
+        )
         row = cur.fetchone()
     if not row:
         return None
@@ -148,81 +149,3 @@ def _execute_to_dataframe(
         df.set_index(index_col, inplace=True)
         df.index.name = index_name
     return df
-
-
-def get_data_coverage(conn: psycopg.Connection[dict[str, Any]]) -> pd.DataFrame:
-    """
-    Get data coverage summary from the view.
-
-    Args:
-        conn: Database connection.
-
-    Returns:
-        DataFrame with coverage information.
-    """
-    return _execute_to_dataframe(
-        conn,
-        "SELECT * FROM data_coverage ORDER BY symbol",
-        [],
-        index_col="symbol",
-        index_name="symbol",
-    )
-
-
-def get_instrument_by_id(
-    conn: psycopg.Connection[dict[str, Any]], instrument_id: int
-) -> dict | None:
-    """
-    Get instrument details by ID.
-
-    Args:
-        conn: Database connection.
-        instrument_id: Instrument ID.
-
-    Returns:
-        Dict with instrument details or None if not found.
-    """
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT id, symbol, name, asset_class, data_shape, lseg_ric,
-                   exchange, currency, description, created_at, updated_at
-            FROM instruments
-            WHERE id = %s
-            """,
-            [instrument_id],
-        )
-        result = cur.fetchone()
-
-    return dict(result) if result else None
-
-
-def list_instruments(
-    conn: psycopg.Connection[dict[str, Any]],
-    asset_class: str | None = None,
-    data_shape: str | None = None,
-) -> pd.DataFrame:
-    """
-    List all instruments, optionally filtered.
-
-    Args:
-        conn: Database connection.
-        asset_class: Filter by asset class.
-        data_shape: Filter by data shape.
-
-    Returns:
-        DataFrame with instrument list.
-    """
-    query = "SELECT id, symbol, name, asset_class, data_shape, lseg_ric FROM instruments WHERE 1=1"
-    params: list = []
-
-    if asset_class:
-        query += " AND asset_class = %s"
-        params.append(asset_class)
-    if data_shape:
-        query += " AND data_shape = %s"
-        params.append(data_shape)
-
-    query += " ORDER BY symbol"
-
-    return _execute_to_dataframe(conn, query, params, index_col="id", index_name="id")

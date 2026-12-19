@@ -572,7 +572,8 @@ def test_cli_dispatches_toggle(monkeypatch, command, enabled):
     assert cli.main() == 0
     conn = connection.return_value.__enter__.return_value
     cli.update_job_enabled.assert_called_once_with(conn, 1, enabled)
-    conn.commit.assert_called_once()
+    connection.return_value.__exit__.assert_called_once_with(None, None, None)
+    conn.commit.assert_not_called()
 
 
 def test_scheduler_wide_singleton_rejects_unknown_fields_before_coverage(monkeypatch):

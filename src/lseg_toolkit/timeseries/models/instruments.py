@@ -79,31 +79,6 @@ class FuturesContract(Instrument):
         """Check if this is a continuous contract."""
         return self.continuous_type != ContinuousType.DISCRETE
 
-    @classmethod
-    def from_continuous_ric(
-        cls,
-        symbol: str,
-        lseg_ric: str,
-        name: str,
-        asset_class: AssetClass = AssetClass.BOND_FUTURES,
-    ) -> FuturesContract:
-        """Create a continuous futures contract.
-
-        Args:
-            symbol: User symbol (e.g., 'ZN')
-            lseg_ric: LSEG continuous RIC (e.g., 'TYc1')
-            name: Human-readable name
-            asset_class: Asset class (default: bond_futures)
-        """
-        return cls(
-            symbol=symbol,
-            lseg_ric=lseg_ric,
-            name=name,
-            asset_class=asset_class,
-            underlying=futures_root(symbol),
-            continuous_type=ContinuousType.UNADJUSTED,
-        )
-
 
 @dataclass
 class FXSpot(Instrument):
@@ -122,9 +97,6 @@ class FXSpot(Instrument):
     def __post_init__(self):
         """Validate and extract currency pair."""
         super().__post_init__()
-        # Auto-detect asset class
-        if self.asset_class == AssetClass.FX_SPOT:
-            pass  # Already set correctly
         # Extract currencies from symbol if not provided
         if not self.base_currency and len(self.symbol) >= 6:
             self.base_currency = self.symbol[:3]

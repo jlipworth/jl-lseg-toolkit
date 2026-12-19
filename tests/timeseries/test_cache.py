@@ -576,10 +576,9 @@ def test_auto_registration_and_fetch_use_canonical_ric(
 def test_eurex_historical_schedule_resolved_once(cache, monkeypatch):
     from unittest.mock import Mock
 
-    import lseg_toolkit.timeseries.cache as module
-    from lseg_toolkit.timeseries.calendars import resolve_exchange_alias
+    from lseg_toolkit.timeseries import calendars as module
 
-    assert resolve_exchange_alias("EUREX") == "XEUR"
+    assert module.resolve_exchange_alias("EUREX") == "XEUR"
     _mock_cache_storage(monkeypatch, pd.DataFrame())
     cache.config.exchange_calendars["FGBL"] = "EUREX"
     schedule = Mock(wraps=module.sessions_in_range)

@@ -10,13 +10,16 @@ from __future__ import annotations
 import inspect
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from datetime import date, timedelta
+from itertools import batched
+from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
 
 from lseg_toolkit.exceptions import DataRetrievalError, InstrumentNotFoundError
+from lseg_toolkit.timeseries import fed_funds
 from lseg_toolkit.timeseries._contracts import (
     CONTINUOUS_RIC_PATTERN,
     DELIVERY_PATTERN,
@@ -39,7 +42,9 @@ from lseg_toolkit.timeseries.constants import (
     get_ois_ric,
     get_treasury_yield_ric,
 )
-from lseg_toolkit.timeseries.enums import AssetClass, Granularity
+from lseg_toolkit.timeseries.enums import AssetClass, DataShape, Granularity
+from lseg_toolkit.timeseries.storage import FieldMapper
+from lseg_toolkit.timeseries.storage.types import SHAPES
 
 logger = logging.getLogger(__name__)
 GOVT_YIELD_SYMBOL_PATTERN = re.compile(
@@ -78,10 +83,8 @@ def resolve_ric(symbol: str, asset_class: AssetClass | None = None) -> str:
         >>> resolve_ric('EURUSD')  # -> 'EUR='
         >>> resolve_ric('USD1MOIS')  # -> 'USD1MOIS='
     """
-    from lseg_toolkit.timeseries.fed_funds import parse_ff_continuous_rank
-
     symbol_upper = symbol.upper()
-    rank = parse_ff_continuous_rank(symbol_upper)
+    rank = fed_funds.parse_ff_continuous_rank(symbol_upper)
     if rank is not None:
         return f"FFc{rank}"
     if symbol_upper.startswith("FF_CONTINUOUS") or re.fullmatch(
@@ -177,33 +180,8 @@ def get_bond_contract_chain(
     contracts = []
     for quarter in range(first_quarter, last_quarter + 1):
         year, quarter_index = divmod(quarter, 4)
-        ric = delivery_ric(root, year, (quarter_index + 1) * 3)
-        # Expired LSEG futures retain both year digits plus a decade suffix.
-        # Only label definitely expired delivery months; current-month contracts
-        # may still be trading and must keep their live RIC.
-        if (year, (quarter_index + 1) * 3) < (as_of.year, as_of.month):
-            ric += f"^{year // 10 % 10}"
-        contracts.append(ric)
+        contracts.append(delivery_ric(root, year, (quarter_index + 1) * 3, as_of=as_of))
     return contracts
-
-
-def get_discrete_ric(cme_symbol: str, month_code: str, year: int) -> str:
-    """
-    Get discrete contract RIC for a CME symbol.
-
-    Args:
-        cme_symbol: CME symbol (e.g., 'ZN', 'ZB')
-        month_code: Futures month code (H, M, U, Z)
-        year: One- or two-digit year
-
-    Returns:
-        LSEG discrete RIC (e.g., 'TYH5', 'TYM26')
-    """
-    symbol_upper = cme_symbol.upper()
-    if symbol_upper in ALL_FUTURES_MAPPING:
-        lseg_root = ALL_FUTURES_MAPPING[symbol_upper]
-        return f"{lseg_root}{month_code}{year % 100}"
-    raise InstrumentNotFoundError(f"Unknown CME symbol: {cme_symbol}")
 
 
 # =============================================================================
@@ -217,7 +195,7 @@ def _lseg_history_bounds(
     """Translate inclusive UTC dates to LSEG's interval-specific request bounds."""
     if start > end:
         raise ValueError("start_date must be <= end_date")
-    if granularity in (Granularity.DAILY, Granularity.WEEKLY, Granularity.MONTHLY):
+    if not granularity.is_intraday:
         # LSEG excludes the start date for calendar intervals.
         return (start - timedelta(days=1)).isoformat(), end.isoformat()
     return f"{start.isoformat()}T00:00:00Z", f"{end.isoformat()}T23:59:59Z"
@@ -244,6 +222,7 @@ def _call_get_history(
     fields: list[str] | None,
     interval: str,
     raise_on_none: bool = False,
+    positional_ric: bool = False,
 ) -> pd.DataFrame:
     """Support legacy injected clients without retrying internal TypeErrors."""
     history = client.get_history
@@ -264,10 +243,217 @@ def _call_get_history(
                 options["raise_on_none"] = True
             if not variadic and "fields" not in params and fields is None:
                 options.pop("fields")
-    raw = history(rics=rics, start=start, end=end, interval=interval, **options)
+    options.update(start=start, end=end, interval=interval)
+    raw = history(rics, **options) if positional_ric else history(rics=rics, **options)
     if raw is None and raise_on_none:
         raise DataRetrievalError(f"No provider response for {rics}")
     return raw
+
+
+def _single_frame(raw: pd.DataFrame, ric: str, start: date, end: date) -> pd.DataFrame:
+    if isinstance(raw.index, pd.MultiIndex) or "Instrument" in raw:
+        frames = _split_multi_ric_response(raw, {ric: ric})
+        if not raw.empty and ric not in frames:
+            raise DataRetrievalError(f"No usable history for {ric}")
+        raw = frames.get(ric, pd.DataFrame())
+    return _clamp_frame(FieldMapper.single_instrument(raw, ric), start, end)
+
+
+def fetch_single_history(
+    client: LSEGDataClient, ric: str, start: date, end: date, granularity: Granularity
+) -> pd.DataFrame:
+    """Fetch one cache or scheduler chunk with strict provider response handling."""
+    req_start, req_end = _lseg_history_bounds(start, end, granularity)
+    rank = fed_funds.parse_ff_continuous_rank(ric)
+    if rank is None:
+        raw = _call_get_history(
+            client,
+            rics=ric,
+            start=req_start,
+            end=req_end,
+            fields=None,
+            interval=granularity.value,
+            raise_on_none=True,
+        )
+        return _single_frame(raw, ric, start, end)
+
+    fetch = {
+        Granularity.DAILY: fed_funds.fetch_fed_funds_daily,
+        Granularity.HOURLY: fed_funds.fetch_fed_funds_hourly,
+    }.get(granularity)
+    if fetch is None:
+        raise DataRetrievalError(f"{ric} supports only daily/hourly extraction")
+    had_rows = False
+
+    def get_history(**kwargs: Any) -> pd.DataFrame:
+        nonlocal had_rows
+        kwargs["raise_on_none"] = True
+        raw = _call_get_history(client, **kwargs)
+        frame = _single_frame(raw, kwargs["rics"], start, end)
+        had_rows = not frame.empty
+        return frame
+
+    view: Any = SimpleNamespace(get_history=get_history)
+    result = fetch(view, start, end, rank=rank)
+    if had_rows and result.empty:
+        raise DataRetrievalError(f"No usable Fed Funds prices for {ric}")
+    return _clamp_frame(result, start, end)
+
+
+def _fetch_ff_batch(
+    client: LSEGDataClient,
+    ranks: list[int],
+    start: date,
+    end: date,
+    interval: str,
+    fetch_strip: Callable[..., dict[str, pd.DataFrame]],
+) -> dict[str, pd.DataFrame | Exception]:
+    """Keep successful strip members when the strip's own single-RIC retry fails."""
+    errors: dict[str, Exception] = {}
+
+    def get_history(**kwargs: Any) -> pd.DataFrame:
+        kwargs["raise_on_none"] = True
+        try:
+            return _call_get_history(client, **kwargs)
+        except Exception as exc:
+            ric = kwargs["rics"]
+            if not isinstance(ric, str):
+                raise
+            # Let the strip finish normalizing the other ranks, then restore this error.
+            errors[ric] = exc
+            return pd.DataFrame()
+
+    view = SimpleNamespace(get_history=get_history)
+    frames = fetch_strip(view, start, end, ranks=ranks, interval=interval)
+    return {**frames, **errors}
+
+
+def fetch_batch_history(
+    client: LSEGDataClient,
+    rics: list[str],
+    start: date,
+    end: date,
+    granularity: Granularity,
+    *,
+    max_batch_size: int | None = None,
+) -> dict[str, pd.DataFrame | Exception]:
+    """Fetch compatible histories, isolating SDK failures to individual RICs."""
+    if max_batch_size is None:
+        limit = getattr(getattr(client, "config", None), "max_rics_per_request", None)
+        max_batch_size = limit if isinstance(limit, int) else 100
+    req_start, req_end = _lseg_history_bounds(start, end, granularity)
+    regular: list[str] = []
+    funds: dict[str, int] = {}
+    for ric in dict.fromkeys(rics):
+        rank = fed_funds.parse_ff_continuous_rank(ric)
+        if rank is None:
+            regular.append(ric)
+        else:
+            funds[ric] = rank
+
+    results: dict[str, pd.DataFrame | Exception] = {}
+    for group in (regular, list(funds)):
+        for chunk in batched(group, max_batch_size):
+            if len(chunk) == 1:
+                continue
+            try:
+                if chunk[0] in funds:
+                    strip = _fetch_ff_batch(
+                        client,
+                        [funds[ric] for ric in chunk],
+                        start,
+                        end,
+                        granularity.value,
+                        fed_funds.fetch_fed_funds_strip,
+                    )
+                    frames = {ric: strip.get(f"FFc{funds[ric]}") for ric in chunk}
+                else:
+                    raw = _call_get_history(
+                        client,
+                        rics=list(chunk),
+                        start=req_start,
+                        end=req_end,
+                        fields=None,
+                        interval=granularity.value,
+                        raise_on_none=True,
+                    )
+                    frames = dict(
+                        _split_multi_ric_response(raw, {ric: ric for ric in chunk})
+                    )
+                for ric, frame in frames.items():
+                    if isinstance(frame, Exception):
+                        results[ric] = frame
+                    elif frame is not None:
+                        frame = _single_frame(frame, ric, start, end)
+                        if not frame.empty:
+                            results[ric] = frame
+            except Exception as exc:
+                # A single invalid RIC can crash the SDK's whole frame builder.
+                logger.warning("Retrying unresolved histories individually: %s", exc)
+
+    for ric in rics:
+        if ric not in results:
+            try:
+                results[ric] = fetch_single_history(
+                    client, ric, start, end, granularity
+                )
+            except Exception as exc:
+                results[ric] = exc
+    return {ric: results[ric] for ric in rics}
+
+
+def fetch_grouped_history[T](
+    client: LSEGDataClient,
+    requests: Iterable[tuple[T, str, date, date]],
+    granularity: Granularity,
+    *,
+    max_batch_size: int | None = None,
+    pending: Callable[[T], bool] | None = None,
+    fetch_one: Callable[[T, date, date, Granularity], pd.DataFrame],
+) -> Iterator[tuple[T, date, date, pd.DataFrame | Exception]]:
+    """Batch matching windows and fan each result out to its requesting owners.
+
+    Check pending just before dispatch so a failed plan can skip later chunks.
+    Single requests and unbatched clients use the caller's single-RIC fetcher.
+    """
+    groups: dict[tuple[date, date, bool], list[tuple[T, str]]] = {}
+    for owner, ric, start, end in requests:
+        key = start, end, fed_funds.parse_ff_continuous_rank(ric) is not None
+        groups.setdefault(key, []).append((owner, ric))
+
+    for (start, end, _), tasks in groups.items():
+        if pending is not None:
+            tasks = [(owner, ric) for owner, ric in tasks if pending(owner)]
+        if not tasks:
+            continue
+        if len(tasks) > 1 and max_batch_size != 1:
+            rics = list(dict.fromkeys(ric for _, ric in tasks))
+            frames = fetch_batch_history(
+                client, rics, start, end, granularity, max_batch_size=max_batch_size
+            )
+            for owner, ric in tasks:
+                yield owner, start, end, frames[ric]
+        else:
+            for owner, _ in tasks:
+                try:
+                    frame = fetch_one(owner, start, end, granularity)
+                except Exception as exc:
+                    yield owner, start, end, exc
+                else:
+                    yield owner, start, end, frame
+
+
+def _shape_or_aliases(columns: dict[str, str] | None) -> DataShape | dict[str, str]:
+    """Recognize legacy column mappings passed to the public fetch API."""
+    if columns is None or columns == COLUMN_MAPPING:
+        return DataShape.OHLCV
+    if columns == QUOTE_COLUMN_MAPPING:
+        return DataShape.QUOTE
+    if columns == RATE_COLUMN_MAPPING:
+        return DataShape.RATE
+    if columns == BOND_COLUMN_MAPPING:
+        return DataShape.BOND
+    return columns
 
 
 def fetch_timeseries(
@@ -279,6 +465,7 @@ def fetch_timeseries(
     client: LSEGDataClient | None = None,
     column_mapping: dict[str, str] | None = None,
     *,
+    data_shape: DataShape | None = None,
     raise_on_none: bool = False,
 ) -> pd.DataFrame:
     """
@@ -295,6 +482,7 @@ def fetch_timeseries(
         granularity: Data granularity.
         client: Optional LSEGDataClient instance (uses singleton if not provided).
         column_mapping: Optional LSEG-to-normalized column mapping.
+        data_shape: Shape to normalize using the same aliases as storage.
 
     Returns:
         DataFrame with DatetimeIndex and requested columns.
@@ -313,8 +501,7 @@ def fetch_timeseries(
         client = get_client()
 
     req_start, req_end = _lseg_history_bounds(start_date, end_date, granularity)
-    if column_mapping is None:
-        column_mapping = COLUMN_MAPPING
+    shape = data_shape or _shape_or_aliases(column_mapping)
 
     # Map granularity to LSEG interval
     interval = GRANULARITY_TO_INTERVAL[granularity]
@@ -332,25 +519,12 @@ def fetch_timeseries(
 
     def normalize(frame: pd.DataFrame, context: str) -> pd.DataFrame:
         frame = _clamp_frame(frame, start_date, end_date)
-        frame = _normalize_columns(frame, column_mapping)
-        frame = _fill_missing_bond_yields(frame, column_mapping)
-        if column_mapping in (RATE_COLUMN_MAPPING, QUOTE_COLUMN_MAPPING):
-            target = "rate" if column_mapping == RATE_COLUMN_MAPPING else "mid"
-            if "bid" in frame and "ask" in frame:
-                midpoint = (
-                    pd.to_numeric(frame["bid"]) + pd.to_numeric(frame["ask"])
-                ) / 2
-                frame[target] = (
-                    pd.to_numeric(frame[target]).astype("Float64").fillna(midpoint)
-                    if target in frame
-                    else midpoint
-                )
-        return _drop_sparse_intraday_ohlcv_rows(
-            frame,
-            granularity=granularity,
-            column_mapping=column_mapping,
-            context=context,
-        )
+        frame = FieldMapper.normalize_frame(frame, shape, keep_extra=True)
+        if shape == DataShape.OHLCV:
+            return _drop_sparse_intraday_ohlcv_rows(
+                frame, granularity=granularity, context=context
+            )
+        return frame
 
     errors: dict[str, Exception] = {}
     frames = _fetch_raw_histories(
@@ -376,7 +550,7 @@ def _fetch_mapped_history(
     mapping: dict[str, str],
     start: date,
     end: date,
-    columns: dict[str, str],
+    shape: DataShape,
     client: LSEGDataClient | None,
     granularity: Granularity = Granularity.DAILY,
 ) -> dict[str, pd.DataFrame]:
@@ -390,7 +564,7 @@ def _fetch_mapped_history(
             fields=None,
             granularity=granularity,
             client=client,
-            column_mapping=columns,
+            data_shape=shape,
             raise_on_none=True,
         )
     except DataRetrievalError as exc:
@@ -399,14 +573,8 @@ def _fetch_mapped_history(
     frames = _split_multi_ric_response(df, mapping)
     # Keep daily volume observations for roll detection, even on a missing
     # close. An instrument with no writable observation at all is absent.
-    if columns == COLUMN_MAPPING:
-        fields_to_check: tuple[str, ...] = ("close", "settle", "mid", "last")
-    elif columns == BOND_COLUMN_MAPPING:
-        fields_to_check = ("yield", "yield_bid")
-    elif columns == RATE_COLUMN_MAPPING:
-        fields_to_check = ("rate", "bid")
-    else:
-        fields_to_check = ("mid", "bid", "ask")
+    required = SHAPES[shape].required
+    fields_to_check = (required,) if required else ("mid", "bid", "ask")
     return {
         key: frame
         for key, frame in frames.items()
@@ -452,7 +620,7 @@ def fetch_futures(
         mapping,
         start_date,
         end_date,
-        COLUMN_MAPPING,
+        DataShape.OHLCV,
         client,
         granularity,
     )
@@ -485,7 +653,7 @@ def fetch_fx(
         mapping,
         start_date,
         end_date,
-        QUOTE_COLUMN_MAPPING,
+        DataShape.QUOTE,
         client,
         granularity,
     )
@@ -521,7 +689,7 @@ def fetch_ois(
         mapping,
         start_date,
         end_date,
-        RATE_COLUMN_MAPPING,
+        DataShape.RATE,
         client,
         granularity,
     )
@@ -555,7 +723,7 @@ def fetch_treasury_yields(
         mapping,
         start_date,
         end_date,
-        BOND_COLUMN_MAPPING,
+        DataShape.BOND,
         client,
         granularity,
     )
@@ -608,9 +776,7 @@ def fetch_govt_yields(
     for symbol in symbols:
         _, _, key, ric = parse_govt_yield_symbol(symbol)
         mapping[key] = ric
-    return _fetch_mapped_history(
-        mapping, start_date, end_date, BOND_COLUMN_MAPPING, client
-    )
+    return _fetch_mapped_history(mapping, start_date, end_date, DataShape.BOND, client)
 
 
 def fetch_fras(
@@ -643,122 +809,10 @@ def fetch_fras(
         mapping,
         start_date,
         end_date,
-        RATE_COLUMN_MAPPING,
+        DataShape.RATE,
         client,
         granularity,
     )
-
-
-# =============================================================================
-# Contract Chain (for roll detection)
-# =============================================================================
-
-
-def get_contract_chain(
-    cme_symbol: str,
-    num_contracts: int = 4,
-    client: LSEGDataClient | None = None,
-) -> list[dict]:
-    """
-    Get active contract chain for a futures symbol.
-
-    Args:
-        cme_symbol: CME symbol (e.g., 'ZN')
-        num_contracts: Number of contracts to retrieve.
-        client: Optional LSEGDataClient instance.
-
-    Returns:
-        List of dicts with contract info:
-        - ric: LSEG RIC
-        - expiry_date: Expiration date
-        - name: Display name
-
-    Raises:
-        DataRetrievalError: If fetch fails.
-    """
-    if client is None:
-        client = get_client()
-
-    # Get continuous contract RICs
-    rics = [get_continuous_ric(cme_symbol, i + 1) for i in range(num_contracts)]
-
-    df = client.get_data(
-        rics=rics,
-        fields=["DSPLY_NAME", "EXPIR_DATE", "SETTLE", "OPINT_1"],
-    )
-
-    if df.empty:
-        raise DataRetrievalError(f"No contract chain data for {cme_symbol}")
-
-    contracts = []
-    for ric in rics:
-        row = (
-            df[df["Instrument"] == ric] if "Instrument" in df.columns else df.loc[[ric]]
-        )
-        if not row.empty:
-            contracts.append(
-                {
-                    "ric": ric,
-                    "name": row["DSPLY_NAME"].iloc[0] if "DSPLY_NAME" in row else "",
-                    "expiry_date": row["EXPIR_DATE"].iloc[0]
-                    if "EXPIR_DATE" in row
-                    else None,
-                    "settle": row["SETTLE"].iloc[0] if "SETTLE" in row else None,
-                    "open_interest": row["OPINT_1"].iloc[0]
-                    if "OPINT_1" in row
-                    else None,
-                }
-            )
-
-    return contracts
-
-
-def get_contract_specs(
-    ric: str,
-    client: LSEGDataClient | None = None,
-) -> dict:
-    """
-    Get contract specifications for a single RIC.
-
-    Args:
-        ric: LSEG RIC code.
-        client: Optional LSEGDataClient instance.
-
-    Returns:
-        Dict with contract specs.
-    """
-    if client is None:
-        client = get_client()
-
-    try:
-        df = client.get_data(
-            rics=[ric],
-            fields=[
-                "DSPLY_NAME",
-                "EXPIR_DATE",
-                "SETTLE",
-                "OPINT_1",
-                "ACVOL_1",
-                "CF_LAST",
-            ],
-        )
-
-        if df.empty:
-            return {}
-
-        row = df.iloc[0]
-        return {
-            "ric": ric,
-            "name": row.get("DSPLY_NAME"),
-            "expiry_date": row.get("EXPIR_DATE"),
-            "settle": row.get("SETTLE"),
-            "open_interest": row.get("OPINT_1"),
-            "volume": row.get("ACVOL_1"),
-            "last_price": row.get("CF_LAST"),
-        }
-    except DataRetrievalError as e:
-        logger.error(f"Failed to get specs for {ric}: {e}")
-        return {}
 
 
 # =============================================================================
@@ -770,128 +824,22 @@ def _normalize_columns(
     df: pd.DataFrame,
     column_mapping: dict[str, str] | None = None,
 ) -> pd.DataFrame:
-    """
-    Normalize LSEG column names to standard format.
-
-    Args:
-        df: DataFrame with LSEG column names.
-        column_mapping: Mapping from LSEG field names to normalized columns.
-
-    Returns:
-        DataFrame with normalized column names.
-    """
-    if df.empty:
-        return df
-
-    if column_mapping is None:
-        column_mapping = COLUMN_MAPPING
-
-    # Canonical columns take precedence, followed by mapping insertion order.
-    # Use positions because even the source labels can be duplicated.
-    priority = {name: i for i, name in enumerate(column_mapping)}
-    groups: dict[str, list[tuple[int, int]]] = {}
-    for i, col in enumerate(df.columns):
-        source = col.upper() if isinstance(col, str) else col
-        target = column_mapping.get(source, col)
-        groups.setdefault(target, []).append((priority.get(source, -1), i))
-
-    if len(groups) == len(df.columns):
-        return df.set_axis(list(groups), axis=1)
-
-    result: dict[str, pd.Series] = {}
-    for target, positions in groups.items():
-        first, *rest = sorted(positions)
-        values = df.iloc[:, first[1]]
-        for _, pos in rest:
-            # Stacked RICs can share timestamps. Coalesce by row position.
-            values = (
-                values.reset_index(drop=True)
-                .combine_first(df.iloc[:, pos].reset_index(drop=True))
-                .set_axis(df.index)
-            )
-        result[target] = values
-    return pd.DataFrame(result, index=df.index)
-
-
-def _fill_missing_bond_yields(
-    df: pd.DataFrame,
-    column_mapping: dict[str, str] | None = None,
-) -> pd.DataFrame:
-    """
-    Fill normalized bond yield fields when vendor history omits MID_YLD_1.
-
-    Recent US Treasury `=RRPS` history can return populated bid/ask yield
-    fields (`B_YLD_1`, `A_YLD_1`, plus open/high/low yields) while leaving
-    `MID_YLD_1` null. After normalization those become `yield_bid`,
-    `yield_ask`, `open_yield`, `yield_high`, and `yield_low`.
-
-    For bond-shaped data, derive `yield` from the bid/ask midpoint when it is
-    otherwise missing, keeping downstream storage and round-trip behavior
-    stable despite LSEG's inconsistent field population.
-    """
-    if df.empty:
-        return df
-
-    if column_mapping is None:
-        column_mapping = COLUMN_MAPPING
-
-    normalized_targets = set(column_mapping.values())
-    is_bond_shape = "yield" in normalized_targets and "open_price" in normalized_targets
-    if not is_bond_shape:
-        return df
-
-    if "yield" not in df.columns:
-        df["yield"] = pd.Series(pd.NA, index=df.index, dtype="Float64")
-    else:
-        df["yield"] = pd.to_numeric(df["yield"], errors="coerce").astype("Float64")
-
-    if "yield_bid" in df.columns and "yield_ask" in df.columns:
-        yield_bid = pd.to_numeric(df["yield_bid"], errors="coerce")
-        yield_ask = pd.to_numeric(df["yield_ask"], errors="coerce")
-        missing_yield = df["yield"].isna()
-        if missing_yield.any():
-            midpoint = ((yield_bid + yield_ask) / 2).astype("Float64")
-            df.loc[missing_yield, "yield"] = midpoint.loc[missing_yield]
-
-    if "yield" in df.columns and "SEC_YLD_1" in df.columns:
-        missing_yield = df["yield"].isna()
-        if missing_yield.any():
-            secondary_yield = pd.to_numeric(df["SEC_YLD_1"], errors="coerce").astype(
-                "Float64"
-            )
-            df.loc[missing_yield, "yield"] = secondary_yield.loc[missing_yield]
-
-    return df
+    """Normalize a legacy mapping while preserving unrecognized provider fields."""
+    return FieldMapper.normalize_frame(
+        df,
+        _shape_or_aliases(column_mapping),
+        keep_extra=True,
+    )
 
 
 def _drop_sparse_intraday_ohlcv_rows(
     df: pd.DataFrame,
     *,
     granularity: Granularity,
-    column_mapping: dict[str, str] | None = None,
     context: str | None = None,
 ) -> pd.DataFrame:
-    """
-    Drop intraday OHLCV rows that do not contain any usable close/price.
-
-    LSEG intraday futures can emit sparse volume-only bars where the bar exists
-    for a time bucket but all price fields are null. Those rows are not usable
-    as OHLCV observations and previously made it all the way to storage, where
-    they were skipped as a last-resort safeguard.
-
-    We now drop them earlier in the fetch path for intraday OHLCV data while
-    keeping the storage-layer skip as defense in depth.
-    """
-    if df.empty or granularity == Granularity.DAILY:
-        return df
-
-    if column_mapping is None:
-        column_mapping = COLUMN_MAPPING
-
-    normalized_targets = set(column_mapping.values())
-    is_ohlcv_shape = {"open", "high", "low", "close"}.issubset(normalized_targets)
-
-    if not is_ohlcv_shape:
+    """Keep daily volume for roll detection but omit intraday bars without prices."""
+    if df.empty or not granularity.is_intraday:
         return df
 
     prices = df.columns.intersection(["close", "mid", "settle", "last"])

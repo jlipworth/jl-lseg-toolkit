@@ -16,7 +16,6 @@ from lseg_toolkit.exceptions import StorageError
 from lseg_toolkit.timeseries.enums import AssetClass, DataShape
 from lseg_toolkit.timeseries.models.instruments import futures_root
 
-from .queries import Queries
 from .types import (
     BondDetails,
     EquityDetails,
@@ -333,7 +332,7 @@ def get_instrument_id(
         Instrument ID or None if not found.
     """
     with conn.cursor() as cur:
-        cur.execute(*Queries.instrument_exists(symbol))
+        cur.execute("SELECT id FROM instruments WHERE symbol = %s", [symbol])
         result = cur.fetchone()
     return result["id"] if result else None
 

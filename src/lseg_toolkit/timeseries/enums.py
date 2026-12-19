@@ -74,6 +74,10 @@ class Granularity(StrEnum):
     WEEKLY = "weekly"
     MONTHLY = "monthly"
 
+    @property
+    def is_intraday(self) -> bool:
+        return self not in (Granularity.DAILY, Granularity.WEEKLY, Granularity.MONTHLY)
+
 
 class ContinuousType(StrEnum):
     """Type of continuous contract series."""
@@ -115,7 +119,3 @@ class FuturesMonth(StrEnum):
         if not 1 <= month <= 12:
             raise ValueError("month must be between 1 and 12")
         return tuple(cls)[month - 1]
-
-    def to_month(self) -> int:
-        """Get month number (1-12) from month code."""
-        return tuple(type(self)).index(self) + 1

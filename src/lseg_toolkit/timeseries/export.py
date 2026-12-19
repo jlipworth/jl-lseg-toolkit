@@ -448,25 +448,3 @@ def export_symbol(
     if not files:
         raise StorageError(f"No data to export for {symbol}")
     return files[0]
-
-
-def export_all(
-    db_path: str | None = None,
-    output_dir: str = "data/parquet",
-    *,
-    config: DatabaseConfig | None = None,
-) -> dict[str, list[Path]]:
-    """
-    Export all data and metadata to Parquet.
-
-    Args:
-        db_path: Deprecated legacy path (ignored); use config or environment.
-        config: PostgreSQL configuration; defaults to environment.
-        output_dir: Output directory.
-
-    Returns:
-        Dict with 'data' and 'metadata' keys containing file lists.
-    """
-    data_files = export_to_parquet(db_path, output_dir, config=config)
-    metadata = export_metadata(db_path, output_dir, config=config)
-    return {"data": data_files, "metadata": list(metadata.values())}

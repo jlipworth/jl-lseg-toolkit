@@ -724,25 +724,3 @@ def init_schema(conn: psycopg.Connection[dict[str, Any]]) -> None:
         conn.commit()
     except psycopg.Error as e:
         raise StorageError(f"Failed to initialize schema: {e}") from e
-
-
-def check_timescaledb(conn: psycopg.Connection[dict[str, Any]]) -> bool:
-    """
-    Check if TimescaleDB extension is available.
-
-    Args:
-        conn: PostgreSQL connection.
-
-    Returns:
-        True if TimescaleDB is installed and available.
-    """
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT EXISTS(SELECT 1 FROM pg_extension "
-                "WHERE extname = 'timescaledb')"
-            )
-            result = cur.fetchone()
-            return bool(result and result["exists"])
-    except psycopg.Error:
-        return False

@@ -10,6 +10,7 @@ import os
 from dataclasses import dataclass
 
 from lseg_toolkit.timeseries.client import ClientConfig
+from lseg_toolkit.timeseries.constants import INTRADAY_RETENTION_DAYS
 
 
 @dataclass
@@ -32,9 +33,7 @@ class SchedulerConfig:
     consecutive_failure_threshold: int = 5  # pause instrument after this many failures
 
     # Intraday constraints
-    intraday_retention_days: int = (
-        365  # LSEG intraday data retention (verified: 365 days for 5min/hourly)
-    )
+    intraday_retention_days: int = INTRADAY_RETENTION_DAYS
 
     # Default job settings
     default_lookback_days: int = 5
@@ -97,7 +96,7 @@ class SchedulerConfig:
                 os.getenv("SCHEDULER_FAILURE_THRESHOLD", "5")
             ),
             intraday_retention_days=int(
-                os.getenv("SCHEDULER_INTRADAY_RETENTION", "365")
+                os.getenv("SCHEDULER_INTRADAY_RETENTION", str(INTRADAY_RETENTION_DAYS))
             ),
             default_lookback_days=int(os.getenv("SCHEDULER_LOOKBACK_DAYS", "5")),
             default_max_chunk_days=int(os.getenv("SCHEDULER_MAX_CHUNK_DAYS", "30")),

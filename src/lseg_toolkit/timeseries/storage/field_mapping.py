@@ -9,7 +9,7 @@ column names (close, volume, etc.) with fallback chains.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pandas as pd
 
@@ -18,9 +18,6 @@ from lseg_toolkit.timeseries.enums import DataShape
 
 from .types import SHAPES
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
 
 @dataclass
 class FieldMapping:
@@ -28,19 +25,6 @@ class FieldMapping:
 
     target: str  # Our column name
     sources: list[str]  # LSEG field names (priority order)
-    required: bool = False  # Raise if not found?
-    transform: Callable[[Any], Any] | None = None  # Optional transform
-
-    def extract(self, row: pd.Series) -> Any:
-        """Extract value from row using fallback chain."""
-        for source in self.sources:
-            value = row.get(source)
-            if value is not None and not pd.isna(value):
-                return self.transform(value) if self.transform else value
-
-        if self.required:
-            raise ValueError(f"Required field '{self.target}' not found in row")
-        return None
 
 
 class FieldMapper:
@@ -53,7 +37,6 @@ class FieldMapper:
         FieldMapping(
             "close",
             ["close", "TRDPRC_1", "mid", "MID_PRICE", "last", "settle", "SETTLE"],
-            required=True,
         ),
         FieldMapping("volume", ["volume", "ACVOL_UNS"]),
         FieldMapping("settle", ["settle", "SETTLE"]),
@@ -99,7 +82,7 @@ class FieldMapper:
         FieldMapping("bid", ["bid", "BID"]),
         FieldMapping("ask", ["ask", "ASK"]),
         FieldMapping("open_price", ["open_price", "MID_OPEN", "OPEN_PRC"]),
-        FieldMapping("yield", ["yield", "MID_YLD_1"], required=True),
+        FieldMapping("yield", ["yield", "MID_YLD_1"]),
         FieldMapping("yield_bid", ["yield_bid", "B_YLD_1"]),
         FieldMapping("yield_ask", ["yield_ask", "A_YLD_1"]),
         FieldMapping("open_yield", ["open_yield", "OPEN_YLD"]),
@@ -174,13 +157,36 @@ class FieldMapper:
         return frame
 
     @classmethod
-    def normalize_frame(cls, data: pd.DataFrame, data_shape: DataShape) -> pd.DataFrame:
-        """Resolve aliases by priority, including duplicate labels."""
+    def normalize_frame(
+        cls,
+        data: pd.DataFrame,
+        data_shape: DataShape | dict[str, str],
+        *,
+        keep_extra: bool = False,
+    ) -> pd.DataFrame:
+        """Resolve aliases case-insensitively, with canonical columns first.
+
+        Generic fetch callers may supply ordered aliases instead of a shape.
+        Storage always provides a shape and retains only its writable columns.
+        """
         data = cls.single_instrument(data)
-        spec = SHAPES[data_shape]
+        mappings: dict[str, list[str]] = {}
+        if isinstance(data_shape, dict):
+            spec = None
+            for source, target in data_shape.items():
+                mappings.setdefault(target, [target]).append(source)
+        else:
+            spec = SHAPES[data_shape]
+            mappings = {field: [field] for field in spec.fields}
+            mappings.update({m.target: m.sources for m in cls.get_mappings(data_shape)})
+
         positions: dict[str, list[int]] = {}
         for i, name in enumerate(data.columns):
-            positions.setdefault(str(name), []).append(i)
+            positions.setdefault(str(name).upper(), []).append(i)
+        # A normalized "bid" must precede raw "BID" regardless of column order.
+        for indices in positions.values():
+            if len(indices) > 1:
+                indices.sort(key=lambda i: data.columns[i] not in mappings)
         fields: dict[str, pd.Series] = {}
 
         def fallback(target: str, values: pd.Series) -> None:
@@ -196,11 +202,19 @@ class FieldMapper:
                     current = current.astype("Float64")
                 fields[target] = current.where(current.notna(), values)
 
-        mappings = {m.target: m.sources for m in cls.get_mappings(data_shape)}
-        for target in dict.fromkeys((*spec.fields, *mappings)):
-            for source in mappings.get(target, [target]):
-                for i in positions.get(source, []):
+        matched: set[str] = set()
+        for target, sources in mappings.items():
+            for key in dict.fromkeys(source.upper() for source in sources):
+                matched.add(key)
+                for i in positions.get(key, []):
                     fallback(target, data.iloc[:, i])
+
+        if keep_extra or spec is None:
+            for i, name in enumerate(data.columns):
+                if str(name).upper() not in matched:
+                    fallback(name, data.iloc[:, i])
+        if spec is None:
+            return pd.DataFrame(fields, index=data.index)
 
         for target, bid, ask in spec.midpoints:
             if target in fields and not fields[target].isna().any():
@@ -227,6 +241,8 @@ class FieldMapper:
                 + pd.to_numeric(fields["accrued_interest"]),
             )
 
+        if keep_extra:
+            return pd.DataFrame(fields, index=data.index)
         return pd.DataFrame(
             {k: fields[k] for k in spec.fields if k in fields}, index=data.index
         )

@@ -17,13 +17,11 @@ from psycopg.pq import TransactionStatus
 from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries.cache import (
     DateGap,
-    _schedule,
     detect_gaps,
-    fetch_batch_history,
-    fetch_single_history,
 )
+from lseg_toolkit.timeseries.calendars import _schedule
 from lseg_toolkit.timeseries.enums import Granularity
-from lseg_toolkit.timeseries.fed_funds import parse_ff_continuous_rank
+from lseg_toolkit.timeseries.fetch import fetch_grouped_history, fetch_single_history
 from lseg_toolkit.timeseries.scheduler.config import SchedulerConfig
 from lseg_toolkit.timeseries.scheduler.models import (
     ExtractionResult,
@@ -109,7 +107,6 @@ class ExtractionJob:
             return JobRunResult(self.job_id, 0, "skipped", 0, 0, 0, 0, [])
 
         job = JobDefinition.from_row(row)
-        settings = job.model_dump()
         instruments = job.instruments
         if not instruments:
             logger.warning("No instruments in universe for job %s", job.name)
@@ -130,7 +127,7 @@ class ExtractionJob:
             self._fetch_plans(plans, job.granularity, job.max_chunk_days)
             for plan in plans:
                 item = self._extract_instrument(
-                    conn, plan.spec, plan.instrument_id, settings, plan=plan
+                    conn, plan.spec, plan.instrument_id, job, plan=plan
                 )
                 conn.commit()
                 if item.skipped:
@@ -313,11 +310,7 @@ class ExtractionJob:
         start = (state and state.get("last_success_date")) or end - timedelta(
             days=lookback_days
         )
-        if granularity not in (
-            Granularity.DAILY,
-            Granularity.WEEKLY,
-            Granularity.MONTHLY,
-        ):
+        if granularity.is_intraday:
             start = max(
                 start, end - timedelta(days=self.config.intraday_retention_days)
             )
@@ -384,45 +377,37 @@ class ExtractionJob:
         """Group identical chunks within one job interval, with no open DB transaction."""
         if max_chunk_days <= 0:
             raise ValueError("max_chunk_days must be positive")
-        groups: dict[tuple[date, date, bool], list[_Plan]] = {}
+        requests = []
         for plan in plans:
-            is_ff = parse_ff_continuous_rank(plan.spec.ric) is not None
             for gap in plan.gaps:
                 current = gap.start
                 while current <= gap.end:
                     last = min(current + timedelta(days=max_chunk_days - 1), gap.end)
-                    groups.setdefault((current, last, is_ff), []).append(plan)
+                    requests.append((plan, plan.spec.ric, current, last))
                     current = last + timedelta(days=1)
 
-        for (first, last, _), tasks in groups.items():
-            pending = [plan for plan in tasks if plan.error is None]
-            if not pending:
-                continue
-            batch = {}
-            if "_fetch_timeseries" not in vars(self):
-                batch = fetch_batch_history(
-                    self.client,
-                    [p.spec.ric for p in pending],
-                    first,
-                    last,
-                    granularity,
-                    max_batch_size=self.config.max_rics_per_batch,
-                )
-            for plan in pending:
-                try:
-                    df = (
-                        batch[plan.spec.ric]
-                        if batch
-                        else self._fetch_timeseries(plan.spec, first, last, granularity)
-                    )
-                    if isinstance(df, Exception):
-                        raise df
-                    if df is None:
-                        raise ValueError(f"No provider response for {plan.spec.symbol}")
-                    plan.chunks.append((first, last, df))
-                except Exception as exc:
-                    plan.error = exc
-                    plan.chunks.clear()
+        def fetch_one(
+            plan: _Plan, first: date, last: date, interval: Granularity
+        ) -> pd.DataFrame:
+            return self._fetch_timeseries(plan.spec, first, last, interval)
+
+        for plan, first, last, df in fetch_grouped_history(
+            self.client,
+            requests,
+            granularity,
+            max_batch_size=1
+            if "_fetch_timeseries" in vars(self)
+            else self.config.max_rics_per_batch,
+            pending=lambda plan: plan.error is None,
+            fetch_one=fetch_one,
+        ):
+            if df is None:
+                df = ValueError(f"No provider response for {plan.spec.symbol}")
+            if isinstance(df, Exception):
+                plan.error = df
+                plan.chunks.clear()
+            else:
+                plan.chunks.append((first, last, df))
 
     @staticmethod
     def _save_chunks(
@@ -454,18 +439,25 @@ class ExtractionJob:
         conn: psycopg.Connection[dict[str, Any]],
         spec: InstrumentSpec,
         instrument_id: int,
-        job: dict,
+        job: JobDefinition | dict,
         *,
         plan: _Plan | None = None,
     ) -> ExtractionResult:
         """Commit observations, coverage and the success watermark atomically."""
-        granularity = Granularity(job["granularity"])
+        if isinstance(job, JobDefinition):
+            granularity = job.granularity
+            lookback_days = job.lookback_days
+            max_chunk_days = job.max_chunk_days
+        else:
+            granularity = Granularity(job["granularity"])
+            lookback_days = job["lookback_days"]
+            max_chunk_days = job["max_chunk_days"]
         try:
             if plan is None:
                 plan = _Plan(spec, instrument_id)
                 with conn.transaction():
                     plan.state = get_instrument_state(conn, self.job_id, instrument_id)
-                    self._set_window(plan, job["lookback_days"], granularity)
+                    self._set_window(plan, lookback_days, granularity)
                     if plan.window:
                         plan.gaps = self._gaps(
                             conn,
@@ -475,7 +467,7 @@ class ExtractionJob:
                             granularity,
                             plan.expected,
                         )
-                self._fetch_plans([plan], granularity, job["max_chunk_days"])
+                self._fetch_plans([plan], granularity, max_chunk_days)
             if plan.error is not None:
                 raise plan.error
             if plan.window is None:

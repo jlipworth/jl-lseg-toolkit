@@ -122,7 +122,7 @@ def build_continuous(
     elif roll_method == RollMethod.FIXED_DAYS:
         roll_dates = _detect_roll_dates_fixed(contracts_data, roll_days_before)
     elif roll_method == RollMethod.EXPIRY:
-        roll_dates = _detect_roll_dates_expiry(contracts_data)
+        roll_dates = _detect_roll_dates_fixed(contracts_data, days_before=0)
     else:
         raise RollCalculationError(f"Unknown roll method: {roll_method}")
 
@@ -140,14 +140,6 @@ def build_continuous(
 
     # Build roll events
     roll_events = _build_roll_events(contracts_data, roll_dates, roll_method.value)
-
-    if [
-        (event.roll_date, event.from_contract, event.to_contract)
-        for event in roll_events
-    ] != roll_dates:
-        raise RollCalculationError(
-            "Roll events do not match detected consecutive transitions"
-        )
 
     return _stitch(contracts_data, ordered, roll_events, continuous_type), roll_events
 
@@ -279,40 +271,6 @@ def _detect_roll_dates_fixed(
             logger.info(
                 f"Fixed roll ({days_before}d): {front} -> {back} on {roll_date}"
             )
-
-    return roll_dates
-
-
-def _detect_roll_dates_expiry(
-    contracts_data: dict[str, pd.DataFrame],
-) -> list[tuple[date, str, str]]:
-    """
-    Detect roll dates at contract expiry.
-
-    Returns:
-        List of (roll_date, from_contract, to_contract) tuples.
-    """
-    contracts = _ordered_contracts(contracts_data)
-    if len(contracts) < 2:
-        return []
-
-    roll_dates: list[tuple[date, str, str]] = []
-
-    for i in range(len(contracts) - 1):
-        front = contracts[i]
-        back = contracts[i + 1]
-
-        front_df = contracts_data[front]
-        if front_df.empty:
-            continue
-
-        # Roll on last date of front contract
-        last_date = front_df.index.max()
-        if hasattr(last_date, "date"):
-            last_date = last_date.date()
-
-        roll_dates.append((last_date, front, back))
-        logger.info(f"Expiry roll: {front} -> {back} on {last_date}")
 
     return roll_dates
 

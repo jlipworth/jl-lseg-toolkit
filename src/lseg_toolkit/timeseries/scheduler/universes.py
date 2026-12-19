@@ -42,7 +42,10 @@ from lseg_toolkit.timeseries.constants import (
     get_g7_ois_ric,
 )
 from lseg_toolkit.timeseries.enums import AssetClass, DataShape
-from lseg_toolkit.timeseries.fed_funds import get_ff_continuous_symbol
+from lseg_toolkit.timeseries.fed_funds.extraction import (
+    get_ff_continuous_symbol,
+    get_ff_display_name,
+)
 from lseg_toolkit.timeseries.stir_futures import get_continuous_ric
 
 
@@ -133,11 +136,7 @@ def _build_stir_ff() -> list[InstrumentSpec]:
             ric=get_continuous_ric("FF", month=rank),
             asset_class=AssetClass.STIR_FUTURES,
             data_shape=DataShape.OHLCV,
-            name=(
-                "30-Day Fed Funds Continuous"
-                if rank == 1
-                else f"30-Day Fed Funds Continuous Rank {rank}"
-            ),
+            name=get_ff_display_name(rank),
         )
         for rank in range(1, 13)
     ]

@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 
 from psycopg.conninfo import make_conninfo
 
+from lseg_toolkit.timeseries.constants import INTRADAY_RETENTION_DAYS
 from lseg_toolkit.timeseries.enums import (
     AssetClass,
     ContinuousType,
@@ -91,7 +92,7 @@ class DatabaseConfig:
 
 def _default_start_date() -> date:
     """Default start date: 1 year ago."""
-    return date.today() - timedelta(days=365)
+    return date.today() - timedelta(days=INTRADAY_RETENTION_DAYS)
 
 
 def _default_end_date() -> date:
@@ -143,18 +144,11 @@ class TimeSeriesConfig:
             raise ValueError("start_date must be <= end_date")
 
         # Validate intraday date range
-        if self.granularity in (
-            Granularity.TICK,
-            Granularity.MINUTE_1,
-            Granularity.MINUTE_5,
-            Granularity.MINUTE_10,
-            Granularity.MINUTE_30,
-            Granularity.HOURLY,
-        ):
+        if self.granularity.is_intraday:
             days_range = (self.end_date - self.start_date).days
-            if days_range > 365:
+            if days_range > INTRADAY_RETENTION_DAYS:
                 raise ValueError(
-                    f"Intraday data only available for ~365 days. "
+                    f"Intraday data only available for ~{INTRADAY_RETENTION_DAYS} days. "
                     f"Requested range: {days_range} days"
                 )
 
