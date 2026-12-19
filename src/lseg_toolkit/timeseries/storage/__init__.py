@@ -48,9 +48,9 @@ from .progress import (
     update_extraction_progress,
 )
 from .queries import Queries
-from .reader import get_data_coverage, get_data_range, load_timeseries
+from .reader import get_data_coverage, get_data_range, load_timeseries, load_timestamps
 from .resolver import SymbolResolver
-from .roll_events import get_roll_events, save_roll_event
+from .roll_events import get_roll_events, save_roll_event, save_roll_events
 from .types import (
     BondDetails,
     EquityDetails,
@@ -85,6 +85,7 @@ __all__ = [
     "save_timeseries",
     # Reader
     "load_timeseries",
+    "load_timestamps",
     "get_data_range",
     "get_data_coverage",
     # Field Mapping
@@ -96,6 +97,7 @@ __all__ = [
     "SymbolResolver",
     # Roll Events
     "save_roll_event",
+    "save_roll_events",
     "get_roll_events",
     # Progress
     "log_extraction",

@@ -112,10 +112,10 @@ class FuturesMonth(StrEnum):
     @classmethod
     def from_month(cls, month: int) -> "FuturesMonth":
         """Get month code from month number (1-12)."""
-        codes = ["F", "G", "H", "J", "K", "M", "N", "Q", "U", "V", "X", "Z"]
-        return cls(codes[month - 1])
+        if not 1 <= month <= 12:
+            raise ValueError("month must be between 1 and 12")
+        return tuple(cls)[month - 1]
 
     def to_month(self) -> int:
         """Get month number (1-12) from month code."""
-        codes = ["F", "G", "H", "J", "K", "M", "N", "Q", "U", "V", "X", "Z"]
-        return codes.index(self.value) + 1
+        return tuple(type(self)).index(self) + 1

@@ -7,7 +7,12 @@ across the storage layer.
 
 from __future__ import annotations
 
-from lseg_toolkit.timeseries.enums import DataShape
+from datetime import UTC, date, datetime, time
+from functools import cache
+
+from lseg_toolkit.timeseries.enums import DataShape, Granularity
+
+from .types import SHAPES
 
 
 class Queries:
@@ -22,8 +27,9 @@ class Queries:
     def get_instrument_id(symbol_or_ric: str) -> tuple[str, list]:
         """Get instrument ID by symbol or RIC."""
         return (
-            "SELECT id FROM instruments WHERE symbol = %s OR lseg_ric = %s",
-            [symbol_or_ric, symbol_or_ric],
+            "SELECT id FROM instruments WHERE symbol = %s OR lseg_ric = %s "
+            "ORDER BY (symbol = %s) DESC, id LIMIT 1",
+            [symbol_or_ric] * 3,
         )
 
     @staticmethod
@@ -37,57 +43,61 @@ class Queries:
         return "SELECT data_shape FROM instruments WHERE id = %s", [instrument_id]
 
     @staticmethod
+    @cache
+    def _source(shape: DataShape) -> str:
+        spec = SHAPES[shape]
+        predicates = " AND ".join(
+            f"{key} = %s" for key in spec.keys if key != spec.time_key
+        )
+        return f"FROM {spec.table} WHERE {predicates}"
+
+    @staticmethod
+    @cache
+    def _observation_select(shape: DataShape, timestamps_only: bool) -> str:
+        spec = SHAPES[shape]
+        columns = (spec.time_key,) if timestamps_only else (spec.time_key, *spec.fields)
+        return f"SELECT {', '.join(columns)} {Queries._source(shape)}"
+
+    @staticmethod
+    def observations(
+        shape: DataShape,
+        instrument_id: int,
+        granularity: Granularity,
+        start: date | None,
+        end: date | None,
+        *,
+        timestamps_only: bool,
+    ) -> tuple[str, list]:
+        spec = SHAPES[shape]
+        spec.validate(granularity)
+        key = spec.time_key
+        query = Queries._observation_select(shape, timestamps_only)
+        params: list = [instrument_id]
+        if "granularity" in spec.keys:
+            params.append(granularity.value)
+        for day, operator, bound in ((start, ">=", time.min), (end, "<=", time.max)):
+            if day is not None:
+                query += f" AND {key} {operator} %s"
+                params.append(
+                    day if key == "date" else datetime.combine(day, bound, UTC)
+                )
+        return query + f" ORDER BY {key} ASC", params
+
+    @staticmethod
     def get_date_range(data_shape: DataShape, granularity: str | None = None) -> str:
-        """
-        Get date range query for a data shape.
+        spec = SHAPES[data_shape]
+        if granularity is not None:
+            spec.validate(Granularity(granularity))
 
-        Args:
-            data_shape: The data shape to query.
-            granularity: Granularity value (not used for FIXING).
+        def aggregate(fn: str) -> str:
+            value = f"{fn}({spec.time_key})"
+            if spec.time_key == "ts":
+                value = f"({value} AT TIME ZONE 'UTC')::date"
+            return f"{value} AS {fn.lower()}"
 
-        Returns:
-            SQL query string with placeholders for instrument_id (and granularity if applicable).
-        """
-        table = _get_table_for_shape(data_shape)
-
-        if data_shape == DataShape.FIXING:
-            return f"""
-                SELECT MIN(date), MAX(date)
-                FROM {table}
-                WHERE instrument_id = %s
-            """
-        else:
-            return f"""
-                SELECT CAST(MIN(ts) AS DATE), CAST(MAX(ts) AS DATE)
-                FROM {table}
-                WHERE instrument_id = %s AND granularity = %s
-            """
+        bounds = ", ".join(map(aggregate, ("MIN", "MAX")))
+        return f"SELECT {bounds} {Queries._source(data_shape)}"
 
     @staticmethod
     def count_rows(data_shape: DataShape) -> str:
-        """
-        Get row count query for a data shape.
-
-        Args:
-            data_shape: The data shape to query.
-
-        Returns:
-            SQL query string with placeholders for instrument_id (and granularity if applicable).
-        """
-        table = _get_table_for_shape(data_shape)
-
-        if data_shape == DataShape.FIXING:
-            return f"SELECT COUNT(*) FROM {table} WHERE instrument_id = %s"
-        else:
-            return f"SELECT COUNT(*) FROM {table} WHERE instrument_id = %s AND granularity = %s"
-
-
-def _get_table_for_shape(data_shape: DataShape) -> str:
-    """Map DataShape to table name."""
-    return {
-        DataShape.OHLCV: "timeseries_ohlcv",
-        DataShape.QUOTE: "timeseries_quote",
-        DataShape.RATE: "timeseries_rate",
-        DataShape.BOND: "timeseries_bond",
-        DataShape.FIXING: "timeseries_fixing",
-    }.get(data_shape, "timeseries_ohlcv")
+        return f"SELECT COUNT(*) AS count {Queries._source(data_shape)}"

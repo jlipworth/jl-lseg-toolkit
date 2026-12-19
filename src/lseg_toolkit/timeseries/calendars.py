@@ -7,7 +7,7 @@ contract roll dates, and LSEG/CME session dates for intraday data.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from functools import lru_cache
 from typing import Literal
 
@@ -18,25 +18,51 @@ import pandas as pd
 ExchangeCode = Literal["CME", "NYSE", "EUREX", "ICE"]
 
 
-@lru_cache(maxsize=4)
-def _get_calendar(exchange: ExchangeCode) -> xcals.ExchangeCalendar:
-    """Get an exchange calendar (cached)."""
-    calendar_map = {
-        "CME": "CME",
-        "NYSE": "XNYS",
-        "EUREX": "XEUR",
-        "ICE": "IEPA",
-    }
-    cal_code = calendar_map.get(exchange, exchange)
-    return xcals.get_calendar(cal_code)
+_ALIASES = {"CME": "CME", "NYSE": "XNYS", "EUREX": "XEUR", "ICE": "IEPA"}
+
+
+def resolve_exchange_alias(exchange: str) -> str:
+    """Translate supported exchange names and accept native calendar codes."""
+    return _ALIASES.get(exchange.upper(), exchange)
+
+
+@lru_cache(maxsize=8)
+def _get_calendar(exchange: str) -> xcals.ExchangeCalendar:
+    return xcals.get_calendar(resolve_exchange_alias(exchange))
+
+
+def _calendar_for_range(
+    exchange: str, start: date, end: date
+) -> xcals.ExchangeCalendar:
+    """Expand the calendar so out-of-range dates are not treated as holidays."""
+    calendar = _get_calendar(exchange)
+    if calendar.first_session.date() <= start and end <= calendar.last_session.date():
+        return calendar
+    try:
+        # Pad for weekends and holidays at either edge.
+        return xcals.get_calendar(
+            resolve_exchange_alias(exchange),
+            start=start - timedelta(days=14),
+            end=end + timedelta(days=14),
+        )
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"{exchange} calendar cannot cover {start} through {end}"
+        ) from exc
+
+
+def sessions_in_range(exchange: str, start: date, end: date) -> pd.DatetimeIndex:
+    """Resolve inclusive sessions, including dates outside the default window."""
+    if start > end:
+        raise ValueError("start_date must be <= end_date")
+    calendar = _calendar_for_range(exchange, start, end)
+    return calendar.sessions_in_range(start, end)
 
 
 def _next_trading_day(dt: date, exchange: ExchangeCode = "CME") -> date:
     """Get the next trading day on or after the given date."""
-    cal = _get_calendar(exchange)
-    ts = pd.Timestamp(dt)
-    result = cal.date_to_session(ts, direction="next")
-    return result.date()
+    cal = _calendar_for_range(exchange, dt, dt)
+    return cal.date_to_session(pd.Timestamp(dt), direction="next").date()
 
 
 def first_trading_day_of_month(
@@ -105,11 +131,7 @@ def get_lseg_cme_session_dates(index: pd.Index) -> pd.Series:
     Returns:
         Series of Python ``date`` objects aligned to the input index.
     """
-    timestamps = pd.to_datetime(index)
-    if getattr(timestamps, "tz", None) is None:
-        timestamps = timestamps.tz_localize("UTC")
-    else:
-        timestamps = timestamps.tz_convert("UTC")
+    timestamps = pd.to_datetime(index, utc=True)
     return pd.Series((timestamps + pd.Timedelta(hours=2)).date, index=index)
 
 
@@ -142,10 +164,7 @@ def get_lseg_continuous_roll_dates(
         >>> get_lseg_continuous_roll_dates(2024, 2024, "monthly", "CME")
         [date(2024, 1, 2), date(2024, 2, 1), ...]  # 12 dates
     """
-    if frequency == "quarterly":
-        months = [3, 6, 9, 12]
-    else:
-        months = list(range(1, 13))
+    months = [3, 6, 9, 12] if frequency == "quarterly" else list(range(1, 13))
 
     roll_dates = []
     for year in range(start_year, end_year + 1):

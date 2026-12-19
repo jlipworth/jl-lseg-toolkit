@@ -44,6 +44,7 @@ class DatabaseConfig:
 
     # Batch settings - maximized for historical backfills
     batch_size: int = 50_000  # Rows per COPY batch
+    sslmode: str | None = None
 
     @property
     def dsn(self) -> str:
@@ -54,6 +55,7 @@ class DatabaseConfig:
             dbname=self.database,
             user=self.user,
             password=self.password,
+            sslmode=self.sslmode,
         )
 
     @classmethod
@@ -67,6 +69,7 @@ class DatabaseConfig:
             TSDB_DATABASE / POSTGRES_DB: Database name (default: timeseries)
             TSDB_USER / POSTGRES_USER: Database user (default: postgres)
             TSDB_PASSWORD / POSTGRES_PASSWORD: Database password (default: empty)
+            TSDB_SSLMODE: Optional libpq SSL mode
             TSDB_POOL_MIN: Min pool connections (default: 2)
             TSDB_POOL_MAX: Max pool connections (default: 10)
             TSDB_BATCH_SIZE: Rows per COPY batch (default: 50000)
@@ -79,6 +82,7 @@ class DatabaseConfig:
             user=os.getenv("TSDB_USER", "") or os.getenv("POSTGRES_USER", "postgres"),
             password=os.getenv("TSDB_PASSWORD", "")
             or os.getenv("POSTGRES_PASSWORD", ""),
+            sslmode=os.getenv("TSDB_SSLMODE") or None,
             pool_min_size=int(os.getenv("TSDB_POOL_MIN", "2")),
             pool_max_size=int(os.getenv("TSDB_POOL_MAX", "10")),
             batch_size=int(os.getenv("TSDB_BATCH_SIZE", "50000")),

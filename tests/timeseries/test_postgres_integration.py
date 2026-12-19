@@ -239,3 +239,47 @@ def test_scheduler_sql_error_records_failure_in_usable_transaction(
         assert state["consecutive_failures"] == 1
         assert state["last_success_date"] is None
         assert conn.execute("SELECT 1 AS usable").fetchone()["usable"] == 1
+
+
+def test_continuous_registration_copy_conflicts_and_roll_retries(
+    postgres_dsn, monkeypatch
+):
+    from lseg_toolkit.timeseries.models import RollEvent
+    from lseg_toolkit.timeseries.storage import (
+        get_roll_events,
+        save_roll_event,
+        save_roll_events,
+    )
+
+    monkeypatch.setenv("TSDB_BATCH_SIZE", "1")
+    with psycopg.connect(postgres_dsn, row_factory=dict_row) as conn:
+        ident = save_instrument(
+            conn,
+            "ZN",
+            "Treasury",
+            AssetClass.BOND_FUTURES,
+            "TYc1",
+            continuous_type="continuous",
+        )
+        assert (
+            conn.execute(
+                "SELECT underlying FROM instrument_futures WHERE instrument_id = %s",
+                [ident],
+            ).fetchone()["underlying"]
+            == "TY"
+        )
+        frame = pd.DataFrame(
+            {"close": [1, 2, 3], "source_contract": ["stale", r"\N", "TY\\H\t6\n\r"]},
+            index=pd.to_datetime(["2026-01-02", "2026-01-03", "2026-01-02"]),
+        )
+        assert save_timeseries(conn, ident, frame) == 2
+        assert save_timeseries(conn, ident, frame.assign(close=0), upsert=False) == 0
+        loaded = load_timeseries(conn, "ZN")
+        assert loaded.close.tolist() == [3.0, 2.0]
+        assert loaded.source_contract.tolist() == ["TY\\H\t6\n\r", r"\N"]
+        values = (date(2026, 3, 2), "TYH6", "TYM6", 100.0, 101.0, "volume")
+        event = RollEvent(*values)
+        save_roll_events(conn, "ZN", [event, event])
+        first = save_roll_event(conn, "ZN", *values)
+        assert save_roll_event(conn, "ZN", *values) == first
+        assert len(get_roll_events(conn, "ZN")) == 1

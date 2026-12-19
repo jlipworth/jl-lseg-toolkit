@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
 from datetime import date
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+from uuid import uuid4
 
 import pandas as pd
 import psycopg
@@ -21,45 +26,39 @@ import pyarrow.parquet as pq
 
 from lseg_toolkit.exceptions import StorageError
 from lseg_toolkit.timeseries.config import DatabaseConfig
-from lseg_toolkit.timeseries.enums import AssetClass, Granularity
+from lseg_toolkit.timeseries.enums import AssetClass, DataShape, Granularity
 from lseg_toolkit.timeseries.storage import (
     get_connection,
+    get_data_shape,
     get_instrument,
     get_instruments,
     load_timeseries,
 )
+from lseg_toolkit.timeseries.storage.queries import Queries
+from lseg_toolkit.timeseries.storage.types import SHAPES
 
-# =============================================================================
-# PyArrow Schemas
-# =============================================================================
+_DEFAULT_CHUNK_SIZE = 50_000
 
-# OHLCV daily schema - optimized for C++/Rust consumption
-OHLCV_DAILY_SCHEMA = pa.schema(
-    [
-        pa.field("date", pa.date32()),
-        pa.field("open", pa.float64()),
-        pa.field("high", pa.float64()),
-        pa.field("low", pa.float64()),
-        pa.field("close", pa.float64()),
-        pa.field("volume", pa.float64()),
-        pa.field("open_interest", pa.float64()),
-        pa.field("settle", pa.float64()),
-        pa.field("adjustment_factor", pa.float64()),
-        pa.field("source_contract", pa.string()),
-    ]
+# Every numeric timeseries column in PostgreSQL is DOUBLE PRECISION.
+_FIELD_TYPES = {name: pa.float64() for spec in SHAPES.values() for name in spec.fields}
+_FIELD_TYPES.update(
+    {
+        "session_date": pa.date32(),
+        "source_contract": pa.string(),
+        "reference_rate": pa.string(),
+        "side": pa.string(),
+        "date": pa.date32(),
+        "timestamp": pa.timestamp("us"),
+    }
 )
 
-# OHLCV intraday schema
-OHLCV_INTRADAY_SCHEMA = pa.schema(
-    [
-        pa.field("timestamp", pa.timestamp("us")),  # Microsecond precision
-        pa.field("open", pa.float64()),
-        pa.field("high", pa.float64()),
-        pa.field("low", pa.float64()),
-        pa.field("close", pa.float64()),
-        pa.field("volume", pa.float64()),
-    ]
-)
+
+def _schema(columns: list[str]) -> pa.Schema:
+    return pa.schema([pa.field(name, _FIELD_TYPES[name]) for name in columns])
+
+
+OHLCV_DAILY_SCHEMA = _schema(["date", *SHAPES[DataShape.OHLCV].fields])
+OHLCV_INTRADAY_SCHEMA = _schema(["timestamp", *SHAPES[DataShape.OHLCV].fields])
 
 # Instrument metadata schema
 INSTRUMENT_SCHEMA = pa.schema(
@@ -104,6 +103,7 @@ def export_to_parquet(
     partition_by_year: bool = True,
     *,
     config: DatabaseConfig | None = None,
+    chunk_size: int | None = None,
 ) -> list[Path]:
     """
     Export time series data to Parquet files.
@@ -118,6 +118,8 @@ def export_to_parquet(
         start_date: Optional start date filter.
         end_date: Optional end date filter.
         partition_by_year: Whether to partition by year.
+        chunk_size: Rows per server fetch (default 50,000 on PostgreSQL).
+            Set explicitly to stream from a compatible cursor adapter.
 
     Returns:
         List of created Parquet file paths.
@@ -125,6 +127,8 @@ def export_to_parquet(
     Raises:
         StorageError: If export fails.
     """
+    if chunk_size is not None and chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
@@ -151,6 +155,7 @@ def export_to_parquet(
                     start_date,
                     end_date,
                     partition_by_year,
+                    chunk_size=chunk_size,
                 )
                 exported_files.extend(files)
             except Exception as e:
@@ -167,67 +172,157 @@ def _export_instrument(
     start_date: date | None,
     end_date: date | None,
     partition_by_year: bool,
+    *,
+    chunk_size: int | None = None,
 ) -> list[Path]:
     """Export a single instrument to Parquet."""
     symbol = quote(str(instrument["symbol"]), safe="")
     if symbol in {".", ".."}:
         symbol = symbol.replace(".", "%2E")
-    asset_class = AssetClass(instrument["asset_class"]).value
+    asset_class = AssetClass(instrument["asset_class"])
 
-    # Load data
-    df = load_timeseries(conn, instrument["symbol"], start_date, end_date, granularity)
-    if df.empty:
+    shape = DataShape(instrument.get("data_shape") or get_data_shape(asset_class))
+    if shape == DataShape.FIXING and granularity != Granularity.DAILY:
         return []
-
     # Build output path
     granularity_dir = "daily" if granularity == Granularity.DAILY else "intraday"
-    base_path = output_path / granularity_dir / asset_class
+    base_path = output_path / granularity_dir / asset_class.value
     if granularity != Granularity.DAILY:
         # Different bar sizes must not overwrite one another.
         base_path = base_path / granularity.value
 
-    exported: list[Path] = []
-
-    if partition_by_year and granularity == Granularity.DAILY:
-        # Partition by year
-        df["year"] = pd.to_datetime(df.index).year
-        for year, year_df in df.groupby("year"):
-            year_path = base_path / f"year={year}"
-            year_path.mkdir(parents=True, exist_ok=True)
-            file_path = year_path / f"{symbol}.parquet"
-            _write_parquet(year_df.drop(columns=["year"]), file_path, granularity)
-            exported.append(file_path)
-    else:
-        # Single file
-        base_path.mkdir(parents=True, exist_ok=True)
-        file_path = base_path / f"{symbol}.parquet"
-        _write_parquet(df, file_path, granularity)
-        exported.append(file_path)
-
+    batches = _observation_batches(
+        conn, instrument, shape, granularity, start_date, end_date, chunk_size
+    )
+    yearly = partition_by_year and granularity == Granularity.DAILY
+    exported = []
+    # The query is ordered by time. Keep a single writer open across batches
+    # until the next UTC year begins or the cursor is exhausted.
+    with closing(batches):
+        parts = _partitions(batches, yearly)
+        for year, group in groupby(parts, key=itemgetter(0)):
+            directory = base_path if year is None else base_path / f"year={year}"
+            path = directory / f"{symbol}.parquet"
+            tables = (_arrow_table(frame, granularity) for _, frame in group)
+            first = next(tables)
+            with _atomic_writer(path, first.schema) as writer:
+                writer.write_table(first)
+                del first
+                for table in tables:
+                    writer.write_table(table)
+            exported.append(path)
     return exported
 
 
+def _observation_batches(
+    conn: psycopg.Connection[dict[str, Any]],
+    instrument: dict,
+    shape: DataShape,
+    granularity: Granularity,
+    start_date: date | None,
+    end_date: date | None,
+    chunk_size: int | None,
+) -> Generator[pd.DataFrame]:
+    """Use a server cursor so libpq never buffers the full result."""
+    if instrument.get("id") is None or (
+        chunk_size is None and not isinstance(conn, psycopg.Connection)
+    ):
+        # Legacy symbol-only callers and adapters without named cursors.
+        frame = load_timeseries(
+            conn,
+            instrument["symbol"],
+            start_date,
+            end_date,
+            granularity,
+            data_shape=shape,
+            instrument_id=instrument.get("id"),
+        )
+        if not frame.empty:
+            yield frame.sort_index()
+        return
+
+    spec = SHAPES[shape]
+    query, params = Queries.observations(
+        shape,
+        instrument["id"],
+        granularity,
+        start_date,
+        end_date,
+        timestamps_only=False,
+    )
+    with conn.cursor(name=f"parquet_{uuid4().hex}") as cur:
+        cur.execute(query, params)
+        while rows := cur.fetchmany(chunk_size or _DEFAULT_CHUNK_SIZE):
+            yield pd.DataFrame.from_records(
+                rows, columns=[spec.time_key, *spec.fields], index=spec.time_key
+            )
+
+
+def _partitions(
+    batches: Iterator[pd.DataFrame], yearly: bool
+) -> Iterator[tuple[int | None, pd.DataFrame]]:
+    for frame in batches:
+        if yearly:
+            yield from frame.groupby(pd.to_datetime(frame.index, utc=True).year)
+        else:
+            yield None, frame
+
+
 def _write_parquet(df: pd.DataFrame, file_path: Path, granularity: Granularity) -> None:
-    """Write DataFrame to Parquet with proper schema."""
+    """Write a single in-memory frame with the same schema as streamed batches."""
+    _atomic_write(_arrow_table(df, granularity), file_path)
+
+
+def _arrow_table(df: pd.DataFrame, granularity: Granularity) -> pa.Table:
     # Preserve every data shape (quotes/rates/bonds as well as OHLCV).
     # Normalize the time key rather than dropping an unnamed intraday index.
-    df = df.copy()
+    df = df.copy(deep=False)
     time_column = "date" if granularity == Granularity.DAILY else "timestamp"
-    timestamps = pd.to_datetime(df.index)
-    df.index = timestamps
+    timestamps = pd.to_datetime(df.index, utc=True)
+    df.index = (
+        timestamps.date
+        if granularity == Granularity.DAILY
+        else timestamps.tz_localize(None)
+    )
     df.index.name = time_column
     df = df.reset_index()
-    if granularity == Granularity.DAILY:
-        df[time_column] = df[time_column].dt.date
-    elif timestamps.tz is not None:
-        # Interop schema uses UTC-naive microseconds, never local wall time.
-        df[time_column] = df[time_column].dt.tz_convert("UTC").dt.tz_localize(None)
-    table = pa.Table.from_pandas(df, preserve_index=False)
-    # Atomic replacement prevents interrupted exports leaving corrupt output.
+    # Cast even all-null columns, retaining extra user fields when present.
+    if all(column in _FIELD_TYPES for column in df):
+        schema = _schema(list(df.columns))
+    else:
+        inferred = pa.Schema.from_pandas(df, preserve_index=False)
+        schema = pa.schema(
+            [pa.field(f.name, _FIELD_TYPES.get(f.name, f.type)) for f in inferred]
+        )
+    return pa.Table.from_pandas(df, schema=schema, preserve_index=False)
+
+
+@contextmanager
+def _atomic_target(file_path: Path) -> Iterator[str]:
+    """Publish only after the writer has closed successfully."""
     file_path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=file_path.parent, suffix=".parquet.tmp")
     os.close(fd)
     try:
+        yield temporary
+        os.replace(temporary, file_path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+@contextmanager
+def _atomic_writer(path: Path, schema: pa.Schema) -> Iterator[pq.ParquetWriter]:
+    with (
+        _atomic_target(path) as temporary,
+        pq.ParquetWriter(
+            temporary, schema, compression="snappy", coerce_timestamps="us"
+        ) as writer,
+    ):
+        yield writer
+
+
+def _atomic_write(table: pa.Table, file_path: Path) -> None:
+    with _atomic_target(file_path) as temporary:
         pq.write_table(
             table,
             temporary,
@@ -236,9 +331,6 @@ def _write_parquet(df: pd.DataFrame, file_path: Path, granularity: Granularity) 
             write_statistics=True,
             coerce_timestamps="us",
         )
-        os.replace(temporary, file_path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
 
 
 def export_metadata(
@@ -264,66 +356,61 @@ def export_metadata(
     output_path = Path(output_dir) / "metadata"
     output_path.mkdir(parents=True, exist_ok=True)
 
-    exported: dict[str, Path] = {}
-
+    paths = {
+        "instruments": output_path / "instruments.parquet",
+        "roll_events": output_path / "roll_events.parquet",
+    }
     with get_connection(config=config, db_path=db_path) as conn:
-        # Export instruments
-        instruments_path = output_path / "instruments.parquet"
-        _export_instruments_metadata(conn, instruments_path)
-        exported["instruments"] = instruments_path
+        _export_instruments_metadata(conn, paths["instruments"])
+        _export_roll_events_metadata(conn, paths["roll_events"])
+    return paths
 
-        # Export roll events
-        roll_events_path = output_path / "roll_events.parquet"
-        _export_roll_events_metadata(conn, roll_events_path)
-        exported["roll_events"] = roll_events_path
 
-    return exported
+def _export_metadata_query(
+    conn: psycopg.Connection[dict[str, Any]], path: Path, schema: pa.Schema, query: str
+) -> None:
+    with conn.cursor(name=f"parquet_{uuid4().hex}") as cur:
+        cur.execute(query)
+        rows = cur.fetchmany(_DEFAULT_CHUNK_SIZE)
+        if not len(rows):
+            _atomic_write(schema.empty_table(), path)
+            return
+        with _atomic_writer(path, schema) as writer:
+            while rows:
+                writer.write_table(pa.Table.from_pylist(rows, schema=schema))
+                rows = cur.fetchmany(_DEFAULT_CHUNK_SIZE)
 
 
 def _export_instruments_metadata(
     conn: psycopg.Connection[dict[str, Any]], file_path: Path
 ) -> None:
     """Export instruments table to Parquet."""
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT id, symbol, name, asset_class, lseg_ric FROM instruments ORDER BY symbol"
-        )
-        df = pd.DataFrame(cur.fetchall(), columns=INSTRUMENT_SCHEMA.names)
-
-    table = pa.Table.from_pandas(df, schema=INSTRUMENT_SCHEMA, preserve_index=False)
-    pq.write_table(table, file_path, compression="snappy")
+    _export_metadata_query(
+        conn,
+        file_path,
+        INSTRUMENT_SCHEMA,
+        "SELECT id, symbol, name, asset_class, lseg_ric "
+        "FROM instruments ORDER BY symbol",
+    )
 
 
 def _export_roll_events_metadata(
     conn: psycopg.Connection[dict[str, Any]], file_path: Path
 ) -> None:
     """Export roll events with symbol join to Parquet."""
-    with conn.cursor() as cur:
-        cur.execute("""
+    _export_metadata_query(
+        conn,
+        file_path,
+        ROLL_EVENTS_SCHEMA,
+        """
         SELECT i.symbol, r.roll_date, r.from_contract, r.to_contract,
                r.from_price, r.to_price, r.price_gap, r.adjustment_factor,
                r.roll_method
         FROM roll_events r
         JOIN instruments i ON r.continuous_id = i.id
         ORDER BY i.symbol, r.roll_date
-        """)
-        df = pd.DataFrame(cur.fetchall(), columns=ROLL_EVENTS_SCHEMA.names)
-    if df.empty:
-        # Write empty file with schema
-        table = pa.Table.from_pydict(
-            {f.name: [] for f in ROLL_EVENTS_SCHEMA}, schema=ROLL_EVENTS_SCHEMA
-        )
-        pq.write_table(table, file_path, compression="snappy")
-        return
-
-    df["roll_date"] = pd.to_datetime(df["roll_date"]).dt.date
-    table = pa.Table.from_pandas(df, preserve_index=False)
-    pq.write_table(table, file_path, compression="snappy")
-
-
-# =============================================================================
-# Convenience Functions
-# =============================================================================
+        """,
+    )
 
 
 def export_symbol(

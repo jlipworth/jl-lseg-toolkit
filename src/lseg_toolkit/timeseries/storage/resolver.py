@@ -82,7 +82,12 @@ class SymbolResolver:
         Raises:
             StorageError: If any symbol not found.
         """
-        return {symbol: self.resolve(symbol) for symbol in symbols}
+        missing = list(dict.fromkeys(s for s in symbols if s not in self._cache))
+        self.preload(missing)
+        for symbol in missing:
+            if symbol not in self._cache:
+                raise StorageError(f"Unknown symbol/RIC: {symbol}")
+        return {symbol: self._cache[symbol] for symbol in symbols}
 
     def try_resolve(self, symbol_or_ric: str) -> int | None:
         """
@@ -113,19 +118,26 @@ class SymbolResolver:
         Returns:
             Number of instruments loaded.
         """
+        if symbols == []:
+            return 0
         with self.conn.cursor() as cur:
-            if symbols:
-                placeholders = ", ".join("%s" for _ in symbols)
-                cur.execute(
-                    f"SELECT symbol, id FROM instruments WHERE symbol IN ({placeholders})",  # noqa: S608
-                    symbols,
-                )
+            query = "SELECT symbol, lseg_ric, id FROM instruments"
+            if symbols is None:
+                cur.execute(query + " ORDER BY id")
             else:
-                cur.execute("SELECT symbol, id FROM instruments")
+                cur.execute(
+                    query + " WHERE symbol = ANY(%s) OR lseg_ric = ANY(%s) ORDER BY id",
+                    [symbols, symbols],
+                )
+            rows = cur.fetchall()
 
-            count = 0
-            for row in cur.fetchall():
-                self._cache[row["symbol"]] = row["id"]
-                count += 1
-
-        return count
+        # Only cache requested aliases. Another instrument may own an alias
+        # as its exact symbol outside this subset.
+        requested = set(symbols) if symbols is not None else None
+        for row in rows:
+            ric = row.get("lseg_ric")
+            if ric and (requested is None or ric in requested):
+                self._cache.setdefault(ric, row["id"])
+        for row in rows:
+            self._cache[row["symbol"]] = row["id"]
+        return len(rows)

@@ -4,10 +4,21 @@ Instrument dataclasses for the timeseries module.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date
 
+from lseg_toolkit.timeseries.constants import FUTURES_MONTH_CODES
 from lseg_toolkit.timeseries.enums import AssetClass, ContinuousType
+
+_CONTRACT_SUFFIX = re.compile(
+    rf"(?<=.)(?:c[1-9]\d?|[{FUTURES_MONTH_CODES}]\d{{1,2}})(?:\^\d+)?$"
+)
+
+
+def futures_root(symbol: str) -> str:
+    """Strip one delivery or continuous suffix without consuming root characters."""
+    return _CONTRACT_SUFFIX.sub("", symbol)
 
 
 @dataclass
@@ -61,7 +72,7 @@ class FuturesContract(Instrument):
         super().__post_init__()
         if not self.underlying:
             # Extract underlying from symbol
-            self.underlying = self.symbol.rstrip("0123456789cHMUZ")
+            self.underlying = futures_root(self.symbol)
 
     @property
     def is_continuous(self) -> bool:
@@ -89,7 +100,7 @@ class FuturesContract(Instrument):
             lseg_ric=lseg_ric,
             name=name,
             asset_class=asset_class,
-            underlying=symbol,
+            underlying=futures_root(symbol),
             continuous_type=ContinuousType.UNADJUSTED,
         )
 

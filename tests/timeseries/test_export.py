@@ -229,21 +229,11 @@ class TestExportMetadata:
         mock_get_conn.return_value.__enter__ = MagicMock(return_value=mock_conn)
         mock_get_conn.return_value.__exit__ = MagicMock(return_value=False)
 
-        # Mock SQL queries
-        mock_conn.execute.return_value.fetchall.return_value = []
-
+        mock_conn.cursor.return_value.__enter__.return_value.fetchmany.return_value = []
         with tempfile.TemporaryDirectory() as tmpdir:
-            # Mock pd.read_sql_query to return empty DataFrames
-            with patch("pandas.read_sql_query") as mock_sql:
-                mock_sql.return_value = pd.DataFrame()
-
-                result = export_metadata(
-                    db_path="dummy.db",
-                    output_dir=tmpdir,
-                )
-
-                assert "instruments" in result
-                assert "roll_events" in result
+            result = export_metadata(db_path="dummy.db", output_dir=tmpdir)
+            assert result["instruments"].is_file()
+            assert result["roll_events"].is_file()
 
 
 class TestExportSymbol:
@@ -320,12 +310,14 @@ def test_export_failed_write_preserves_previous_file(tmp_path):
     target = tmp_path / "quotes.parquet"
     target.write_bytes(b"previous complete file")
     frame = pd.DataFrame({"close": [1.0]}, index=pd.to_datetime(["2026-01-02"]))
-    with patch(
-        "lseg_toolkit.timeseries.export.pq.write_table",
-        side_effect=OSError("disk full"),
+    with (
+        patch(
+            "lseg_toolkit.timeseries.export.pq.write_table",
+            side_effect=OSError("disk full"),
+        ),
+        pytest.raises(OSError, match="disk full"),
     ):
-        with pytest.raises(OSError, match="disk full"):
-            _write_parquet(frame, target, Granularity.DAILY)
+        _write_parquet(frame, target, Granularity.DAILY)
     assert target.read_bytes() == b"previous complete file"
     assert list(tmp_path.iterdir()) == [target]
 
@@ -334,7 +326,8 @@ def test_export_metadata_empty_files_really_exist(tmp_path):
     from lseg_toolkit.timeseries.export import export_metadata
 
     with patch("lseg_toolkit.timeseries.export.get_connection") as connection:
-        connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchall.return_value = []
+        conn = connection.return_value.__enter__.return_value
+        conn.cursor.return_value.__enter__.return_value.fetchmany.return_value = []
         paths = export_metadata(output_dir=str(tmp_path))
     for path in paths.values():
         assert path.is_file()
@@ -381,3 +374,152 @@ def test_intraday_export_intervals_do_not_overwrite(tmp_path):
         )
     assert minute[0] != hourly[0]
     assert minute[0].is_file() and hourly[0].is_file()
+
+
+@pytest.mark.parametrize(
+    "helper", ["_export_roll_events_metadata", "_export_instruments_metadata"]
+)
+def test_metadata_failure_is_atomic(tmp_path, helper):
+    from lseg_toolkit.timeseries import export
+
+    target = tmp_path / "previous.parquet"
+    target.write_bytes(b"previous")
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value.fetchmany.return_value = []
+    with (
+        patch.object(export.pq, "write_table", side_effect=OSError("disk full")),
+        pytest.raises(OSError),
+    ):
+        getattr(export, helper)(conn, target)
+    assert target.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_utc_year_and_null_column_schema_in_mixed_export(tmp_path):
+    from lseg_toolkit.timeseries import export
+    from lseg_toolkit.timeseries.enums import DataShape
+
+    instruments = [
+        {"id": 7, "symbol": "SOFR", "asset_class": "fixing", "data_shape": "fixing"},
+        {"id": 8, "symbol": "OIS", "asset_class": "ois", "data_shape": "rate"},
+    ]
+    frame = pd.DataFrame(
+        {"rate": [2, 3], "bid": [None, 1.0], "side": [None, "ask"]},
+        index=pd.to_datetime(["2024-12-31 18:00", "2024-12-31 21:00"]).tz_localize(
+            "US/Eastern"
+        ),
+    )
+    with (
+        patch.object(export, "get_connection"),
+        patch.object(export, "get_instruments", return_value=instruments),
+        patch.object(export, "load_timeseries", return_value=frame) as load,
+    ):
+        intraday = export.export_to_parquet(
+            output_dir=str(tmp_path), granularity=Granularity.HOURLY
+        )
+        load.assert_called_once()
+        assert len(intraday) == 1
+        assert load.call_args.kwargs == {
+            "instrument_id": 8,
+            "data_shape": DataShape.RATE,
+        }
+        daily = export._export_instrument(
+            MagicMock(), instruments[1], tmp_path, Granularity.DAILY, None, None, True
+        )
+    assert [path.parent.name for path in daily] == ["year=2024", "year=2025"]
+    schemas = [pq.read_schema(path) for path in daily]
+    assert schemas[0] == schemas[1]
+    assert schemas[0].field("side").type == pa.string()
+    assert schemas[0].field("bid").type == pa.float64()
+    assert str(pq.read_table(daily[1]).column("date")[0]) == "2025-01-01"
+
+
+@pytest.mark.parametrize("daily", [True, False])
+def test_streaming_matches_single_frame_across_batches_and_years(tmp_path, daily):
+    from unittest.mock import call
+
+    import psycopg
+
+    from lseg_toolkit.timeseries import export
+    from lseg_toolkit.timeseries.enums import DataShape
+    from lseg_toolkit.timeseries.storage.types import SHAPES
+
+    interval = Granularity.DAILY if daily else Granularity.HOURLY
+    index = pd.date_range("2024-12-28 20:00", periods=6, tz="US/Eastern")
+    rows = [
+        {"ts": stamp, "rate": i, "side": "ask" if i > 1 else None}
+        for i, stamp in enumerate(index)
+    ]
+    conn = MagicMock(spec=psycopg.Connection)
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchmany.side_effect = [rows[:2], rows[2:4], rows[4:], []]
+    instrument = {"id": 7, "symbol": "X/Y", "asset_class": "ois"}
+    with (
+        patch.object(export, "get_connection") as connect,
+        patch.object(export, "get_instrument", return_value=instrument),
+        patch.object(export, "load_timeseries", side_effect=AssertionError),
+    ):
+        connect.return_value.__enter__.return_value = conn
+        files = export.export_to_parquet(
+            output_dir=str(tmp_path),
+            symbol="X/Y",
+            granularity=interval,
+            chunk_size=2,
+        )
+    assert conn.cursor.call_args.kwargs["name"]
+    cursor.fetchall.assert_not_called()
+    assert cursor.fetchmany.call_args_list == [call(2)] * 4
+    assert cursor.execute.call_args.args[1] == [7, interval.value]
+    assert len(files) == (2 if daily else 1)
+    frame = (
+        pd.DataFrame(rows)
+        .set_index("ts")
+        .reindex(columns=SHAPES[DataShape.RATE].fields)
+    )
+    expected = export._arrow_table(frame, interval)
+    actual = pa.concat_tables([pq.ParquetFile(path).read() for path in files])
+    assert actual.equals(expected)
+    assert all(path.name == "X%2FY.parquet" for path in files)
+    if daily:
+        assert [path.parent.name for path in files] == ["year=2024", "year=2025"]
+        assert [pq.read_metadata(path).num_rows for path in files] == [3, 3]
+
+
+def test_stream_interruption_preserves_previous_partition(tmp_path):
+    import psycopg
+
+    from lseg_toolkit.timeseries import export
+
+    conn = MagicMock(spec=psycopg.Connection)
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchmany.side_effect = [
+        [{"date": pd.Timestamp("2025-01-02").date(), "value": 4.0, "volume": None}],
+        OSError("connection lost"),
+    ]
+    previous = tmp_path / "daily/fixing/year=2025/SOFR.parquet"
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"complete")
+    instrument = {"id": 3, "symbol": "SOFR", "asset_class": "fixing"}
+    with pytest.raises(OSError, match="connection lost"):
+        export._export_instrument(
+            conn, instrument, tmp_path, Granularity.DAILY, None, None, True
+        )
+    assert cursor.fetchmany.call_args.args == (export._DEFAULT_CHUNK_SIZE,)
+    assert previous.read_bytes() == b"complete"
+    assert list(previous.parent.iterdir()) == [previous]
+    conn.cursor.return_value.__exit__.assert_called_once()
+
+
+def test_metadata_streams_multiple_batches(tmp_path):
+    from lseg_toolkit.timeseries import export
+
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchmany.side_effect = [[{"id": 1}], [{"id": 2}], []]
+    output = tmp_path / "metadata.parquet"
+    export._export_instruments_metadata(conn, output)
+    result = pq.read_table(output)
+    assert result.schema == INSTRUMENT_SCHEMA
+    assert result["id"].to_pylist() == [1, 2]
+    assert pq.read_metadata(output).num_row_groups == 2
+    cursor.fetchall.assert_not_called()

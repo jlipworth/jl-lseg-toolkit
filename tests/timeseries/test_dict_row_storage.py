@@ -34,3 +34,27 @@ def test_progress_returns_values_not_column_names():
     record = {"id": 7, "instrument": "ZN", "status": "completed"}
     conn = connection_with_rows([record])
     assert get_extraction_progress(conn) == [record]
+
+
+def test_resolve_many_prioritizes_exact_symbol_and_batches_cache_misses():
+    conn = connection_with_rows(
+        [
+            {"symbol": "ZN", "lseg_ric": "TYc1", "id": 1},
+            {"symbol": "TYc1", "lseg_ric": "TYc1", "id": 2},
+            {"symbol": "FX", "lseg_ric": "EUR=", "id": 3},
+        ]
+    )
+    resolver = SymbolResolver(conn)
+    assert resolver.preload([]) == 0
+    conn.cursor.assert_not_called()
+    assert resolver.resolve_many(["ZN", "TYc1", "EUR=", "EUR="]) == {
+        "ZN": 1,
+        "TYc1": 2,
+        "EUR=": 3,
+    }
+    assert resolver.resolve_many(["TYc1"]) == {"TYc1": 2}
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.execute.assert_called_once()
+    sql, params = cursor.execute.call_args.args
+    assert sql.count("ANY(%s)") == 2
+    assert params[0] == params[1] == ["ZN", "TYc1", "EUR="]

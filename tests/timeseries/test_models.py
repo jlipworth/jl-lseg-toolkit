@@ -308,3 +308,33 @@ class TestTimeSeriesModels:
         assert d["roll_date"] == "2024-03-15"
         assert d["from_contract"] == "TYH24"
         assert d["to_contract"] == "TYM24"
+
+
+@pytest.mark.parametrize(
+    "symbol,expected",
+    [
+        ("TUH26", "TU"),
+        ("YMM26", "YM"),
+        ("FFG26", "FF"),
+        ("TYZ5^2", "TY"),
+        ("Z3Nc12", "Z3N"),
+        ("FFc1", "FF"),
+        ("FFc13", "FF"),
+        ("FFc99", "FF"),
+        ("FFc100", "FFc100"),
+        ("YM", "YM"),
+        ("Z3N", "Z3N"),
+        *((f"YM{month}6", "YM") for month in "FGHJKMNQUVXZ"),
+    ],
+)
+def test_futures_root_suffixes(symbol, expected):
+    assert (
+        FuturesContract(symbol, symbol, symbol, AssetClass.BOND_FUTURES).underlying
+        == expected
+    )
+
+
+@pytest.mark.parametrize("month", [-1, 0, 13])
+def test_invalid_month(month):
+    with pytest.raises(ValueError):
+        FuturesMonth.from_month(month)
