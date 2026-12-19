@@ -127,8 +127,6 @@ df = rd.get_data('TYc1', fields=['BID', 'ASK', 'TRDPRC_1', 'TRDTIM_1'])
 #### Working with Timezones
 
 ```python
-import pytz
-
 # LSEG data comes as timezone-naive UTC
 df = rd.get_history('AAPL.O', interval='minute', count=100)
 

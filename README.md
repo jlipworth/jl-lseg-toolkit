@@ -162,9 +162,9 @@ uv run lseg-scheduler add-job \
 ### Core LSEG client
 
 ```python
-from lseg_toolkit import LsegClient
+from lseg_toolkit import LsegEquityClient
 
-with LsegClient() as client:
+with LsegEquityClient() as client:
     tickers = client.get_index_constituents("SPX", min_market_cap=50_000)
     earnings = client.get_earnings_data(tickers, start_date="2025-01-01", end_date="2025-01-31")
     ratios = client.get_financial_ratios(tickers, as_of_date="2024-06-30")

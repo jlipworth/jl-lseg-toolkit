@@ -5,7 +5,7 @@ IMPORTANT: LSEG returns all earnings times in GMT/UTC.
 This module provides conversion from GMT to user's desired timezone.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -35,7 +35,17 @@ def convert_datetime_to_timezone(
     source_tz = ZoneInfo(from_tz)
     target_tz = ZoneInfo(to_tz)
 
-    aware = dt.replace(tzinfo=source_tz) if dt.tzinfo is None else dt
+    if dt.tzinfo is None:
+        first = dt.replace(tzinfo=source_tz, fold=0)
+        second = dt.replace(tzinfo=source_tz, fold=1)
+        # Match pytz.localize() default (is_dst=False) for ambiguous fall-back times.
+        aware = (
+            second
+            if first.utcoffset() != second.utcoffset() and second.dst() == timedelta(0)
+            else first
+        )
+    else:
+        aware = dt
     return aware.astimezone(target_tz)
 
 
@@ -73,20 +83,21 @@ def add_timezone_converted_columns(
     if datetime_col not in df.columns:
         return df
 
+    tz = ZoneInfo(target_tz)
     result = df.copy()
     utc = pd.to_datetime(df[datetime_col], utc=True, format="mixed", errors="coerce")
     # An exact UTC midnight is a date with no announced time. Keep its
     # calendar day in the local zone, even west of Greenwich.
     date_only = utc.eq(utc.dt.normalize())
-    local = utc.dt.tz_convert(target_tz)
+    local = utc.dt.tz_convert(tz)
     if date_only.any():
         local = local.copy()
         local.loc[date_only] = (
             utc.loc[date_only]
             .dt.tz_localize(None)
-            .dt.tz_localize(target_tz, ambiguous=False, nonexistent="shift_forward")
+            .dt.tz_localize(tz, ambiguous=False, nonexistent="shift_forward")
         )
-    result[f"{datetime_col} (GMT)"] = utc.dt.tz_convert("GMT")
+    result[f"{datetime_col} (GMT)"] = utc.dt.tz_convert(ZoneInfo("GMT"))
     result[f"{datetime_col} ({target_tz})"] = local
     announced = local.mask(date_only)
     result[f"Event Time ({target_tz})"] = announced.dt.strftime("%I:%M %p %Z")

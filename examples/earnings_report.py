@@ -8,55 +8,31 @@ This example demonstrates:
 - Exporting to Excel
 
 Usage:
-    python examples/earnings_report.py
+    uv run python examples/earnings_report.py
 
 Output:
-    exports/earnings_example_YYYYMMDD_HHMMSS.xlsx
+    exports/earnings_report_<index>_<start>_to_<end>.xlsx
 """
 
-from datetime import datetime
-from pathlib import Path
-
-from lseg_toolkit import LsegEquityClient
-from lseg_toolkit.earnings.config import EarningsConfig
+from lseg_toolkit.earnings.config import EarningsConfig, get_date_range_for_timeframe
 from lseg_toolkit.earnings.pipeline import EarningsReportPipeline
-from lseg_toolkit.excel import ExcelExporter
 
 
-def main():
-    # Configure the report
+def main() -> None:
+    start_date, end_date = get_date_range_for_timeframe("week")
     config = EarningsConfig(
         index="NDX",  # Nasdaq 100
-        timeframe="week",  # Current week
+        start_date=start_date,
+        end_date=end_date,
         min_market_cap=10_000,  # $10B minimum
         timezone="US/Eastern",  # Convert times to Eastern
     )
 
     print(f"Generating earnings report for {config.index}...")
-    print(f"Timeframe: {config.timeframe}")
+    print(f"Date range: {config.start_date:%Y-%m-%d} to {config.end_date:%Y-%m-%d}")
     print(f"Min market cap: ${config.min_market_cap:,}M")
 
-    # Run the pipeline
-    with LsegEquityClient() as client:
-        pipeline = EarningsReportPipeline(client, config)
-        df = pipeline.run()
-
-    if df.empty:
-        print("No earnings found for the specified criteria.")
-        return
-
-    print(f"\nFound {len(df)} companies with earnings this {config.timeframe}")
-
-    # Export to Excel
-    output_dir = Path("exports")
-    output_dir.mkdir(exist_ok=True)
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = output_dir / f"earnings_example_{timestamp}.xlsx"
-
-    exporter = ExcelExporter()
-    exporter.export_earnings_report(df, output_path)
-
+    output_path = EarningsReportPipeline(config).run()
     print(f"\nReport saved to: {output_path}")
 
 

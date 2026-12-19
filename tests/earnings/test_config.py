@@ -52,6 +52,10 @@ class TestEarningsConfig:
             {"min_market_cap": 10, "max_market_cap": 10},
             {"start_date": datetime(2020, 1, 2), "end_date": datetime(2020, 1, 1)},
             {"timezone": "Not/Real"},
+            {"timezone": None},
+            {"timezone": 123},
+            {"timezone": b"GMT"},
+            {"timezone": "A" * 256},
         ],
     )
     def test_invalid_config(self, options):
