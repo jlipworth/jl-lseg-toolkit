@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -17,15 +16,13 @@ from .._http import (
     offset_pages,
     validate_limits,
 )
+from .._normalize import parse_utc_timestamp
 
 logger = logging.getLogger(__name__)
 
 POLYMARKET_GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
 POLYMARKET_DATA_BASE_URL = "https://data-api.polymarket.com"
 POLYMARKET_CLOB_BASE_URL = "https://clob.polymarket.com"
-DEFAULT_TIMEOUT = 30.0
-MAX_RETRIES = 3
-THROTTLE_INTERVAL = 0.06
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; jl-lseg-toolkit/0.1.0; +https://github.com/jlipworth/jl-lseg-toolkit)",
     "Accept": "application/json",
@@ -47,11 +44,8 @@ class PolymarketClient(HTTPTransport):
     ) -> None:
         super().__init__(
             http_client=http_client,
-            sleep=sleep or time.sleep,
-            clock=clock or time.monotonic,
-            timeout=DEFAULT_TIMEOUT,
-            interval=THROTTLE_INTERVAL,
-            retries=MAX_RETRIES,
+            sleep=sleep,
+            clock=clock,
             headers=DEFAULT_HEADERS,
         )
         self.gamma_base_url = gamma_base_url.rstrip("/")
@@ -273,17 +267,4 @@ class PolymarketClient(HTTPTransport):
         if not trades:
             return None
 
-        raw_ts = trades[0].get("timestamp")
-        if raw_ts is None:
-            return None
-
-        if isinstance(raw_ts, str) and raw_ts.isdigit():
-            raw_ts = int(raw_ts)
-
-        if isinstance(raw_ts, (int, float)):
-            return datetime.fromtimestamp(raw_ts, tz=UTC)
-
-        if isinstance(raw_ts, str):
-            return datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-
-        return None
+        return parse_utc_timestamp(trades[0].get("timestamp"))

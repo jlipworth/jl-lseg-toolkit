@@ -1,7 +1,6 @@
 """FRED observation transport shared by the ECB and FOMC."""
 
 import logging
-import math
 import os
 from collections.abc import Callable
 from datetime import date
@@ -9,6 +8,8 @@ from datetime import date
 import httpx
 
 from lseg_toolkit.exceptions import DataRetrievalError
+
+from .history import parse_rate
 
 FRED_BASE_URL = "https://api.stlouisfed.org/fred"
 _MISSING_KEY = "FRED_API_KEY environment variable not set"
@@ -45,7 +46,7 @@ def fetch_series(
     end_date: date | None,
     *,
     base_url: str = FRED_BASE_URL,
-    client_factory: Callable[..., httpx.Client] = httpx.Client,
+    client_factory: Callable[..., httpx.Client] | None = None,
 ) -> dict[str, dict[date, float]]:
     if not api_key.strip():
         raise ValueError(_MISSING_KEY)
@@ -64,7 +65,7 @@ def fetch_series(
     http_logger.addFilter(safe_record)
     result = {}
     try:
-        with client_factory(timeout=30.0) as client:
+        with (client_factory or httpx.Client)(timeout=30.0) as client:
             for name in series:
                 response = client.get(
                     f"{base_url}/series/observations",
@@ -94,10 +95,7 @@ def _parse_observations(response: httpx.Response) -> dict[date, float]:
             value = row["value"]
             if value in (".", ""):
                 continue
-            rate = float(value)
-            if isinstance(value, bool) or not math.isfinite(rate):
-                raise ValueError
-            history[day] = rate
+            history[day] = parse_rate(value)
         return history
     except (KeyError, TypeError, ValueError, OverflowError):
         raise DataRetrievalError("Malformed FRED observations") from None

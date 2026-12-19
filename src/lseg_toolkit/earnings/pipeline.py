@@ -2,15 +2,13 @@
 Main pipeline for earnings report generation.
 """
 
-import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import pandas as pd
 
-from lseg_toolkit.client import LsegEquityClient
 from lseg_toolkit.client._calculations import (
     DERIVED_FIELDS,
     ESTIMATE_FIELDS,
@@ -21,6 +19,8 @@ from lseg_toolkit.client._calculations import (
     normalized_sector,
     numeric,
 )
+from lseg_toolkit.client.consensus import MEAN_COLUMNS
+from lseg_toolkit.client.earnings import RETURN_COLUMNS
 from lseg_toolkit.constants import (
     EARNINGS_PIPELINE_MAX_WORKERS,
     MARKET_CAP_DIVISOR_MILLIONS,
@@ -29,17 +29,7 @@ from lseg_toolkit.constants import (
 from lseg_toolkit.earnings.config import EarningsConfig
 from lseg_toolkit.excel import ExcelExporter
 from lseg_toolkit.shared import calculate_sector_breakdown, calculate_summary_statistics
-
-
-@contextmanager
-def timer(description: str, verbose: bool = True):
-    """Context manager to time code blocks."""
-    start = time.time()
-    yield
-    elapsed = time.time() - start
-    if verbose:
-        print(f"  {description}: {elapsed:.2f}s")
-
+from lseg_toolkit.shared.pipeline import ReportPipeline, timer
 
 COMPANY_COLUMNS = ["Company Common Name", SECTOR, "Price Close", "Company Market Cap"]
 RATIO_COLUMNS = [
@@ -49,12 +39,7 @@ RATIO_COLUMNS = [
     *ESTIMATE_FIELDS,
     *DERIVED_FIELDS,
 ]
-CONSENSUS_COLUMNS = [
-    "Fiscal Period",
-    "Revenue - Mean",
-    "EBITDA - Mean",
-    "Earnings Per Share - Mean",
-]
+CONSENSUS_COLUMNS = ["Fiscal Period", *MEAN_COLUMNS]
 
 
 def _by_instrument(data: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
@@ -70,30 +55,12 @@ def _by_instrument(data: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
     return selected.groupby("Instrument", sort=False, observed=True).first()
 
 
-class EarningsReportPipeline:
+class EarningsReportPipeline(ReportPipeline[EarningsConfig]):
     """
     Pipeline for generating earnings reports.
 
     Orchestrates the data extraction, processing, and export workflow.
     """
-
-    def __init__(self, config: EarningsConfig, client: LsegEquityClient | None = None):
-        """
-        Initialize earnings report pipeline.
-
-        Args:
-            config: Earnings report configuration
-        """
-        self.config = config
-        self._owns_client = client is None
-        self.client = LsegEquityClient(auto_open=False) if client is None else client
-
-    def run(self) -> Path:
-        """Own a session only for the duration of a self-managed run."""
-        if self._owns_client:
-            with self.client:
-                return self._run()
-        return self._run()
 
     def _run(self) -> Path:
         """
@@ -109,7 +76,7 @@ class EarningsReportPipeline:
             4. Process and transform data
             5. Export to multi-sheet Excel workbook
         """
-        total_start = time.time()
+        total_start = perf_counter()
         print(f"Generating earnings report for {self.config.index}...")
         print("\nPERFORMANCE PROFILE")
         print("=" * 80)
@@ -132,7 +99,7 @@ class EarningsReportPipeline:
         with timer("Step 4: Export to Excel"):
             output_path = self._export_to_excel(processed_df)
 
-        total_elapsed = time.time() - total_start
+        total_elapsed = perf_counter() - total_start
         print("=" * 80)
         print(f"TOTAL TIME: {total_elapsed:.2f}s")
         print("=" * 80)
@@ -218,16 +185,7 @@ class EarningsReportPipeline:
             as_of_date=snapshot_date,
             current_prices=snapshot.get("Price Close"),
         )
-        enrichments.append(
-            _by_instrument(
-                returns,
-                [
-                    "Last Earnings Date",
-                    "Price at Last Earnings",
-                    "Since Last Earnings Return",
-                ],
-            )
-        )
+        enrichments.append(_by_instrument(returns, RETURN_COLUMNS[1:]))
 
         # One many-to-one join preserves every event without multiplying rows.
         parts = [part for part in enrichments if not part.empty]

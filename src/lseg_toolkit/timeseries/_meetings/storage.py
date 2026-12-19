@@ -1,6 +1,7 @@
 """PostgreSQL queries shared by the four meeting tables."""
 
-from collections.abc import Sequence
+import logging
+from collections.abc import Callable, Sequence
 from datetime import date
 from functools import cache
 from typing import Any
@@ -11,6 +12,7 @@ from psycopg.rows import dict_row
 
 from .models import BaseMeeting
 
+logger = logging.getLogger(__name__)
 Connection = psycopg.Connection[dict[str, Any]]
 _TABLES = {"boc_meetings", "boe_meetings", "ecb_meetings", "fomc_meetings"}
 _DEFAULTED = ("dissent_count", "is_scheduled", "has_sep", "has_presser")
@@ -102,6 +104,18 @@ def upsert_many(conn: Connection, table: str, meetings: Sequence[BaseMeeting]) -
     with conn.transaction(), conn.cursor() as cur:
         cur.executemany(_upsert(table, False), map(_params, meetings))
     return len(meetings)
+
+
+def sync_meetings(
+    conn: Connection,
+    table: str,
+    fetch_fn: Callable[[], Sequence[BaseMeeting]],
+    label: str,
+) -> int:
+    """Fetch before opening the write transaction."""
+    count = upsert_many(conn, table, fetch_fn())
+    logger.info("Upserted %d %s meetings", count, label)
+    return count
 
 
 def get_meetings(

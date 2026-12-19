@@ -99,7 +99,12 @@ class TestSeedKalshiPlatform:
 
         assert platform_id == 1
         mock_cursor.execute.assert_called_once()
-        # Verify it's an upsert
+        assert mock_cursor.execute.call_args.args[1] == (
+            "kalshi",
+            "Kalshi",
+            "https://api.elections.kalshi.com/trade-api/v2",
+            True,
+        )
         sql = mock_cursor.execute.call_args[0][0]
         assert "ON CONFLICT" in sql
 
@@ -119,7 +124,12 @@ class TestSeedPolymarketPlatform:
         assert platform_id == 2
         mock_cursor.execute.assert_called_once()
         sql = mock_cursor.execute.call_args[0][0]
-        assert "polymarket" in sql.lower()
+        assert mock_cursor.execute.call_args.args[1] == (
+            "polymarket",
+            "Polymarket",
+            "https://gamma-api.polymarket.com",
+            False,
+        )
         assert "ON CONFLICT" in sql
 
 

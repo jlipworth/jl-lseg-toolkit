@@ -32,14 +32,15 @@ def load_app_key() -> str | None:
     """
     # 1. Check for local project config (.lseg-config.json)
     # Search current directory and parent directories up to project root
-    local_config = _find_local_config()
+    paths = get_config_paths()
+    local_config = _find_local_config(paths["local"])
     if local_config:
         app_key = _load_config_file(local_config)
         if app_key:
             return app_key
 
     # 2. Check for global user config (~/.lseg/config.json)
-    global_config = Path.home() / ".lseg" / "config.json"
+    global_config = paths["global"]
     if global_config.exists():
         app_key = _load_config_file(global_config)
         if app_key:
@@ -49,7 +50,7 @@ def load_app_key() -> str | None:
     return None
 
 
-def _find_local_config() -> Path | None:
+def _find_local_config(local: Path) -> Path | None:
     """
     Find local project config file (.lseg-config.json).
 
@@ -58,11 +59,11 @@ def _find_local_config() -> Path | None:
     Returns:
         Optional[Path]: Path to config file if found, None otherwise
     """
-    current = Path.cwd()
+    current = local.parent
 
     # Search up to MAX_PARENT_SEARCH_DEPTH levels or until we hit root
     for _ in range(MAX_PARENT_SEARCH_DEPTH):
-        config_file = current / ".lseg-config.json"
+        config_file = current / local.name
         if config_file.exists():
             return config_file
 

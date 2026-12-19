@@ -57,7 +57,9 @@ def test_extract_jgb_snapshot_normalizes_supported_schema(monkeypatch):
             assert fields == jgb_module.JGB_FIELDS
             return snapshot_df
 
-    monkeypatch.setattr(jgb_module, "BloombergSession", FakeSession)
+    monkeypatch.setattr(
+        "lseg_toolkit.bloomberg.connection.BloombergSession", FakeSession
+    )
 
     result = jgb_module.extract_jgb_snapshot(["10Y", "2Y"])
 
@@ -112,7 +114,9 @@ def test_extract_jgb_historical_normalizes_supported_schema(monkeypatch):
             assert end_date == date(2026, 3, 24)
             return historical_df
 
-    monkeypatch.setattr(jgb_module, "BloombergSession", FakeSession)
+    monkeypatch.setattr(
+        "lseg_toolkit.bloomberg.connection.BloombergSession", FakeSession
+    )
 
     result = jgb_module.extract_jgb_historical(
         start_date=date(2026, 3, 1),

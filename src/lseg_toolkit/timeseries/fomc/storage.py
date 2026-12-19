@@ -4,7 +4,6 @@ FOMC data storage operations for PostgreSQL/TimescaleDB.
 
 from __future__ import annotations
 
-import logging
 from datetime import date
 
 from psycopg.rows import dict_row
@@ -12,7 +11,6 @@ from psycopg.rows import dict_row
 from lseg_toolkit.timeseries._meetings import storage
 from lseg_toolkit.timeseries.fomc.models import FOMCMeeting
 
-logger = logging.getLogger(__name__)
 _TABLE = "fomc_meetings"
 
 
@@ -37,13 +35,14 @@ def sync_fomc_meetings(
     """Fetch FOMC meetings and upsert them into PostgreSQL."""
     from lseg_toolkit.timeseries.fomc.fetcher import fetch_fomc_meetings
 
-    meetings = fetch_fomc_meetings(
-        api_key=api_key,
-        allow_missing_rate_history=allow_missing_rate_history,
+    return storage.sync_meetings(
+        conn,
+        _TABLE,
+        lambda: fetch_fomc_meetings(
+            api_key=api_key, allow_missing_rate_history=allow_missing_rate_history
+        ),
+        "FOMC",
     )
-    count = upsert_fomc_meetings(conn, meetings)
-    logger.info("Upserted %d FOMC meetings", count)
-    return count
 
 
 def get_fomc_meetings(

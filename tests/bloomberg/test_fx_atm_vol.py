@@ -83,7 +83,9 @@ def test_extract_fx_atm_vol_snapshot_normalizes_supported_schema(monkeypatch):
             assert fields == fx_module.FX_ATM_VOL_FIELDS
             return snapshot_df
 
-    monkeypatch.setattr(fx_module, "BloombergSession", FakeSession)
+    monkeypatch.setattr(
+        "lseg_toolkit.bloomberg.connection.BloombergSession", FakeSession
+    )
 
     result = fx_module.extract_fx_atm_vol_snapshot(
         pairs=["USDJPY", "EURUSD"],
@@ -141,7 +143,9 @@ def test_extract_fx_atm_vol_historical_normalizes_supported_schema(monkeypatch):
             assert end_date == date(2026, 3, 24)
             return historical_df
 
-    monkeypatch.setattr(fx_module, "BloombergSession", FakeSession)
+    monkeypatch.setattr(
+        "lseg_toolkit.bloomberg.connection.BloombergSession", FakeSession
+    )
 
     result = fx_module.extract_fx_atm_vol_historical(
         start_date=date(2026, 3, 1),

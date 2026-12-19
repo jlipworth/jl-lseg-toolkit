@@ -44,6 +44,12 @@ class TestParseTrade:
         trade = parse_trade(sample_trade(timestamp="2026-03-21T16:18:07Z"))
         assert trade.timestamp == datetime(2026, 3, 21, 16, 18, 7, tzinfo=UTC)
 
+    def test_trade_timestamp_normalizes_offset_and_naive_values(self):
+        for value in ("2026-03-22T01:00:00+02:00", "2026-03-21T23:00:00", "1774134000"):
+            trade = parse_trade(sample_trade(timestamp=value))
+            assert trade.timestamp == datetime(2026, 3, 21, 23, tzinfo=UTC)
+            assert trade.timestamp.tzinfo is UTC
+
 
 class TestConditionTradeFetch:
     def test_get_condition_trades_uses_offset_pagination(self):

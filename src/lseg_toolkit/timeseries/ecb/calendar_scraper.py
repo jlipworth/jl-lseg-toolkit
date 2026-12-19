@@ -37,10 +37,6 @@ _ROW_RE_LEGACY = re.compile(
 )
 
 
-def fetch_ecb_calendar_html(url: str = ECB_CALENDAR_URL) -> str:
-    return fetch_html(url)
-
-
 def _is_rate_decision_row(desc: str) -> bool:
     """Filter rule: only Day 2 / press conference rows announce the decision."""
     desc_l = desc.lower()
@@ -100,4 +96,4 @@ def fetch_future_ecb_meetings(
     today: date | None = None,
     url: str = ECB_CALENDAR_URL,
 ) -> list[ECBMeeting]:
-    return parse_future_ecb_meetings(fetch_ecb_calendar_html(url), today=today)
+    return parse_future_ecb_meetings(fetch_html(url), today=today)

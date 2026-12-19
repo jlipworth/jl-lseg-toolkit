@@ -12,13 +12,9 @@ from __future__ import annotations
 from datetime import date
 
 from lseg_toolkit.timeseries._meetings import history
-from lseg_toolkit.timeseries.boe.bank_rate_scraper import (
-    derive_decision_dates,
-    fetch_boe_bank_rate_history,
-)
+from lseg_toolkit.timeseries.boe.bank_rate_scraper import fetch_boe_bank_rate_history
 from lseg_toolkit.timeseries.boe.calendar_scraper import fetch_future_boe_meetings
 from lseg_toolkit.timeseries.boe.models import BoEMeeting
-from lseg_toolkit.timeseries.boe.models import RateDecision as RateDecision
 
 
 def build_boe_meetings_from_dates(
@@ -39,6 +35,6 @@ def fetch_boe_meetings(
     rates = history.fetch_bank_history(
         fetch_boe_bank_rate_history, allow_missing_rate_history
     )
-    dates = derive_decision_dates(rates) if rates else []
-    historical = build_boe_meetings_from_dates(dates, rates)
-    return history.with_schedule(historical, fetch_future_boe_meetings)
+    return history.fetch_rate_derived_meetings(
+        rates, build_boe_meetings_from_dates, fetch_future_boe_meetings
+    )

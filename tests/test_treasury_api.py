@@ -1,8 +1,8 @@
 from datetime import date
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
-import requests
 
 from lseg_toolkit.bonds.treasury_api import (
     TreasuryNote,
@@ -39,7 +39,7 @@ def page(rows, count=2):
 
 
 def test_complete_pages_reuse_session_and_count_skipped_rows():
-    with patch("requests.Session") as factory:
+    with patch("httpx.Client") as factory:
         session = factory.return_value.__enter__.return_value
         session.get.side_effect = [page([dict(ROW, int_rate="null")]), page([ROW])]
         notes = fetch_all_notes()
@@ -56,7 +56,7 @@ def test_complete_pages_reuse_session_and_count_skipped_rows():
 @pytest.mark.parametrize(
     "failure",
     [
-        requests.Timeout(),
+        httpx.ReadTimeout("timed out"),
         response(None),
         response([]),
         response({"meta": {}, "data": []}),
@@ -67,7 +67,7 @@ def test_complete_pages_reuse_session_and_count_skipped_rows():
     ],
 )
 def test_no_partial_result_cached(failure):
-    with patch("requests.Session") as factory:
+    with patch("httpx.Client") as factory:
         session = factory.return_value.__enter__.return_value
         session.get.side_effect = [page([ROW]), failure, page([ROW], 1)]
         with pytest.raises(DataRetrievalError):
@@ -76,10 +76,19 @@ def test_no_partial_result_cached(failure):
         assert session.get.call_count == 3
 
 
+def test_http_status_error_is_reported_with_page_number():
+    transport = httpx.MockTransport(lambda request: httpx.Response(503))
+    with httpx.Client(transport=transport) as session:
+        with pytest.raises(DataRetrievalError, match="Treasury page 1 failed") as error:
+            fetch_all_notes(session=session)
+        assert isinstance(error.value.__cause__, httpx.HTTPStatusError)
+        assert not session.is_closed
+
+
 def test_injected_session_and_invalid_root():
     session = MagicMock()
     session.get.return_value = page([], 0)
-    with patch("requests.Session") as factory:
+    with patch("httpx.Client") as factory:
         assert fetch_all_notes(session=session) == []
         assert get_deliverable_basket("BAD", date(2020, 1, 1)) == []
         factory.assert_not_called()
@@ -127,7 +136,7 @@ def test_calendar_minimum(root, issue, maturity):
 def test_overlapping_pages_fail_without_caching_and_reopenings_are_distinct():
     reopening = dict(ROW, issue_date="2020-05-15", auction_date="2020-05-10")
     other = dict(ROW, cusip="B")
-    with patch("requests.Session") as factory:
+    with patch("httpx.Client") as factory:
         session = factory.return_value.__enter__.return_value
         session.get.side_effect = [
             page([ROW, other], 4),

@@ -351,3 +351,33 @@ def test_write_dataframe_reuses_sheet_for_positioned_tables(tmp_path):
         2,
     ]
     assert book["Data (2)"]["A2"].value == "A"
+
+
+def test_sector_worksheets_match_summary_for_nan_labels(tmp_path):
+    from lseg_toolkit.shared import (
+        calculate_sector_breakdown,
+        calculate_summary_statistics,
+    )
+
+    frame = pd.DataFrame(
+        {
+            "Sector": ["nan", " NaN ", None, " ", "Unknown", " Tech "],
+            "RIC": list("ABCDEF"),
+        }
+    )
+    stats = calculate_summary_statistics(frame, sector_col="Sector")
+    breakdown = calculate_sector_breakdown(frame, "Sector")
+    path = tmp_path / "sectors.xlsx"
+    with ExcelExporter(path) as exporter:
+        exporter.write_report(
+            frame,
+            sector_col="Sector",
+            params={},
+            statistics=stats,
+            sector_breakdown=breakdown,
+            screener_columns=["RIC"],
+        )
+    book = load_workbook(path)
+    assert book.sheetnames == ["Summary", "Unknown", "Tech"]
+    assert stats["Total Sectors"] == 2
+    assert book["Unknown"].max_row - 1 == breakdown["Unknown"]["count"] == 5

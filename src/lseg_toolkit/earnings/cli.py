@@ -4,45 +4,13 @@ Command-line interface for earnings report generation.
 
 import argparse
 import sys
-from calendar import monthrange
-from datetime import datetime, timedelta
 
 from lseg_toolkit.client import LsegEquityClient
-from lseg_toolkit.earnings.config import EarningsConfig
+from lseg_toolkit.earnings.config import EarningsConfig, get_date_range_for_timeframe
 from lseg_toolkit.earnings.pipeline import EarningsReportPipeline
-from lseg_toolkit.exceptions import ConfigurationError
+from lseg_toolkit.shared.cli import parse_date
 
 from ..client._cli import add_report_options, list_indices, report_errors
-
-
-def parse_date(date_str: str) -> datetime:
-    """Parse date string in YYYY-MM-DD format."""
-    try:
-        return datetime.strptime(date_str, "%Y-%m-%d")
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            f"Invalid date format: {date_str}. Use YYYY-MM-DD"
-        ) from None
-
-
-def get_date_range_for_timeframe(timeframe: str) -> tuple[datetime, datetime]:
-    """Return the inclusive calendar dates for a predefined report period."""
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-
-    if timeframe == "today":
-        return (today, today)
-    if timeframe == "tomorrow":
-        tomorrow = today + timedelta(days=1)
-        return (tomorrow, tomorrow)
-    if timeframe in {"week", "next-week"}:
-        monday = today - timedelta(days=today.weekday())
-        if timeframe == "next-week":
-            monday += timedelta(days=7)
-        return monday, monday + timedelta(days=6)
-    if timeframe == "month":
-        last_day = monthrange(today.year, today.month)[1]
-        return today.replace(day=1), today.replace(day=last_day)
-    raise ConfigurationError(f"Unknown timeframe: {timeframe}")
 
 
 def main():

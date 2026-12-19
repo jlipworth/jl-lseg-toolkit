@@ -4,7 +4,7 @@ Bloomberg Desktop API connection helpers.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import nullcontext
 from datetime import date, datetime
 from importlib import import_module
 from math import isfinite
@@ -316,12 +316,18 @@ class BloombergSession:
         return self._collect(request, securities, fields, timeout, historical=True)
 
 
-@contextmanager
-def bloomberg_session(
-    host: str = "localhost",
-    port: int = 8194,
-    timeout: float = 30.0,
-) -> Iterator[BloombergSession]:
-    """Context manager wrapper for BloombergSession."""
-    with BloombergSession(host=host, port=port, timeout=timeout) as session:
-        yield session
+def _fetch_dataset(
+    session: BloombergSession | None,
+    securities: Sequence[str],
+    fields: Sequence[str],
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> pd.DataFrame:
+    """Fetch a snapshot or historical prices without closing borrowed sessions."""
+    with BloombergSession() if session is None else nullcontext(session) as client:
+        if start_date is None:
+            return client.get_reference_data(securities, fields)
+        return client.get_historical_data(
+            securities, ["PX_LAST"], start_date=start_date, end_date=end_date
+        )

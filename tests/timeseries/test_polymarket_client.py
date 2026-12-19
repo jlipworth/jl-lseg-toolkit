@@ -247,7 +247,7 @@ class TestTrades:
 
 
 class TestRetryBehavior:
-    @patch("lseg_toolkit.timeseries.prediction_markets.polymarket.client.time.sleep")
+    @patch("lseg_toolkit.timeseries.prediction_markets._http.time.sleep")
     @patch("lseg_toolkit.timeseries.prediction_markets.polymarket.client.httpx.get")
     def test_retries_on_429(self, mock_get, mock_sleep):
         error_resp = MagicMock()

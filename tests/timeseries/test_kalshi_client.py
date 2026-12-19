@@ -214,7 +214,7 @@ class TestGetTrades:
 class TestRetryBehavior:
     """Tests for retry on 429/5xx."""
 
-    @patch("lseg_toolkit.timeseries.prediction_markets.kalshi.client.time.sleep")
+    @patch("lseg_toolkit.timeseries.prediction_markets._http.time.sleep")
     @patch("lseg_toolkit.timeseries.prediction_markets.kalshi.client.httpx.get")
     def test_retries_on_429(self, mock_get, mock_sleep):
         """Should retry on 429 with exponential backoff."""
@@ -236,7 +236,7 @@ class TestRetryBehavior:
         # Verify exponential backoff was used (2**0 = 1 second for first retry)
         mock_sleep.assert_any_call(1)
 
-    @patch("lseg_toolkit.timeseries.prediction_markets.kalshi.client.time.sleep")
+    @patch("lseg_toolkit.timeseries.prediction_markets._http.time.sleep")
     @patch("lseg_toolkit.timeseries.prediction_markets.kalshi.client.httpx.get")
     def test_retries_on_500(self, mock_get, mock_sleep):
         """Should retry on 5xx server errors."""

@@ -147,47 +147,47 @@ def init_pm_schema(conn: psycopg.Connection[dict[str, Any]]) -> None:
     conn.commit()
 
 
-def seed_kalshi_platform(conn: psycopg.Connection[dict[str, Any]]) -> int:
-    """
-    Insert or update the Kalshi platform row.
-
-    Returns:
-        The platform ID.
-    """
+def _seed_platform(
+    conn: psycopg.Connection[dict[str, Any]],
+    name: str,
+    display_name: str,
+    api_base_url: str,
+    *,
+    is_regulated: bool,
+) -> int:
+    """Insert or update a prediction market platform and return its id."""
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """
             INSERT INTO pm_platforms (name, display_name, api_base_url, is_regulated, currency)
-            VALUES ('kalshi', 'Kalshi', 'https://api.elections.kalshi.com/trade-api/v2', TRUE, 'USD')
+            VALUES (%s, %s, %s, %s, 'USD')
             ON CONFLICT (name) DO UPDATE SET
                 display_name = EXCLUDED.display_name,
                 api_base_url = EXCLUDED.api_base_url,
                 is_regulated = EXCLUDED.is_regulated
             RETURNING id
             """,
+            (name, display_name, api_base_url, is_regulated),
         )
         result = cur.fetchone()
         return result["id"] if result else 0
+
+
+def seed_kalshi_platform(conn: psycopg.Connection[dict[str, Any]]) -> int:
+    return _seed_platform(
+        conn,
+        "kalshi",
+        "Kalshi",
+        "https://api.elections.kalshi.com/trade-api/v2",
+        is_regulated=True,
+    )
 
 
 def seed_polymarket_platform(conn: psycopg.Connection[dict[str, Any]]) -> int:
-    """
-    Insert or update the Polymarket platform row.
-
-    Returns:
-        The platform ID.
-    """
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            """
-            INSERT INTO pm_platforms (name, display_name, api_base_url, is_regulated, currency)
-            VALUES ('polymarket', 'Polymarket', 'https://gamma-api.polymarket.com', FALSE, 'USD')
-            ON CONFLICT (name) DO UPDATE SET
-                display_name = EXCLUDED.display_name,
-                api_base_url = EXCLUDED.api_base_url,
-                is_regulated = EXCLUDED.is_regulated
-            RETURNING id
-            """,
-        )
-        result = cur.fetchone()
-        return result["id"] if result else 0
+    return _seed_platform(
+        conn,
+        "polymarket",
+        "Polymarket",
+        "https://gamma-api.polymarket.com",
+        is_regulated=False,
+    )

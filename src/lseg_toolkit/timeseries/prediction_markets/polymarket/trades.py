@@ -19,6 +19,7 @@ from lseg_toolkit.timeseries.prediction_markets.polymarket.client import (
 )
 
 from .._http import Pagination, offset_pages, validate_limits
+from .._normalize import parse_utc_timestamp
 
 
 @dataclass(frozen=True)
@@ -38,15 +39,8 @@ class PolymarketTrade:
 def parse_trade(raw: dict) -> PolymarketTrade:
     """Parse a public Polymarket trade payload into a normalized trade."""
     raw_ts = raw.get("timestamp")
-    if isinstance(raw_ts, str) and raw_ts.isdigit():
-        raw_ts = int(raw_ts)
-    if isinstance(raw_ts, (int, float)):
-        ts = datetime.fromtimestamp(raw_ts, tz=UTC)
-    elif isinstance(raw_ts, str):
-        ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=UTC)
-    else:
+    ts = parse_utc_timestamp(raw_ts)
+    if ts is None:
         raise ValueError(f"Unsupported trade timestamp: {raw_ts!r}")
 
     return PolymarketTrade(
@@ -54,7 +48,7 @@ def parse_trade(raw: dict) -> PolymarketTrade:
         token_id=str(raw["asset"]),
         price=float(raw["price"]),
         size=float(raw["size"]),
-        timestamp=ts.astimezone(UTC),
+        timestamp=ts,
         side=str(raw["side"]) if raw.get("side") is not None else None,
         outcome_label=(str(raw["outcome"]) if raw.get("outcome") is not None else None),
         transaction_hash=(

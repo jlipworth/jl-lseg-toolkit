@@ -13,6 +13,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from lseg_toolkit.client.config import get_config_paths
+
 
 def _write_config(path: Path, data: dict[str, str]) -> None:
     """Publish complete owner-only credentials in a single rename."""
@@ -81,16 +83,14 @@ def main():
     choice = input("Choose location [1/2, default=1]: ").strip() or "1"
 
     if choice == "1":
-        config_path = Path.home() / ".lseg" / "config.json"
         location_name = "global"
     elif choice == "2":
-        config_path = Path.cwd() / ".lseg-config.json"
         location_name = "local"
     else:
         print(f"\nError: Invalid choice: {choice}")
         sys.exit(1)
 
-    # Create config data
+    config_path = get_config_paths()[location_name]
     config_data = {"app_key": app_key}
 
     # Check if config already exists

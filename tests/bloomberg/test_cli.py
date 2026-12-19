@@ -17,6 +17,12 @@ def test_parse_date_rejects_invalid_format():
         parse_date("03/24/2026")
 
 
+@pytest.mark.parametrize("command", ["jgb", "fx-atm-vol"])
+def test_historical_requires_start_date(command):
+    with pytest.raises(SystemExit, match="--start-date is required with --historical"):
+        main([command, "--historical"])
+
+
 def test_cli_supports_only_jgb_and_fx_atm_vol():
     parser = create_parser()
     choices = parser._subparsers._group_actions[0].choices

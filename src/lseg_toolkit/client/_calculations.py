@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 
 from ..constants import TWO_YEARS_DAYS
+from ..shared.statistics import normalize_sector_series
 
 SECTOR = "TRBC Economic Sector Name"
 RETURN_DAYS = {
@@ -58,8 +59,7 @@ def normalized_sector(df: pd.DataFrame) -> pd.Series:
     sector = pd.Series(pd.NA, index=df.index, dtype="string")
     for name in (SECTOR, *ALIASES[SECTOR]):
         if name in df:
-            values = df[name].astype("string").str.strip()
-            sector = sector.fillna(values.mask(values.str.lower().isin(["", "nan"])))
+            sector = sector.fillna(normalize_sector_series(df[name], default=None))
     return sector
 
 
