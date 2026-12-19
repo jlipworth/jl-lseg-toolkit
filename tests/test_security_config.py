@@ -87,3 +87,48 @@ def test_setup_does_not_overwrite_symlink_target(tmp_path, monkeypatch):
         setup_app_key.main()
     assert error.value.code == 1
     assert target.read_text() == "unchanged"
+
+
+@pytest.mark.parametrize("failure", ["replace", "fsync"])
+def test_atomic_write_preserves_existing_credentials_on_failure(
+    tmp_path, monkeypatch, failure
+):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / ".lseg-config.json"
+    path.write_text("original")
+    responses = iter(["a" * 40, "2", "y"])
+    monkeypatch.setattr("builtins.input", lambda _: next(responses))
+
+    invoked = []
+
+    def fail(*args):
+        assert path.read_text() == "original"
+        if failure == "replace":
+            temporary = setup_app_key.Path(args[0])
+            assert temporary.parent.samefile(tmp_path)
+            assert json.loads(temporary.read_text()) == {"app_key": "a" * 40}
+            if os.name == "posix":
+                assert stat.S_IMODE(temporary.stat().st_mode) == 0o600
+        invoked.append(failure)
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(setup_app_key.os, failure, fail)
+    with pytest.raises(SystemExit) as error:
+        setup_app_key.main()
+    assert error.value.code == 1
+    assert invoked == [failure]
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_text() == "original"
+
+
+def test_setup_rejects_symlinked_global_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup_app_key.Path, "home", lambda: tmp_path)
+    target = tmp_path / "target"
+    target.mkdir()
+    (tmp_path / ".lseg").symlink_to(target, target_is_directory=True)
+    responses = iter(["a" * 40, "1"])
+    monkeypatch.setattr("builtins.input", lambda _: next(responses))
+    with pytest.raises(SystemExit) as error:
+        setup_app_key.main()
+    assert error.value.code == 1
+    assert not list(target.iterdir())

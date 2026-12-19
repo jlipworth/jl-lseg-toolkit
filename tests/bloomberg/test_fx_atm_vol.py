@@ -74,6 +74,12 @@ def test_extract_fx_atm_vol_snapshot_normalizes_supported_schema(monkeypatch):
             return None
 
         def get_reference_data(self, securities, fields):
+            assert securities == [
+                "USDJPYV1M BGN Curncy",
+                "USDJPYV3M BGN Curncy",
+                "EURUSDV1M BGN Curncy",
+                "EURUSDV3M BGN Curncy",
+            ]
             assert fields == fx_module.FX_ATM_VOL_FIELDS
             return snapshot_df
 
@@ -129,6 +135,7 @@ def test_extract_fx_atm_vol_historical_normalizes_supported_schema(monkeypatch):
             return None
 
         def get_historical_data(self, securities, fields, start_date, end_date):
+            assert securities == ["USDJPYV1M BGN Curncy", "EURUSDV1M BGN Curncy"]
             assert fields == ["PX_LAST"]
             assert start_date == date(2026, 3, 1)
             assert end_date == date(2026, 3, 24)

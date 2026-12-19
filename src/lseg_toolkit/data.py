@@ -38,7 +38,9 @@ class DataProcessor:
         Returns:
             Series with YoY growth percentages
         """
-        return ((current - prior) / prior * 100).round(2)
+        return ((current - prior) / prior.mask(prior.eq(0)) * 100).round(2)
+
+    calculate_growth = calculate_yoy_growth
 
     @staticmethod
     def format_market_cap(values: pd.Series) -> pd.Series:
@@ -68,11 +70,16 @@ class DataProcessor:
             Series with converted timestamps
 
         Raises:
+            ValueError: If an input timestamp cannot be parsed
             ConfigurationError: If target_tz is not a valid timezone
         """
         try:
-            return pd.to_datetime(timestamps).dt.tz_convert(target_tz)
-        except Exception as e:
+            utc = pd.to_datetime(timestamps, utc=True, format="mixed")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid timestamp: {exc}") from exc
+        try:
+            return utc.dt.tz_convert(target_tz)
+        except (KeyError, TypeError, ValueError) as e:
             raise ConfigurationError(f"Invalid timezone '{target_tz}': {e}") from e
 
     @staticmethod

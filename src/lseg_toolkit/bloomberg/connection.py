@@ -5,8 +5,10 @@ Bloomberg Desktop API connection helpers.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime
 from importlib import import_module
+from math import isfinite
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -59,7 +61,10 @@ def format_bloomberg_error(
 class BloombergSession:
     """Minimal Bloomberg Desktop API session wrapper."""
 
-    def __init__(self, host: str = "localhost", port: int = 8194) -> None:
+    def __init__(
+        self, host: str = "localhost", port: int = 8194, timeout: float = 30.0
+    ) -> None:
+        self.timeout = timeout
         self.host = host
         self.port = port
         self._blpapi = _import_blpapi()
@@ -67,39 +72,35 @@ class BloombergSession:
         self._ref_data_service: Any = None
 
     def connect(self) -> None:
+        if self._session is not None:
+            return
         options = self._blpapi.SessionOptions()
         options.setServerHost(self.host)
         options.setServerPort(self.port)
 
         self._session = self._blpapi.Session(options)
-
-        if not self._session.start():
-            raise BloombergError(
-                format_bloomberg_error(
-                    f"Failed to start Bloomberg session on {self.host}:{self.port}.",
-                    host=self.host,
-                    port=self.port,
+        try:
+            if not self._session.start():
+                raise BloombergError(
+                    f"Failed to start Bloomberg session on {self.host}:{self.port}."
                 )
-            )
-
-        if not self._session.openService(REF_DATA_SERVICE):
-            self._session.stop()
-            self._session = None
-            raise BloombergError(
-                format_bloomberg_error(
-                    f"Failed to open Bloomberg service {REF_DATA_SERVICE}.",
-                    host=self.host,
-                    port=self.port,
+            if not self._session.openService(REF_DATA_SERVICE):
+                raise BloombergError(
+                    f"Failed to open Bloomberg service {REF_DATA_SERVICE}."
                 )
-            )
-
-        self._ref_data_service = self._session.getService(REF_DATA_SERVICE)
+            self._ref_data_service = self._session.getService(REF_DATA_SERVICE)
+        except Exception as exc:
+            self.disconnect()
+            raise BloombergError(
+                format_bloomberg_error(str(exc), self.host, self.port)
+            ) from exc
 
     def disconnect(self) -> None:
-        if self._session is not None:
-            self._session.stop()
+        session = self._session
         self._session = None
         self._ref_data_service = None
+        if session is not None:
+            session.stop()
 
     def __enter__(self) -> BloombergSession:
         self.connect()
@@ -142,56 +143,160 @@ class BloombergSession:
             )
         )
 
-    def get_reference_data(
-        self,
-        securities: Sequence[str],
-        fields: Sequence[str],
-    ) -> pd.DataFrame:
-        """Fetch normalized reference data."""
-        self._ensure_connected()
+    def _messages(self, request: Any, timeout: float | None) -> Iterator[Any]:
+        """Yield only this request's messages, with one deadline across all events."""
+        if timeout is None:
+            timeout = getattr(self, "timeout", 30.0)
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("Bloomberg timeout must be finite and positive")
+        deadline = monotonic() + timeout
+        events = self._blpapi.Event
+        try:
+            correlation = self._session.sendRequest(request)
+            while True:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise BloombergError(
+                        f"Bloomberg request timed out after {timeout:g}s"
+                    )
+                event = self._session.nextEvent(max(1, int(min(remaining, 5) * 1000)))
+                kind = event.eventType()
+                matched = False
+                for msg in event:
+                    if kind == getattr(events, "SESSION_STATUS", None):
+                        if str(msg.messageType()) in {
+                            "SessionTerminated",
+                            "SessionStartupFailure",
+                            "SessionConnectionDown",
+                        }:
+                            raise BloombergError(
+                                f"Bloomberg session failed: {msg.messageType()} {msg}"
+                            )
+                        continue
+                    if (
+                        correlation is not None
+                        and correlation not in msg.correlationIds()
+                    ):
+                        continue
+                    if kind == getattr(events, "REQUEST_STATUS", None):
+                        raise BloombergError(
+                            f"Bloomberg request failed: {msg.messageType()} {msg}"
+                        )
+                    if kind not in (
+                        events.RESPONSE,
+                        getattr(events, "PARTIAL_RESPONSE", None),
+                    ):
+                        continue
+                    matched = True
+                    self._raise_response_error(msg)
+                    yield msg
+                if matched and kind == events.RESPONSE:
+                    return
+        except BloombergError:
+            raise
+        except Exception as exc:
+            raise BloombergError(f"Bloomberg request failed: {exc}") from exc
 
-        request = self._ref_data_service.createRequest("ReferenceDataRequest")
+    def _request(
+        self, name: str, securities: Sequence[str], fields: Sequence[str]
+    ) -> Any:
+        self._ensure_connected()
+        request = self._ref_data_service.createRequest(name)
         for security in securities:
             request.append("securities", security)
         for field in fields:
             request.append("fields", field)
+        return request
 
-        self._session.sendRequest(request)
+    @staticmethod
+    def _elements(array: Any) -> Iterator[Any]:
+        for index in range(array.numValues()):
+            yield array.getValueAsElement(index)
 
+    def _collect(
+        self,
+        request: Any,
+        securities: Sequence[str],
+        fields: Sequence[str],
+        timeout: float | None,
+        *,
+        historical: bool,
+    ) -> pd.DataFrame:
         rows: list[dict[str, Any]] = []
+        security_errors: dict[str, str] = {}
+        field_exceptions: dict[str, dict[str, str]] = {}
+        for msg in self._messages(request, timeout):
+            if not msg.hasElement("securityData"):
+                continue
+            data = msg.getElement("securityData")
+            for security in [data] if historical else self._elements(data):
+                ticker = security.getElementAsString("security")
+                if security.hasElement("securityError"):
+                    security_errors[ticker] = security.getElement(
+                        "securityError"
+                    ).getElementAsString("message")
+                if security.hasElement("fieldExceptions"):
+                    for exception in self._elements(
+                        security.getElement("fieldExceptions")
+                    ):
+                        field_id = exception.getElementAsString("fieldId")
+                        detail = exception.getElement("errorInfo").getElementAsString(
+                            "message"
+                        )
+                        field_exceptions.setdefault(ticker, {})[field_id] = detail
 
-        while True:
-            event = self._session.nextEvent(5000)
-            for msg in event:
-                self._raise_response_error(msg)
-                if not msg.hasElement("securityData"):
+                base = {
+                    "security": ticker,
+                    "_security_error": security_errors.get(ticker),
+                }
+                if not security.hasElement("fieldData"):
+                    if not historical:
+                        rows.append(base)
                     continue
-
-                security_data = msg.getElement("securityData")
-                for i in range(security_data.numValues()):
-                    security = security_data.getValueAsElement(i)
-                    row: dict[str, Any] = {
-                        "security": security.getElementAsString("security"),
-                    }
-
-                    if security.hasElement("securityError"):
-                        error = security.getElement("securityError")
-                        row["_security_error"] = error.getElementAsString("message")
-
-                    if security.hasElement("fieldData"):
-                        field_data = security.getElement("fieldData")
-                        for field in fields:
-                            if field_data.hasElement(field):
-                                row[field] = field_data.getElement(field).getValue()
-                            else:
-                                row[field] = None
-
+                field_data = security.getElement("fieldData")
+                for item in self._elements(field_data) if historical else [field_data]:
+                    row: dict[str, Any] = dict(base)
+                    if historical:
+                        value = item.getElementAsDatetime("date")
+                        row["date"] = (
+                            value
+                            if isinstance(value, date)
+                            and not isinstance(value, datetime)
+                            else value.date()
+                        )
+                    for field in fields:
+                        row[field] = self._element_value(item, field)
                     rows.append(row)
 
-            if event.eventType() == self._blpapi.Event.RESPONSE:
-                break
+        failed = set(security_errors)
+        failed.update(
+            ticker
+            for ticker, errors in field_exceptions.items()
+            if fields and set(fields).issubset(errors)
+        )
+        if securities and set(securities).issubset(failed):
+            raise BloombergError(
+                f"All Bloomberg securities failed: {security_errors}, field exceptions: {field_exceptions}"
+            )
+        normalize = (
+            normalize_historical_rows if historical else normalize_reference_rows
+        )
+        result = normalize(rows, fields)
+        result.attrs.update(
+            security_errors=security_errors, field_exceptions=field_exceptions
+        )
+        return result
 
-        return normalize_reference_rows(rows, fields)
+    def get_reference_data(
+        self,
+        securities: Sequence[str],
+        fields: Sequence[str],
+        *,
+        timeout: float | None = None,
+    ) -> pd.DataFrame:
+        """Fetch normalized reference data, with provider errors in frame attrs."""
+        request = self._request("ReferenceDataRequest", securities, fields)
+        return self._collect(request, securities, fields, timeout, historical=False)
 
     def get_historical_data(
         self,
@@ -200,73 +305,23 @@ class BloombergSession:
         start_date: date,
         end_date: date | None = None,
         periodicity: str = "DAILY",
+        *,
+        timeout: float | None = None,
     ) -> pd.DataFrame:
-        """Fetch normalized historical data."""
-        self._ensure_connected()
-
-        if end_date is None:
-            end_date = date.today()
-
-        request = self._ref_data_service.createRequest("HistoricalDataRequest")
-        for security in securities:
-            request.append("securities", security)
-        for field in fields:
-            request.append("fields", field)
-
+        """Fetch normalized historical data, with provider errors in frame attrs."""
+        request = self._request("HistoricalDataRequest", securities, fields)
         request.set("startDate", start_date.strftime("%Y%m%d"))
-        request.set("endDate", end_date.strftime("%Y%m%d"))
+        request.set("endDate", (end_date or date.today()).strftime("%Y%m%d"))
         request.set("periodicitySelection", periodicity)
-
-        self._session.sendRequest(request)
-
-        rows: list[dict[str, Any]] = []
-
-        while True:
-            event = self._session.nextEvent(5000)
-            for msg in event:
-                self._raise_response_error(msg)
-                if not msg.hasElement("securityData"):
-                    continue
-
-                security_data = msg.getElement("securityData")
-                ticker = security_data.getElementAsString("security")
-                security_error = None
-
-                if security_data.hasElement("securityError"):
-                    error = security_data.getElement("securityError")
-                    security_error = error.getElementAsString("message")
-
-                if security_data.hasElement("fieldData"):
-                    field_data = security_data.getElement("fieldData")
-                    for i in range(field_data.numValues()):
-                        row_element = field_data.getValueAsElement(i)
-                        row: dict[str, Any] = {
-                            "date": row_element.getElementAsDatetime("date").date(),
-                            "security": ticker,
-                            "_security_error": security_error,
-                        }
-                        for field in fields:
-                            if row_element.hasElement(field):
-                                row[field] = row_element.getElement(field).getValue()
-                            else:
-                                row[field] = None
-                        rows.append(row)
-
-            if event.eventType() == self._blpapi.Event.RESPONSE:
-                break
-
-        return normalize_historical_rows(rows, fields)
+        return self._collect(request, securities, fields, timeout, historical=True)
 
 
 @contextmanager
 def bloomberg_session(
     host: str = "localhost",
     port: int = 8194,
+    timeout: float = 30.0,
 ) -> Iterator[BloombergSession]:
     """Context manager wrapper for BloombergSession."""
-    session = BloombergSession(host=host, port=port)
-    session.connect()
-    try:
+    with BloombergSession(host=host, port=port, timeout=timeout) as session:
         yield session
-    finally:
-        session.disconnect()

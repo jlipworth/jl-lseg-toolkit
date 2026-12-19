@@ -24,6 +24,8 @@ from lseg_toolkit.exceptions import ConfigurationError
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    import pandas as pd
+
 
 def parse_date(value: str):
     """Parse YYYY-MM-DD dates for CLI use."""
@@ -47,17 +49,7 @@ def cmd_jgb(args: argparse.Namespace) -> int:
     else:
         df = extract_jgb_snapshot(tenors=args.tenors)
 
-    if df.empty:
-        print("No data returned")
-        return 0
-
-    if args.output:
-        path = export_csv(df, args.output)
-        print(f"Saved to {path}")
-    else:
-        print(df.to_string(index=False))
-
-    return 0
+    return _output(df, args.output)
 
 
 def cmd_fx_atm_vol(args: argparse.Namespace) -> int:
@@ -76,17 +68,27 @@ def cmd_fx_atm_vol(args: argparse.Namespace) -> int:
             tenors=args.tenors,
         )
 
+    return _output(df, args.output)
+
+
+def _output(df: pd.DataFrame, output: Path | None) -> int:
+    errors = [
+        df.attrs.get(name)
+        for name in ("security_errors", "field_exceptions")
+        if df.attrs.get(name)
+    ]
+    if not errors and "_security_error" in df:
+        errors = df["_security_error"].dropna().unique().tolist()
+    for error in errors:
+        print(f"Bloomberg provider error: {error}", file=sys.stderr)
     if df.empty:
         print("No data returned")
-        return 0
-
-    if args.output:
-        path = export_csv(df, args.output)
+    elif output:
+        path = export_csv(df, output)
         print(f"Saved to {path}")
     else:
         print(df.to_string(index=False))
-
-    return 0
+    return 1 if errors else 0
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -98,21 +100,18 @@ def create_parser() -> argparse.ArgumentParser:
 
     jgb_parser = subparsers.add_parser("jgb", help="Fetch JGB yields")
     jgb_parser.add_argument("--tenors", nargs="+", default=None)
-    jgb_parser.add_argument("--historical", action="store_true")
-    jgb_parser.add_argument("--start-date", type=parse_date, default=None)
-    jgb_parser.add_argument("--end-date", type=parse_date, default=None)
-    jgb_parser.add_argument("--output", type=Path, default=None)
     jgb_parser.set_defaults(func=cmd_jgb)
 
     fx_parser = subparsers.add_parser("fx-atm-vol", help="Fetch FX ATM implied vol")
     fx_parser.add_argument("--pairs", nargs="+", default=list(DEFAULT_PAIRS))
     fx_parser.add_argument("--tenors", nargs="+", default=list(DEFAULT_TENORS))
-    fx_parser.add_argument("--historical", action="store_true")
-    fx_parser.add_argument("--start-date", type=parse_date, default=None)
-    fx_parser.add_argument("--end-date", type=parse_date, default=None)
-    fx_parser.add_argument("--output", type=Path, default=None)
     fx_parser.set_defaults(func=cmd_fx_atm_vol)
 
+    for command in (jgb_parser, fx_parser):
+        command.add_argument("--historical", action="store_true")
+        command.add_argument("--start-date", type=parse_date, default=None)
+        command.add_argument("--end-date", type=parse_date, default=None)
+        command.add_argument("--output", type=Path, default=None)
     return parser
 
 

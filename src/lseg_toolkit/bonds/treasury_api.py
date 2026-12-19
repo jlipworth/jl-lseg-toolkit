@@ -6,12 +6,16 @@ Used to reconstruct historical deliverable baskets for bond basis analysis.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import lru_cache
 
 import requests
+from dateutil.relativedelta import relativedelta  # type: ignore[import-untyped]
+
+from lseg_toolkit.exceptions import DataRetrievalError
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +24,7 @@ FISCAL_DATA_BASE_URL = (
     "/v1/accounting/od/auctions_query"
 )
 
-# Eligibility rules: (min_remaining_days, max_remaining_days, max_original_days)
+# Legacy exported day estimates (kept for compatibility): (min_remaining_days, max_remaining_days, max_original_days)
 # Based on CME contract specifications
 ELIGIBILITY_RULES: dict[str, tuple[int, int, int]] = {
     # 2-Year: original ≤ 2y 3m, remaining 1y 9m - 2y
@@ -37,7 +41,19 @@ ELIGIBILITY_RULES: dict[str, tuple[int, int, int]] = {
 }
 
 
-@dataclass
+# Calendar months (minimum remaining, maximum remaining, maximum original).
+_MONTH_RULES = {
+    "TU": (21, 24, 27),
+    "ZT": (21, 24, 27),
+    "FV": (50, 63, 63),
+    "ZF": (50, 63, 63),
+    "TY": (78, 120, 120),
+    "ZN": (78, 120, 120),
+    "TN": (113, 120, 120),
+}
+
+
+@dataclass(frozen=True)
 class TreasuryNote:
     """Treasury note/bond data from Fiscal Data API."""
 
@@ -64,7 +80,7 @@ class TreasuryNote:
 
 def _parse_date(date_str: str | None) -> date | None:
     """Parse date from API response."""
-    if not date_str:
+    if not isinstance(date_str, str) or not date_str:
         return None
     try:
         return datetime.fromisoformat(date_str.replace("Z", "+00:00")).date()
@@ -75,22 +91,12 @@ def _parse_date(date_str: str | None) -> date | None:
             return None
 
 
-@lru_cache(maxsize=1)
-def fetch_all_notes() -> list[TreasuryNote]:
-    """
-    Fetch all Treasury notes from Fiscal Data API.
-
-    Results are cached in memory for the session.
-
-    Returns:
-        List of TreasuryNote objects.
-    """
-    all_notes: list[TreasuryNote] = []
+def _download_notes(session: requests.Session) -> tuple[TreasuryNote, ...]:
+    notes = []
     page = 1
-
-    logger.info("Fetching Treasury notes from Fiscal Data API...")
-
-    while True:
+    seen: set[str] = set()
+    total = None
+    while total is None or len(seen) < total:
         params: dict[str, str | int] = {
             "filter": "security_type:eq:Note",
             "fields": "cusip,security_term,int_rate,issue_date,maturity_date,auction_date,original_security_term",
@@ -98,58 +104,80 @@ def fetch_all_notes() -> list[TreasuryNote]:
             "page[size]": 500,
             "page[number]": page,
         }
-
         try:
-            resp = requests.get(FISCAL_DATA_BASE_URL, params=params, timeout=60)  # type: ignore[arg-type]
-            resp.raise_for_status()
-        except requests.RequestException as e:
-            logger.warning(f"Error fetching page {page}: {e}")
-            break
+            response = session.get(FISCAL_DATA_BASE_URL, params=params, timeout=60)
+            response.raise_for_status()
+            payload = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise DataRetrievalError(f"Treasury page {page} failed: {exc}") from exc
 
-        result = resp.json()
-        data = result.get("data", [])
-
-        if not data:
-            break
+        if not isinstance(payload, dict) or not isinstance(payload.get("meta"), dict):
+            raise DataRetrievalError(f"Malformed Treasury response on page {page}")
+        count = payload["meta"].get("total-count")
+        if isinstance(count, str) and count.isdecimal():
+            count = int(count)
+        if (
+            type(count) is not int
+            or count < 0
+            or (total is not None and total != count)
+        ):
+            raise DataRetrievalError(f"Invalid Treasury total-count on page {page}")
+        total = count
+        data = payload.get("data")
+        if (
+            not isinstance(data, list)
+            or (not data and len(seen) < total)
+            or len(seen) + len(data) > total
+        ):
+            raise DataRetrievalError(f"Inconsistent Treasury data on page {page}")
 
         for row in data:
+            if not isinstance(row, dict):
+                raise DataRetrievalError(f"Malformed Treasury row on page {page}")
+            # Count each raw record once, including unusable auctions. Distinct
+            # reopenings of the same CUSIP must still advance pagination.
+            identity = json.dumps(row, sort_keys=True)
+            if identity in seen:
+                raise DataRetrievalError(f"Repeated Treasury record on page {page}")
+            seen.add(identity)
             issue = _parse_date(row.get("issue_date"))
             maturity = _parse_date(row.get("maturity_date"))
             auction = _parse_date(row.get("auction_date"))
-
-            if not all([issue, maturity, auction]):
+            cusip = row.get("cusip")
+            if not issue or not maturity or not auction or not cusip:
                 continue
-
-            coupon = row.get("int_rate")
-            if coupon is None or coupon == "null" or coupon == "":
-                continue
-
             try:
-                coupon_float = float(coupon)
-            except (ValueError, TypeError):
+                coupon = float(row["int_rate"])
+            except (KeyError, ValueError, TypeError):
                 continue
-
-            note = TreasuryNote(
-                cusip=row.get("cusip", ""),
-                coupon_rate=coupon_float,
-                issue_date=issue,  # type: ignore
-                maturity_date=maturity,  # type: ignore
-                auction_date=auction,  # type: ignore
-                security_term=row.get("original_security_term")
-                or row.get("security_term")
-                or "",
+            notes.append(
+                TreasuryNote(
+                    cusip=cusip,
+                    coupon_rate=coupon,
+                    issue_date=issue,
+                    maturity_date=maturity,
+                    auction_date=auction,
+                    security_term=row.get("original_security_term")
+                    or row.get("security_term")
+                    or "",
+                )
             )
-            all_notes.append(note)
-
-        meta = result.get("meta", {})
-        total = meta.get("total-count", 0)
-
-        if len(all_notes) >= total:
-            break
         page += 1
+    return tuple(notes)
 
-    logger.info(f"Fetched {len(all_notes)} Treasury notes")
-    return all_notes
+
+@lru_cache(maxsize=1)
+def _cached_notes() -> tuple[TreasuryNote, ...]:
+    with requests.Session() as session:
+        return _download_notes(session)
+
+
+def fetch_all_notes(session: requests.Session | None = None) -> list[TreasuryNote]:
+    """Copy the complete cached result, or fetch fresh using a caller-owned session."""
+    return list(_cached_notes() if session is None else _download_notes(session))
+
+
+fetch_all_notes.cache_clear = _cached_notes.cache_clear  # type: ignore[attr-defined]
 
 
 def get_deliverable_basket(
@@ -171,43 +199,34 @@ def get_deliverable_basket(
     Returns:
         List of eligible TreasuryNote objects
     """
+    if futures_root not in _MONTH_RULES:
+        logger.error(f"Unknown futures root: {futures_root}")
+        return []
     if notes is None:
         notes = fetch_all_notes()
 
-    rules = ELIGIBILITY_RULES.get(futures_root)
-    if not rules:
-        logger.error(f"Unknown futures root: {futures_root}")
-        return []
-
-    min_remaining, max_remaining, max_original = rules
+    min_remaining, max_remaining, max_original = _MONTH_RULES[futures_root]
+    earliest = first_delivery_date + relativedelta(months=min_remaining)
+    latest = first_delivery_date + relativedelta(months=max_remaining)
+    original_issues: dict[str, TreasuryNote] = {}
+    for note in notes:
+        existing = original_issues.get(note.cusip)
+        if existing is None or note.issue_date < existing.issue_date:
+            original_issues[note.cusip] = note
 
     eligible = []
-    for note in notes:
-        # Must be issued before delivery
-        if note.issue_date >= first_delivery_date:
+    for note in original_issues.values():
+        if (
+            note.issue_date >= first_delivery_date
+            or not earliest <= note.maturity_date <= latest
+        ):
             continue
-
-        # Must not have matured
-        if note.maturity_date <= first_delivery_date:
+        original_limit = note.issue_date + relativedelta(months=max_original)
+        if note.maturity_date > original_limit:
             continue
-
-        # Check original maturity
-        if note.original_term_days > max_original:
+        if futures_root == "TN" and note.maturity_date != original_limit:
             continue
-
-        # Check remaining maturity at delivery
-        remaining = note.remaining_term_days(first_delivery_date)
-        if min_remaining <= remaining <= max_remaining:
-            eligible.append(note)
-
-    # Deduplicate by CUSIP (same note can appear in multiple auctions/reopenings)
-    seen_cusips: set[str] = set()
-    unique_eligible = []
-    for note in eligible:
-        if note.cusip not in seen_cusips:
-            seen_cusips.add(note.cusip)
-            unique_eligible.append(note)
-    eligible = unique_eligible
+        eligible.append(note)
 
     # Sort by maturity (longest first - typically higher duration)
     eligible.sort(key=lambda n: n.maturity_date, reverse=True)
