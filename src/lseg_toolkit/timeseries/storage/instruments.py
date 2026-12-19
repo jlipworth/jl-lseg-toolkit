@@ -13,8 +13,8 @@ from typing import Any
 import psycopg
 
 from lseg_toolkit.exceptions import StorageError
+from lseg_toolkit.timeseries._contracts import futures_root
 from lseg_toolkit.timeseries.enums import AssetClass, DataShape
-from lseg_toolkit.timeseries.models.instruments import futures_root
 
 from .types import (
     BondDetails,

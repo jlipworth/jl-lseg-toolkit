@@ -4,8 +4,7 @@ LSEG Toolkit - Financial data extraction and reporting tools using LSEG API.
 Core utilities for accessing LSEG/Refinitiv data and generating reports.
 """
 
-from lseg_toolkit.client import LsegClient, LsegEquityClient
-from lseg_toolkit.data import DataProcessor
+from lseg_toolkit.client import LsegEquityClient
 from lseg_toolkit.excel import ExcelExporter
 from lseg_toolkit.exceptions import (
     ConfigurationError,
@@ -18,8 +17,6 @@ from lseg_toolkit.exceptions import (
 __version__ = "0.1.0"
 __all__ = [
     "LsegEquityClient",
-    "LsegClient",  # Deprecated alias
-    "DataProcessor",
     "ExcelExporter",
     "LsegError",
     "SessionError",

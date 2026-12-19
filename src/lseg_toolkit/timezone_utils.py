@@ -6,9 +6,9 @@ This module provides conversion from GMT to user's desired timezone.
 """
 
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
-import pytz
 
 
 def convert_datetime_to_timezone(
@@ -32,11 +32,10 @@ def convert_datetime_to_timezone(
         >>> convert_datetime_to_timezone(dt, 'GMT', 'US/Eastern')
         # Returns 2025-10-30 16:00:00 EDT (4:00 PM Eastern)
     """
-    # Get timezone objects
-    source_tz = pytz.timezone(from_tz)
-    target_tz = pytz.timezone(to_tz)
+    source_tz = ZoneInfo(from_tz)
+    target_tz = ZoneInfo(to_tz)
 
-    aware = source_tz.localize(dt) if dt.tzinfo is None else dt
+    aware = dt.replace(tzinfo=source_tz) if dt.tzinfo is None else dt
     return aware.astimezone(target_tz)
 
 

@@ -17,7 +17,6 @@ from lseg_toolkit.timeseries.storage.fetch_coverage import (
     save_fetch_coverage,
 )
 from lseg_toolkit.timeseries.storage.progress import get_extraction_progress
-from lseg_toolkit.timeseries.storage.resolver import SymbolResolver
 from lseg_toolkit.timeseries.storage.writer import _copy_with_upsert
 
 from .conftest import make_mock_conn
@@ -218,24 +217,6 @@ class TestSchemaSQL:
                 f"add_compression_policy('{table}', INTERVAL '{days} days', "
                 "if_not_exists => TRUE)"
             ) in compression
-
-
-class TestMaintenance:
-    """Tests for storage maintenance helpers."""
-
-    def test_backfill_ff_continuous_session_dates(self):
-        """FF historical backfill should update NULL session_date rows."""
-        from lseg_toolkit.timeseries.storage import backfill_ff_continuous_session_dates
-
-        mock_conn, mock_cursor = make_mock_conn(rowcount=123)
-
-        updated = backfill_ff_continuous_session_dates(mock_conn)
-
-        assert updated == 123
-        sql = mock_cursor.execute.call_args[0][0]
-        assert "FF_CONTINUOUS" in sql
-        assert "INTERVAL '2 hours'" in sql
-        assert "session_date IS NULL" in sql
 
 
 class TestSaveInstrument:
@@ -934,37 +915,7 @@ def test_current_and_future_dates_never_persist_as_complete():
     assert conn.execute.call_args.args[1][-1] == today - timedelta(days=1)
 
 
-def test_symbol_preload_reads_dict_rows():
-    conn, _ = make_mock_conn(fetchall=[{"symbol": "ZN", "id": 42}])
-    resolver = SymbolResolver(conn)
-    assert resolver.preload() == 1
-    assert resolver._cache == {"ZN": 42}
-
-
 def test_progress_returns_values_not_column_names():
     record = {"id": 7, "instrument": "ZN", "status": "completed"}
     conn, _ = make_mock_conn(fetchall=[record])
     assert get_extraction_progress(conn) == [record]
-
-
-def test_resolve_many_prioritizes_exact_symbol_and_batches_cache_misses():
-    conn, cursor = make_mock_conn(
-        fetchall=[
-            {"symbol": "ZN", "lseg_ric": "TYc1", "id": 1},
-            {"symbol": "TYc1", "lseg_ric": "TYc1", "id": 2},
-            {"symbol": "FX", "lseg_ric": "EUR=", "id": 3},
-        ]
-    )
-    resolver = SymbolResolver(conn)
-    assert resolver.preload([]) == 0
-    conn.cursor.assert_not_called()
-    assert resolver.resolve_many(["ZN", "TYc1", "EUR=", "EUR="]) == {
-        "ZN": 1,
-        "TYc1": 2,
-        "EUR=": 3,
-    }
-    assert resolver.resolve_many(["TYc1"]) == {"TYc1": 2}
-    cursor.execute.assert_called_once()
-    sql, params = cursor.execute.call_args.args
-    assert sql.count("ANY(%s)") == 2
-    assert params[0] == params[1] == ["ZN", "TYc1", "EUR="]

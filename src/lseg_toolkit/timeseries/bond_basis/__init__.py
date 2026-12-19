@@ -23,7 +23,6 @@ from lseg_toolkit.timeseries.bond_basis.conversion_factor import (
     calculate_conversion_factor,
     load_cme_cf_table,
     lookup_cf_from_table,
-    lookup_conversion_factor,
 )
 from lseg_toolkit.timeseries.bond_basis.extractor import (
     BondBasisExtractor,
@@ -39,7 +38,6 @@ __all__ = [
     "calculate_conversion_factor",
     "load_cme_cf_table",
     "lookup_cf_from_table",
-    "lookup_conversion_factor",
     # Treasury API
     "TreasuryNote",
     "fetch_all_notes",

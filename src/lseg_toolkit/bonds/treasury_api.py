@@ -26,23 +26,6 @@ FISCAL_DATA_BASE_URL = (
     "/v1/accounting/od/auctions_query"
 )
 
-# Legacy exported day estimates (kept for compatibility): (min_remaining_days, max_remaining_days, max_original_days)
-# Based on CME contract specifications
-ELIGIBILITY_RULES: dict[str, tuple[int, int, int]] = {
-    # 2-Year: original ≤ 2y 3m, remaining 1y 9m - 2y
-    "TU": (int(1.75 * 365), int(2 * 365), int(2.25 * 365)),
-    "ZT": (int(1.75 * 365), int(2 * 365), int(2.25 * 365)),
-    # 5-Year: original ≤ 5y 3m, remaining 4y 2m - 5y 3m
-    "FV": (int(4.17 * 365), int(5.25 * 365), int(5.25 * 365)),
-    "ZF": (int(4.17 * 365), int(5.25 * 365), int(5.25 * 365)),
-    # 10-Year: original ≤ 10y, remaining 6y 6m - 10y
-    "TY": (int(6.5 * 365), int(10 * 365), int(10 * 365)),
-    "ZN": (int(6.5 * 365), int(10 * 365), int(10 * 365)),
-    # Ultra 10-Year: original = 10y, remaining 9y 5m - 10y
-    "TN": (int(9.42 * 365), int(10 * 365), int(10 * 365)),
-}
-
-
 # Calendar months (minimum remaining, maximum remaining, maximum original).
 _MONTH_RULES = {
     "TU": (21, 24, 27),

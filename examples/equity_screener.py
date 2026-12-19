@@ -18,7 +18,7 @@ Output:
 from datetime import datetime
 from pathlib import Path
 
-from lseg_toolkit import LsegClient
+from lseg_toolkit import LsegEquityClient
 from lseg_toolkit.equity_screener.config import EquityScreenerConfig
 from lseg_toolkit.equity_screener.pipeline import EquityScreenerPipeline
 from lseg_toolkit.excel import ExcelExporter
@@ -37,7 +37,7 @@ def main():
     print(f"Min market cap: ${config.min_market_cap:,}M")
 
     # Run the pipeline
-    with LsegClient() as client:
+    with LsegEquityClient() as client:
         pipeline = EquityScreenerPipeline(client, config)
         df = pipeline.run()
 
@@ -51,10 +51,10 @@ def main():
     # Show top 5 by market cap
     print("\nTop 5 by Market Cap:")
     top5 = df.nlargest(5, "Market Cap")
-    for _, row in top5.iterrows():
-        print(
-            f"  {row['Ticker']:6} {row['Company'][:30]:30} ${row['Market Cap']:,.0f}M"
-        )
+    for ticker, company, mcap in top5[["Ticker", "Company", "Market Cap"]].itertuples(
+        index=False, name=None
+    ):
+        print(f"  {ticker:6} {str(company)[:30]:30} ${mcap:,.0f}M")
 
     # Export to Excel
     output_dir = Path("exports")

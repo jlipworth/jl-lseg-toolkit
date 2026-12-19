@@ -5,8 +5,7 @@ Configuration for earnings report generation.
 from calendar import monthrange
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-
-import pytz
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..client.config import validate_market_caps
 from ..exceptions import ConfigurationError
@@ -64,8 +63,10 @@ class EarningsConfig:
     def __post_init__(self):
         """Calculate consensus snapshot date."""
         validate_market_caps(self.min_market_cap, self.max_market_cap)
-        if self.timezone not in pytz.all_timezones_set:
-            raise ConfigurationError(f"Invalid timezone: {self.timezone}")
+        try:
+            ZoneInfo(self.timezone)
+        except (KeyError, ValueError, ZoneInfoNotFoundError) as exc:
+            raise ConfigurationError(f"Invalid timezone: {self.timezone}") from exc
         start = (
             self.start_date.date()
             if isinstance(self.start_date, datetime)

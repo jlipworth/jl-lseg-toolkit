@@ -23,7 +23,7 @@ Runnable examples for the **core LSEG client / earnings / screener** surface.
 |--------|-------------|--------|
 | `earnings_report.py` | Generate an earnings report for an index | Excel file in `exports/` |
 | `equity_screener.py` | Screen stocks by valuation metrics | Excel file in `exports/` |
-| `custom_queries.py` | Direct `LsegClient` usage for ad-hoc analysis | Console output |
+| `custom_queries.py` | Direct `LsegEquityClient` usage for ad-hoc analysis | Console output |
 
 ## Running examples
 
