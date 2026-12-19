@@ -32,7 +32,7 @@ from lseg_toolkit.timeseries.prediction_markets.storage import (
 )
 from lseg_toolkit.timeseries.storage import get_connection
 
-from .._normalize import fomc_meeting_ids, parse_utc_timestamp
+from .._normalize import fomc_meeting_ids, parse_timestamp, parse_utc_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -85,13 +85,13 @@ def parse_market(
         title=raw.get("title", ""),
         subtitle=raw.get("subtitle"),
         strike_value=strike_value,
-        open_time=parse_utc_timestamp(raw.get("open_time")),
-        close_time=parse_utc_timestamp(raw.get("close_time")),
+        open_time=parse_timestamp(raw.get("open_time")),
+        close_time=parse_timestamp(raw.get("close_time")),
         **({"status": status} if status else {}),
         result=raw.get("result") or None,
         settlement_value=_get_price(raw, "settlement_value"),
         last_price=float(last_price) if last_price is not None else None,
-        last_trade_time=parse_utc_timestamp(raw.get("last_trade_time")),
+        last_trade_time=parse_timestamp(raw.get("last_trade_time")),
         volume=int(float(volume)) if volume is not None else None,
         open_interest=int(float(open_interest)) if open_interest is not None else None,
     )

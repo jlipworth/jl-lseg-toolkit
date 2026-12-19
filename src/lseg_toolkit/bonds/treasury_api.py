@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import lru_cache
+from typing import Any
 
 import httpx
 from dateutil.relativedelta import relativedelta  # type: ignore[import-untyped]
@@ -78,11 +80,22 @@ def _parse_date(date_str: str | None) -> date | None:
             return None
 
 
-def _download_notes(session: httpx.Client) -> tuple[TreasuryNote, ...]:
+def _http_error_types() -> tuple[type[Exception], ...]:
+    """Transport exceptions from httpx plus legacy requests.Session if loaded."""
+    errors: list[type[Exception]] = [httpx.HTTPError, ValueError]
+    requests_mod = sys.modules.get("requests")
+    request_exc = getattr(requests_mod, "RequestException", None)
+    if isinstance(request_exc, type) and issubclass(request_exc, Exception):
+        errors.append(request_exc)
+    return tuple(errors)
+
+
+def _download_notes(session: Any) -> tuple[TreasuryNote, ...]:
     notes = []
     page = 1
     seen: set[str] = set()
     total = None
+    http_errors = _http_error_types()
     while total is None or len(seen) < total:
         params: dict[str, str | int] = {
             "filter": "security_type:eq:Note",
@@ -95,7 +108,7 @@ def _download_notes(session: httpx.Client) -> tuple[TreasuryNote, ...]:
             response = session.get(FISCAL_DATA_BASE_URL, params=params, timeout=60)
             response.raise_for_status()
             payload = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
+        except http_errors as exc:
             raise DataRetrievalError(f"Treasury page {page} failed: {exc}") from exc
 
         if not isinstance(payload, dict) or not isinstance(payload.get("meta"), dict):
@@ -159,7 +172,7 @@ def _cached_notes() -> tuple[TreasuryNote, ...]:
         return _download_notes(session)
 
 
-def fetch_all_notes(session: httpx.Client | None = None) -> list[TreasuryNote]:
+def fetch_all_notes(session: Any = None) -> list[TreasuryNote]:
     """Copy the complete cached result, or fetch fresh using a caller-owned session."""
     return list(_cached_notes() if session is None else _download_notes(session))
 

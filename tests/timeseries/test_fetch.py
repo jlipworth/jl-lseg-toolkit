@@ -707,3 +707,51 @@ def test_fx_batch_sdk_type_error_keeps_valid_instrument():
     assert all(
         call.kwargs["fields"] is None for call in client.get_history.call_args_list
     )
+
+
+def test_extended_standard_mappings_keep_shape_postprocessing():
+    from lseg_toolkit.timeseries.fetch import (
+        BOND_COLUMN_MAPPING,
+        COLUMN_MAPPING,
+        fetch_timeseries,
+    )
+
+    day = date(2025, 1, 2)
+
+    # Extended BOND_COLUMN_MAPPING still derives yield from bid/ask and keeps custom alias
+    bond_client = MagicMock()
+    bond_client.get_history.return_value = pd.DataFrame(
+        {"B_YLD_1": [4.0], "A_YLD_1": [6.0], "OTHER": [99.0]},
+        index=pd.to_datetime(["2025-01-02"]),
+    )
+    bond_df = fetch_timeseries(
+        ["US10YT=RRPS"],
+        day,
+        day,
+        client=bond_client,
+        column_mapping={**BOND_COLUMN_MAPPING, "OTHER": "other"},
+    )
+    assert bond_df["yield"].iat[0] == pytest.approx(5.0)
+    assert bond_df["other"].iat[0] == pytest.approx(99.0)
+
+    # Extended COLUMN_MAPPING still drops sparse intraday volume-only bars and keeps custom alias
+    ohlcv_client = MagicMock()
+    ohlcv_client.get_history.return_value = pd.DataFrame(
+        {
+            "TRDPRC_1": [None, 100.0],
+            "ACVOL_UNS": [50.0, 10.0],
+            "OTHER": [1.0, 2.0],
+        },
+        index=pd.to_datetime(["2025-01-02 10:00:00", "2025-01-02 11:00:00"]),
+    )
+    ohlcv_df = fetch_timeseries(
+        ["ESc1"],
+        day,
+        day,
+        granularity=Granularity.HOURLY,
+        client=ohlcv_client,
+        column_mapping={**COLUMN_MAPPING, "OTHER": "other"},
+    )
+    assert len(ohlcv_df) == 1
+    assert ohlcv_df["close"].iat[0] == pytest.approx(100.0)
+    assert ohlcv_df["other"].iat[0] == pytest.approx(2.0)

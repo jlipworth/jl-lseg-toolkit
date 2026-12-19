@@ -464,3 +464,57 @@ def test_traded_finalization_without_trade_time_or_candles_defers_settlement():
     client.get_candlesticks.assert_called_once()
     save.assert_not_called()
     writer.assert_not_called()
+
+
+def test_parse_market_compact_iso_date_and_tz_offset_fomc_linkage():
+    from datetime import date
+
+    from lseg_toolkit.timeseries.prediction_markets.kalshi import extractor
+
+    market = parse_market(
+        {
+            "ticker": "KXFEDDECISION-25JAN",
+            "open_time": "20250129",
+            "close_time": "2025-01-29T23:00:00-05:00",
+            "status": "open",
+        },
+        platform_id=1,
+        series_id=10,
+    )
+    assert market.open_time is not None
+    assert market.open_time.date() == date(2025, 1, 29)
+    assert market.close_time is not None
+    assert market.close_time.date() == date(2025, 1, 29)
+
+    conn, cursor = make_mock_conn(fetchone={"id": 10})
+    cursor.fetchall.side_effect = [[], []]
+    captured = []
+
+    def capture_upsert(_conn, markets):
+        captured.extend(markets)
+        return {m.market_ticker: 1 for m in markets}
+
+    with (
+        patch.object(extractor, "SERIES_TICKERS", ["KXFEDDECISION"]),
+        patch.object(extractor, "sync_fomc_meetings"),
+        patch.object(
+            extractor,
+            "get_fomc_meetings",
+            return_value=[{"meeting_date": date(2025, 1, 29), "id": 77}],
+        ),
+        patch.object(extractor, "KalshiClient") as cls,
+        patch.object(extractor, "upsert_markets", side_effect=capture_upsert),
+    ):
+        client = cls.return_value
+        client.list_markets.return_value = [
+            {
+                "ticker": "KXFEDDECISION-25JAN",
+                "close_time": "2025-01-29T23:00:00-05:00",
+                "status": "open",
+            }
+        ]
+        client.get_candlesticks.return_value = []
+        daily_refresh(conn)
+
+    assert len(captured) == 1
+    assert captured[0].fomc_meeting_id == 77

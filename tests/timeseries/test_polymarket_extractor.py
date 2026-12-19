@@ -744,3 +744,29 @@ class TestBackfillWithCandlesticks:
         assert summary["platform_id"] == 2
         assert summary["markets"]["markets"] == 12
         assert summary["candlesticks"]["candlesticks"] == 42
+
+
+def test_discover_fed_event_summaries_preserves_local_date_for_fomc_link():
+    from datetime import date
+
+    from lseg_toolkit.timeseries.prediction_markets.polymarket import extractor
+
+    event = {
+        "slug": "fed-decision-in-january",
+        "title": "Fed decision in January?",
+        "endDate": "2025-01-29T23:00:00-05:00",
+        "markets": [],
+    }
+    with (
+        patch.object(extractor, "discover_fed_events", return_value=[event]),
+        patch.object(
+            extractor,
+            "get_fomc_meetings",
+            return_value=[{"meeting_date": date(2025, 1, 29), "id": 77}],
+        ),
+    ):
+        summaries = extractor.discover_fed_event_summaries(conn=MagicMock())
+
+    assert len(summaries) == 1
+    assert summaries[0]["close_date"] == date(2025, 1, 29)
+    assert summaries[0]["suggested_fomc_meeting_id"] == 77

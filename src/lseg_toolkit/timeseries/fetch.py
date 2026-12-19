@@ -520,7 +520,11 @@ def fetch_timeseries(
     def normalize(frame: pd.DataFrame, context: str) -> pd.DataFrame:
         frame = _clamp_frame(frame, start_date, end_date)
         frame = FieldMapper.normalize_frame(frame, shape, keep_extra=True)
-        if shape == DataShape.OHLCV:
+        is_ohlcv = shape == DataShape.OHLCV or (
+            isinstance(shape, dict)
+            and {"open", "high", "low", "close"}.issubset(shape.values())
+        )
+        if is_ohlcv:
             return _drop_sparse_intraday_ohlcv_rows(
                 frame, granularity=granularity, context=context
             )

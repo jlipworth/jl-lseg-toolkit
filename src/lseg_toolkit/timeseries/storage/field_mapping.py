@@ -173,8 +173,11 @@ class FieldMapper:
         mappings: dict[str, list[str]] = {}
         if isinstance(data_shape, dict):
             spec = None
+            remapped = {source.upper() for source in data_shape}
             for source, target in data_shape.items():
-                mappings.setdefault(target, [target]).append(source)
+                if target not in mappings:
+                    mappings[target] = [] if target.upper() in remapped else [target]
+                mappings[target].append(source)
         else:
             spec = SHAPES[data_shape]
             mappings = {field: [field] for field in spec.fields}
@@ -213,35 +216,45 @@ class FieldMapper:
             for i, name in enumerate(data.columns):
                 if str(name).upper() not in matched:
                     fallback(name, data.iloc[:, i])
-        if spec is None:
+
+        derived_spec = spec
+        if derived_spec is None and {"yield", "open_price"}.issubset(mappings):
+            derived_spec = SHAPES[DataShape.BOND]
+        if derived_spec is None:
             return pd.DataFrame(fields, index=data.index)
 
-        for target, bid, ask in spec.midpoints:
-            if target in fields and not fields[target].isna().any():
-                continue
+        for target, bid, ask in derived_spec.midpoints:
+            if target in fields:
+                fields[target] = pd.to_numeric(fields[target], errors="coerce")
+                if not fields[target].isna().any():
+                    continue
             if bid in fields and ask in fields:
                 fallback(
                     target,
-                    (pd.to_numeric(fields[bid]) + pd.to_numeric(fields[ask])) / 2,
+                    (
+                        pd.to_numeric(fields[bid], errors="coerce")
+                        + pd.to_numeric(fields[ask], errors="coerce")
+                    )
+                    / 2,
                 )
             if target == "yield":
                 for i in positions.get("SEC_YLD_1", []):
-                    fallback(target, data.iloc[:, i])
+                    fallback(target, pd.to_numeric(data.iloc[:, i], errors="coerce"))
             if target != "mid" and bid in fields:
-                fallback(target, fields[bid])
+                fallback(target, pd.to_numeric(fields[bid], errors="coerce"))
 
         if (
-            data_shape == DataShape.BOND
+            derived_spec is SHAPES[DataShape.BOND]
             and "price" in fields
             and "accrued_interest" in fields
         ):
             fallback(
                 "dirty_price",
-                pd.to_numeric(fields["price"])
-                + pd.to_numeric(fields["accrued_interest"]),
+                pd.to_numeric(fields["price"], errors="coerce")
+                + pd.to_numeric(fields["accrued_interest"], errors="coerce"),
             )
 
-        if keep_extra:
+        if keep_extra or spec is None:
             return pd.DataFrame(fields, index=data.index)
         return pd.DataFrame(
             {k: fields[k] for k in spec.fields if k in fields}, index=data.index

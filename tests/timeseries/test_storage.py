@@ -103,12 +103,85 @@ class TestSchemaSQL:
             assert "meeting_date DATE NOT NULL UNIQUE" in definition
 
     def test_hypertable_and_compression_layouts(self):
+        import re
+
         from lseg_toolkit.timeseries.storage.pg_schema import (
             COMPRESSION_SQL,
             HYPERTABLE_SQL,
             SCHEMA_SQL,
         )
 
+        expected_tables = {
+            "instruments",
+            "instrument_futures",
+            "instrument_fx",
+            "instrument_rate",
+            "instrument_bond",
+            "instrument_fixing",
+            "instrument_equity",
+            "instrument_etf",
+            "instrument_index",
+            "instrument_commodity",
+            "instrument_cds",
+            "instrument_option",
+            "timeseries_ohlcv",
+            "timeseries_quote",
+            "timeseries_rate",
+            "timeseries_bond",
+            "timeseries_fixing",
+            "roll_events",
+            "fetch_coverage",
+            "extraction_log",
+            "extraction_progress",
+            "futures_contracts",
+            "deliverable_bonds",
+            "conversion_factors",
+            "timeseries_basis",
+            "scheduler_jobs",
+            "scheduler_state",
+            "scheduler_runs",
+            "fomc_meetings",
+            "ecb_meetings",
+            "boe_meetings",
+            "boc_meetings",
+        }
+        expected_indexes = {
+            "idx_instruments_asset_class",
+            "idx_instruments_data_shape",
+            "idx_roll_events_continuous",
+            "idx_progress",
+            "idx_futures_contracts_root",
+            "idx_futures_contracts_expiry",
+            "idx_deliverable_bonds_contract",
+            "idx_deliverable_bonds_cusip",
+            "idx_deliverable_bonds_ctd",
+            "idx_conversion_factors_contract",
+            "idx_basis_contract_ts",
+            "idx_basis_cusip",
+            "idx_scheduler_jobs_group",
+            "idx_scheduler_jobs_enabled",
+            "idx_scheduler_state_job",
+            "idx_scheduler_state_failures",
+            "idx_scheduler_state_last_success",
+            "idx_scheduler_runs_job",
+            "idx_scheduler_runs_status",
+            "idx_fomc_meetings_date",
+            "idx_fomc_meetings_decision",
+            "idx_ecb_meetings_date",
+            "idx_ecb_meetings_decision",
+            "idx_boe_meetings_date",
+            "idx_boe_meetings_decision",
+            "idx_boc_meetings_date",
+            "idx_boc_meetings_decision",
+        }
+        assert (
+            set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA_SQL))
+            == expected_tables
+        )
+        assert (
+            set(re.findall(r"CREATE INDEX IF NOT EXISTS (\w+)", SCHEMA_SQL))
+            == expected_indexes
+        )
         assert (
             "idx_basis_contract_ts ON timeseries_basis(futures_contract_id, ts DESC)"
             in SCHEMA_SQL

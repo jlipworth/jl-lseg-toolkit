@@ -151,3 +151,12 @@ def test_overlapping_pages_fail_without_caching_and_reopenings_are_distinct():
             date(2020, 5, 15),
         ]
         assert session.get.call_count == 4
+
+
+def test_legacy_requests_session_timeout_raises_data_retrieval_error():
+    requests = pytest.importorskip("requests")
+    session = requests.Session()
+    session.get = MagicMock(side_effect=requests.Timeout("timeout"))
+
+    with pytest.raises(DataRetrievalError, match="Treasury page 1 failed: timeout"):
+        fetch_all_notes(session=session)

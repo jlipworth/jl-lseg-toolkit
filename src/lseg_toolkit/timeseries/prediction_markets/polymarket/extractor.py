@@ -19,7 +19,7 @@ from psycopg.rows import dict_row
 from lseg_toolkit.timeseries.fomc.storage import get_fomc_meetings
 
 from .._http import Pagination
-from .._normalize import fomc_meeting_ids, parse_utc_timestamp
+from .._normalize import fomc_meeting_ids, parse_timestamp
 from ..models import Market, Series
 from ..schema import seed_polymarket_platform
 from ..storage import (
@@ -247,7 +247,7 @@ def discover_fed_event_summaries(
     summaries: list[dict[str, Any]] = []
     for event in events:
         resolution = resolve_market_family(event)
-        close_time = parse_utc_timestamp(event.get("endDate"))
+        close_time = parse_timestamp(event.get("endDate"))
         summaries.append(
             {
                 "event_slug": event.get("slug"),
@@ -349,10 +349,10 @@ def _market_fields(raw: dict, status: str) -> dict[str, Any]:
         "event_slug": event.get("slug") or raw.get("eventSlug"),
         "question_slug": slug,
         "title": raw.get("question") or raw.get("title") or slug or condition,
-        "open_time": parse_utc_timestamp(
+        "open_time": parse_timestamp(
             event.get("startDate") or raw.get("startDate") or raw.get("startDateIso")
         ),
-        "close_time": parse_utc_timestamp(
+        "close_time": parse_timestamp(
             event.get("endDate") or raw.get("endDate") or raw.get("endDateIso")
         ),
         "volume": volume if volume is not None else _coerce_int(raw.get("volume")),
