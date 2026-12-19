@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from lseg_toolkit.timeseries._contracts import futures_root
 from lseg_toolkit.timeseries._registry import get_registry
 from lseg_toolkit.timeseries.calendars import sessions_in_range
 from lseg_toolkit.timeseries.client import get_client
@@ -46,7 +47,6 @@ from lseg_toolkit.timeseries.fetch import (
     resolve_ric,
 )
 from lseg_toolkit.timeseries.models import RollEvent
-from lseg_toolkit.timeseries.models.instruments import futures_root
 from lseg_toolkit.timeseries.rolling import build_continuous
 from lseg_toolkit.timeseries.storage import (
     get_connection,

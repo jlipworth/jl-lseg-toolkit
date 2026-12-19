@@ -17,7 +17,7 @@ Output:
 from datetime import datetime
 from pathlib import Path
 
-from lseg_toolkit import LsegClient
+from lseg_toolkit import LsegEquityClient
 from lseg_toolkit.earnings.config import EarningsConfig
 from lseg_toolkit.earnings.pipeline import EarningsReportPipeline
 from lseg_toolkit.excel import ExcelExporter
@@ -37,7 +37,7 @@ def main():
     print(f"Min market cap: ${config.min_market_cap:,}M")
 
     # Run the pipeline
-    with LsegClient() as client:
+    with LsegEquityClient() as client:
         pipeline = EarningsReportPipeline(client, config)
         df = pipeline.run()
 

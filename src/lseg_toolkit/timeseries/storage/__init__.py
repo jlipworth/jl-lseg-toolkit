@@ -39,7 +39,6 @@ from .instruments import (
     get_instruments,
     save_instrument,
 )
-from .maintenance import backfill_ff_continuous_session_dates
 from .pg_schema import SCHEMA_SQL
 from .progress import (
     get_extraction_progress,
@@ -47,7 +46,6 @@ from .progress import (
 )
 from .queries import Queries
 from .reader import get_data_range, load_timeseries, load_timestamps
-from .resolver import SymbolResolver
 from .roll_events import get_roll_events, save_roll_event, save_roll_events
 from .types import (
     BondDetails,
@@ -67,7 +65,6 @@ __all__ = [
     "init_db",
     # Schema
     "SCHEMA_SQL",
-    "backfill_ff_continuous_session_dates",
     # Instruments
     "ASSET_CLASS_TO_DATA_SHAPE",
     "DETAIL_TABLES",
@@ -89,8 +86,6 @@ __all__ = [
     "FieldMapping",
     # Queries
     "Queries",
-    # Resolver
-    "SymbolResolver",
     # Roll Events
     "save_roll_event",
     "save_roll_events",

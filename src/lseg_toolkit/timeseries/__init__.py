@@ -43,17 +43,7 @@ from lseg_toolkit.timeseries.enums import (
     Granularity,
     RollMethod,
 )
-from lseg_toolkit.timeseries.models import (
-    FRA,
-    OHLCV,
-    FuturesContract,
-    FXSpot,
-    GovernmentYield,
-    Instrument,
-    OISRate,
-    RollEvent,
-    TimeSeries,
-)
+from lseg_toolkit.timeseries.models import RollEvent
 
 __all__ = [
     # Storage backend
@@ -83,13 +73,5 @@ __all__ = [
     "Granularity",
     "RollMethod",
     # Models
-    "FRA",
-    "FuturesContract",
-    "FXSpot",
-    "GovernmentYield",
-    "Instrument",
-    "OHLCV",
-    "OISRate",
     "RollEvent",
-    "TimeSeries",
 ]

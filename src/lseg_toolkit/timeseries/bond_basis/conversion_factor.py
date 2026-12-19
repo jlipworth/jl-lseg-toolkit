@@ -155,9 +155,6 @@ def lookup_cf_from_table(
     return None
 
 
-lookup_conversion_factor = lookup_cf_from_table
-
-
 def months_to_maturity(maturity_date: date, first_delivery_date: date) -> int:
     """
     Calculate months from first delivery to maturity.

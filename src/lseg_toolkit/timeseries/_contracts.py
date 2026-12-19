@@ -9,6 +9,14 @@ CONTINUOUS_RIC_PATTERN = re.compile(r"^[A-Za-z0-9]+c[1-9]\d*$")
 DELIVERY_PATTERN = re.compile(
     rf"(.+?)([{FUTURES_MONTH_CODES}])(\d{{1,2}}|\d{{4}})(?:\^(\d))?"
 )
+_CONTRACT_SUFFIX = re.compile(
+    rf"(?<=.)(?:c[1-9]\d?|[{FUTURES_MONTH_CODES}]\d{{1,2}})(?:\^\d+)?$"
+)
+
+
+def futures_root(symbol: str) -> str:
+    """Strip one delivery or continuous suffix without consuming root characters."""
+    return _CONTRACT_SUFFIX.sub("", symbol)
 
 
 def delivery_month(

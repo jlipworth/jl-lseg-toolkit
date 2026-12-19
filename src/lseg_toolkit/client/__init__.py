@@ -125,13 +125,9 @@ class LsegEquityClient(SessionManager):
         )
 
 
-# Backwards compatibility alias
-LsegClient = LsegEquityClient
-
 # Re-export for convenience
 __all__ = [
     "LsegEquityClient",
-    "LsegClient",  # Deprecated alias
     "SessionManager",
     "get_available_indices",
     "get_index_constituents",

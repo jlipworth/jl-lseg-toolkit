@@ -3,7 +3,7 @@
 Advanced: Direct client usage for custom data queries.
 
 This example demonstrates:
-- Direct LsegClient usage (without pipelines)
+- Direct LsegEquityClient usage (without pipelines)
 - Custom field selection
 - Combining multiple data sources
 - Historical snapshots
@@ -12,11 +12,11 @@ Usage:
     python examples/custom_queries.py
 """
 
-from lseg_toolkit import LsegClient
+from lseg_toolkit import LsegEquityClient
 
 
 def main():
-    with LsegClient() as client:
+    with LsegEquityClient() as client:
         # Example 1: Get index constituents with market cap filter
         print("=" * 60)
         print("Example 1: Index Constituents")

@@ -2,24 +2,18 @@
 
 from datetime import date, datetime, timedelta
 
-import pandas as pd
 import pytest
 
 from lseg_toolkit.timeseries import (
-    OHLCV,
     AssetClass,
     ContinuousType,
-    FuturesContract,
     FuturesMonth,
-    FXSpot,
     Granularity,
-    Instrument,
-    OISRate,
     RollEvent,
     RollMethod,
-    TimeSeries,
     TimeSeriesConfig,
 )
+from lseg_toolkit.timeseries._contracts import futures_root
 
 
 class TestTimeSeriesConfig:
@@ -128,152 +122,8 @@ def test_enum_serialization(member, value):
     assert member.value == value
 
 
-class TestInstrumentModels:
-    """Tests for instrument dataclasses."""
-
-    def test_instrument_base(self):
-        """Test base Instrument class."""
-        inst = Instrument(
-            symbol="ZN",
-            lseg_ric="TYc1",
-            name="10-Year T-Note",
-            asset_class=AssetClass.BOND_FUTURES,
-        )
-        assert inst.symbol == "ZN"
-        assert inst.lseg_ric == "TYc1"
-        assert inst.asset_class == AssetClass.BOND_FUTURES
-
-    def test_instrument_validation(self):
-        """Test instrument validation."""
-        with pytest.raises(ValueError, match="symbol cannot be empty"):
-            Instrument(
-                symbol="",
-                lseg_ric="TYc1",
-                name="Test",
-                asset_class=AssetClass.BOND_FUTURES,
-            )
-
-    def test_futures_contract(self):
-        """Test FuturesContract class."""
-        contract = FuturesContract(
-            symbol="TYH25",
-            lseg_ric="TYH5",
-            name="10-Year T-Note Mar 2025",
-            asset_class=AssetClass.BOND_FUTURES,
-            underlying="TY",
-            expiry_month="H",
-            expiry_year=25,
-        )
-        assert contract.underlying == "TY"
-        assert contract.expiry_month == "H"
-        assert contract.is_continuous is False
-
-    def test_futures_contract_continuous(self):
-        """Test continuous futures contract."""
-        contract = FuturesContract(
-            symbol="ZN",
-            lseg_ric="TYc1",
-            name="10-Year Continuous",
-            asset_class=AssetClass.BOND_FUTURES,
-            continuous_type=ContinuousType.RATIO_ADJUSTED,
-        )
-        assert contract.is_continuous is True
-
-    def test_fx_spot(self):
-        """Test FXSpot class."""
-        fx = FXSpot(
-            symbol="EURUSD",
-            lseg_ric="EUR=",
-            name="EUR/USD",
-            asset_class=AssetClass.FX_SPOT,
-        )
-        assert fx.base_currency == "EUR"
-        assert fx.quote_currency == "USD"
-        assert fx.pip_size == 0.0001
-
-    def test_fx_spot_jpy(self):
-        """Test FXSpot JPY pip size."""
-        fx = FXSpot(
-            symbol="USDJPY",
-            lseg_ric="JPY=",
-            name="USD/JPY",
-            asset_class=AssetClass.FX_SPOT,
-            quote_currency="JPY",
-        )
-        assert fx.pip_size == 0.01
-
-    def test_ois_rate(self):
-        """Test OISRate class."""
-        ois = OISRate(
-            symbol="USD1MOIS",
-            lseg_ric="USD1MOIS=",
-            name="USD 1M OIS",
-            asset_class=AssetClass.OIS,
-            currency="USD",
-            tenor="1M",
-        )
-        assert ois.currency == "USD"
-        assert ois.tenor == "1M"
-        assert ois.reference_rate == "SOFR"
-
-
-class TestTimeSeriesModels:
-    """Tests for time series dataclasses."""
-
-    def test_ohlcv_basic(self):
-        """Test OHLCV dataclass."""
-        bar = OHLCV(
-            timestamp=datetime(2024, 1, 15, 10, 0, 0),
-            open=110.0,
-            high=110.5,
-            low=109.5,
-            close=110.25,
-            volume=100000,
-        )
-        assert bar.open == 110.0
-        assert bar.close == 110.25
-        assert bar.date == date(2024, 1, 15)
-
-    def test_ohlcv_mid(self):
-        """Test OHLCV mid price calculation."""
-        bar = OHLCV(
-            timestamp=datetime(2024, 1, 15),
-            high=110.0,
-            low=109.0,
-            close=109.5,
-        )
-        assert bar.mid == 109.5
-
-    def test_timeseries_basic(self):
-        """Test TimeSeries dataclass."""
-        ts = TimeSeries(
-            symbol="ZN",
-            lseg_ric="TYc1",
-            granularity=Granularity.DAILY,
-            start_date=date(2024, 1, 1),
-            end_date=date(2024, 1, 31),
-        )
-        assert ts.symbol == "ZN"
-        assert ts.is_empty is True
-        assert len(ts) == 0
-
-    def test_timeseries_with_data(self):
-        """Test TimeSeries with DataFrame."""
-        dates = pd.date_range("2024-01-01", periods=5, freq="D")
-        df = pd.DataFrame({"close": [100, 101, 102, 103, 104]}, index=dates)
-
-        ts = TimeSeries(
-            symbol="ZN",
-            lseg_ric="TYc1",
-            granularity=Granularity.DAILY,
-            start_date=date(2024, 1, 1),
-            end_date=date(2024, 1, 5),
-            data=df,
-        )
-        assert ts.is_empty is False
-        assert len(ts) == 5
-        assert ts.first_date == date(2024, 1, 1)
-        assert ts.last_date == date(2024, 1, 5)
+class TestRollEvent:
+    """Tests for RollEvent dataclass."""
 
     def test_roll_event(self):
         """Test RollEvent dataclass."""
@@ -321,10 +171,7 @@ class TestTimeSeriesModels:
     ],
 )
 def test_futures_root_suffixes(symbol, expected):
-    assert (
-        FuturesContract(symbol, symbol, symbol, AssetClass.BOND_FUTURES).underlying
-        == expected
-    )
+    assert futures_root(symbol) == expected
 
 
 @pytest.mark.parametrize("month", [-1, 0, 13])
