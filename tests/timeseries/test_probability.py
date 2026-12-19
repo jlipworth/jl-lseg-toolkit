@@ -1,8 +1,13 @@
 """Tests for probability distribution reconstruction from prediction markets."""
 
+import math
+
+import pytest
+
 from lseg_toolkit.timeseries.prediction_markets.analysis.probability import (
     compare_distributions,
     implied_rate,
+    kl_divergence,
     rate_distribution,
 )
 from lseg_toolkit.timeseries.prediction_markets.models import Market
@@ -173,3 +178,24 @@ class TestCompareDistributions:
     def test_empty_returns_none(self):
         assert compare_distributions({}, {"a": 1.0}) is None
         assert compare_distributions({"a": 1.0}, {}) is None
+
+
+def test_kl_unsupported_mass_is_infinite():
+    for p, q in [
+        ({"a": 1}, {"b": 1}),
+        ({"a": 0.3, "b": 0.7}, {"a": 0, "b": 1}),
+        ({"a": 0.3, "b": 0.7}, {"b": 1}),
+    ]:
+        assert kl_divergence(p, q) == math.inf
+        assert compare_distributions(p, q)["kl_divergence"] == math.inf
+
+
+def test_kl_alignment_and_nonnegativity():
+    assert kl_divergence({"x": 1, "z": 0}, {"y": 0.5, "x": 0.5}) == pytest.approx(
+        math.log(2)
+    )
+    assert (
+        kl_divergence({"a": 0.1, "b": 0.9}, {"a": 0.1 + 1e-15, "b": 0.9 - 1e-15}) >= 0
+    )
+    with pytest.raises(ValueError):
+        kl_divergence({"a": -1}, {"a": 1})

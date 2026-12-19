@@ -3,6 +3,8 @@
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from lseg_toolkit.timeseries.prediction_markets.polymarket.extractor import (
     FED_DISCOVERY_QUERIES,
     backfill,
@@ -76,6 +78,27 @@ class TestParseTokenMarkets:
         assert markets[0].volume == 17745617
         assert markets[0].status == "active"
 
+    def test_simplified_prices_and_winners_are_matched_by_token_id(self):
+        raw = sample_gamma_market() | {"outcomePrices": [0, None], "volumeNum": 0}
+        simplified = {
+            "closed": True,
+            "active": False,
+            "tokens": [
+                {"token_id": "token-no", "price": 1, "winner": True},
+                {"token_id": "token-yes", "price": 0.2, "winner": False},
+            ],
+        }
+        yes, no = parse_token_markets(raw, platform_id=2, simplified=simplified)
+        assert (yes.last_price, yes.result, yes.volume) == (0, "no", 0)
+        assert (no.last_price, no.result, no.volume) == (1, "yes", 0)
+
+    def test_partial_market_does_not_specify_active_status(self):
+        raw = sample_gamma_market()
+        del raw["active"]
+        for market in parse_token_markets(raw, platform_id=2):
+            assert market.status == "active"
+            assert "status" not in market.model_fields_set
+
     def test_parse_token_markets_parses_timestamps(self):
         markets = parse_token_markets(
             sample_gamma_market(), platform_id=2, series_id=10
@@ -105,7 +128,9 @@ def sample_fed_event() -> dict:
         "id": "75478",
         "slug": "fed-decision-in-april",
         "title": "Fed decision in April?",
-        "description": "The Federal Open Market Committee (FOMC) sets the federal funds rate.",
+        "description": (
+            "The Federal Open Market Committee (FOMC) sets the federal funds rate."
+        ),
         "startDate": "2025-11-13T00:40:50.267805Z",
         "endDate": "2026-04-29T00:00:00Z",
         "volume": 17745616.79,
@@ -244,7 +269,7 @@ class TestBackfill:
         "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.PolymarketClient"
     )
     @patch(
-        "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.upsert_market"
+        "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.upsert_markets"
     )
     @patch(
         "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.upsert_series"
@@ -256,12 +281,11 @@ class TestBackfill:
         self,
         mock_seed_platform,
         mock_upsert_series,
-        mock_upsert_market,
+        mock_upsert_markets,
         mock_client_cls,
     ):
         mock_seed_platform.return_value = 2
         mock_upsert_series.return_value = 10
-        mock_upsert_market.side_effect = [101, 102]
 
         mock_client = MagicMock()
         mock_client.list_markets.return_value = [sample_gamma_market()]
@@ -275,7 +299,8 @@ class TestBackfill:
         assert summary["series"] == 1
         assert summary["markets"] == 2
         mock_client.list_markets.assert_called_once_with(max_pages=1)
-        assert mock_upsert_market.call_count == 2
+        mock_upsert_markets.assert_called_once()
+        assert [m.series_id for m in mock_upsert_markets.call_args.args[1]] == [10, 10]
         mock_conn.commit.assert_called_once()
 
 
@@ -284,7 +309,7 @@ class TestDailyRefresh:
         "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.PolymarketClient"
     )
     @patch(
-        "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.upsert_market"
+        "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.upsert_markets"
     )
     @patch(
         "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.upsert_series"
@@ -300,12 +325,11 @@ class TestDailyRefresh:
         mock_last_trade_times,
         mock_seed_platform,
         mock_upsert_series,
-        mock_upsert_market,
+        mock_upsert_markets,
         mock_client_cls,
     ):
         mock_seed_platform.return_value = 2
         mock_upsert_series.return_value = 10
-        mock_upsert_market.side_effect = [101, 102]
 
         trade_ts = datetime(2026, 3, 21, 16, 11, 2, tzinfo=UTC)
         mock_last_trade_times.return_value = {
@@ -327,9 +351,9 @@ class TestDailyRefresh:
             active=True,
             max_pages=1,
         )
-        first_market = mock_upsert_market.call_args_list[0][0][1]
+        mock_upsert_markets.assert_called_once()
+        first_market, second_market = mock_upsert_markets.call_args.args[1]
         assert first_market.last_trade_time == trade_ts
-        second_market = mock_upsert_market.call_args_list[1][0][1]
         assert second_market.last_trade_time is None
         mock_conn.commit.assert_called_once()
 
@@ -339,7 +363,7 @@ class TestFedDiscoveryBackfill:
         "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.PolymarketClient"
     )
     @patch(
-        "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.upsert_market"
+        "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.upsert_markets"
     )
     @patch(
         "lseg_toolkit.timeseries.prediction_markets.polymarket.extractor.upsert_series"
@@ -351,12 +375,11 @@ class TestFedDiscoveryBackfill:
         self,
         mock_seed_platform,
         mock_upsert_series,
-        mock_upsert_market,
+        mock_upsert_markets,
         mock_client_cls,
     ):
         mock_seed_platform.return_value = 2
         mock_upsert_series.return_value = 10
-        mock_upsert_market.side_effect = [101, 102]
 
         mock_client = MagicMock()
         mock_client.search_public.return_value = {
@@ -383,6 +406,7 @@ class TestFedDiscoveryBackfill:
         assert summary["platform_id"] == 2
         assert summary["series"] == 1
         assert summary["markets"] == 2
+        mock_upsert_markets.assert_called_once()
         mock_conn.commit.assert_called_once()
 
 
@@ -399,13 +423,79 @@ class TestCleanupStaleActiveStatuses:
         mock_cursor = MagicMock()
         mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
         mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cursor.fetchone.return_value = {"count": 7}
+        mock_cursor.rowcount = 7
 
         summary = cleanup_stale_active_statuses(mock_conn)
 
         assert summary["updated_markets"] == 7
-        assert mock_cursor.execute.call_count == 2
-        sql = mock_cursor.execute.call_args_list[1][0][0]
+        mock_cursor.execute.assert_called_once()
+        sql = mock_cursor.execute.call_args.args[0]
         assert "UPDATE pm_markets" in sql
         assert "status = CASE" in sql
         mock_conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "tokens", [None, [], ["yes"], ["yes", None], ["yes", " "], ["yes", "yes"], [1, "1"]]
+)
+def test_missing_misaligned_or_duplicate_tokens_are_skipped(tokens):
+    assert (
+        parse_token_markets(
+            {**sample_gamma_market(), "clobTokenIds": tokens}, platform_id=1
+        )
+        == []
+    )
+
+
+def test_include_closed_omits_both_filters_and_fetches_before_writes():
+    from lseg_toolkit.timeseries.prediction_markets.polymarket import extractor
+
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = {"id": 1}
+    with patch.object(extractor, "PolymarketClient") as cls:
+        client = cls.return_value
+        client.list_markets.return_value = [
+            sample_gamma_market(),
+            {
+                **sample_gamma_market(),
+                "closed": True,
+                "conditionId": "other",
+                "clobTokenIds": ["t1", "t2"],
+            },
+        ]
+        client.list_simplified_markets.return_value = []
+
+        def check_transactions(**_kwargs):
+            conn.cursor.assert_not_called()
+            return []
+
+        client.get_trades.side_effect = check_transactions
+        result = daily_refresh(conn, include_closed=True)
+        client.list_markets.assert_called_once_with(max_pages=None)
+        cursor.executemany.assert_called_once()
+        assert len(list(cursor.executemany.call_args.args[1])) == 4
+        assert result["markets"] == 4
+        assert result["series"] == 1
+
+
+def test_search_and_tag_expansion_filter_events_and_nested_markets():
+    client = MagicMock()
+    event = sample_fed_event()
+    market = sample_gamma_market()
+    client.search_public.return_value = {
+        "events": [
+            {**event, "slug": "closed", "closed": True},
+            {**event, "slug": "inactive", "active": False},
+            {
+                **event,
+                "slug": "search",
+                "markets": [market, {**market, "conditionId": "old", "closed": True}],
+            },
+        ]
+    }
+    client.list_tags.return_value = [{"id": 1, "slug": "fed"}]
+    client.list_events.return_value = [{**event, "slug": "tag", "active": False}]
+    events = discover_fed_events(client, queries=["fed"], active=True, closed=False)
+    assert [e["slug"] for e in events] == ["search"]
+    assert events[0]["markets"] == [market]

@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+
+from .._http import (
+    HTTPTransport,
+    Pagination,
+    cursor_rows,
+    offset_pages,
+    validate_limits,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +32,7 @@ DEFAULT_HEADERS = {
 }
 
 
-class PolymarketClient:
+class PolymarketClient(HTTPTransport):
     """Client for Polymarket public read-only APIs."""
 
     def __init__(
@@ -31,16 +40,23 @@ class PolymarketClient:
         gamma_base_url: str = POLYMARKET_GAMMA_BASE_URL,
         data_base_url: str = POLYMARKET_DATA_BASE_URL,
         clob_base_url: str = POLYMARKET_CLOB_BASE_URL,
+        *,
+        http_client: httpx.Client | None = None,
+        sleep: Callable[[float], None] | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
+        super().__init__(
+            http_client=http_client,
+            sleep=sleep or time.sleep,
+            clock=clock or time.monotonic,
+            timeout=DEFAULT_TIMEOUT,
+            interval=THROTTLE_INTERVAL,
+            retries=MAX_RETRIES,
+            headers=DEFAULT_HEADERS,
+        )
         self.gamma_base_url = gamma_base_url.rstrip("/")
         self.data_base_url = data_base_url.rstrip("/")
         self.clob_base_url = clob_base_url.rstrip("/")
-        self._last_request_time: float = 0.0
-
-    def _throttle(self) -> None:
-        elapsed = time.monotonic() - self._last_request_time
-        if elapsed < THROTTLE_INTERVAL:
-            time.sleep(THROTTLE_INTERVAL - elapsed)
 
     def _request(
         self,
@@ -49,44 +65,30 @@ class PolymarketClient:
         path: str,
         params: dict[str, Any] | None = None,
     ) -> Any:
-        """Make a throttled GET request with retry on 429/5xx."""
-        url = f"{base_url}{path}"
+        return self._get_json(f"{base_url}{path}", params)
 
-        for attempt in range(MAX_RETRIES):
-            self._throttle()
-            self._last_request_time = time.monotonic()
-            resp = httpx.get(
-                url,
-                params=params,
-                headers=DEFAULT_HEADERS,
-                timeout=DEFAULT_TIMEOUT,
+    def _gamma_rows(
+        self, path: str, limit: int, max_pages: int | None, **filters: Any
+    ) -> list[dict]:
+        params = {
+            k: str(v).lower() if isinstance(v, bool) else v
+            for k, v in filters.items()
+            if v is not None
+        }
+
+        def fetch(offset: int) -> list[dict]:
+            data = self._request(
+                base_url=self.gamma_base_url,
+                path=path,
+                params={**params, "limit": limit, "offset": offset},
             )
-            if resp.status_code == 429 or resp.status_code >= 500:
-                wait = 2**attempt
-                logger.warning(
-                    "Polymarket %s %s (attempt %d/%d), retrying in %ds",
-                    resp.status_code,
-                    path,
-                    attempt + 1,
-                    MAX_RETRIES,
-                    wait,
-                )
-                time.sleep(wait)
-                continue
+            return data if isinstance(data, list) else data.get("data", [])
 
-            resp.raise_for_status()
-            return resp.json()
-
-        self._throttle()
-        self._last_request_time = time.monotonic()
-        resp = httpx.get(
-            url,
-            params=params,
-            headers=DEFAULT_HEADERS,
-            timeout=DEFAULT_TIMEOUT,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        return [
+            row
+            for page in offset_pages(fetch, limit, max_pages, Pagination())
+            for row in page
+        ]
 
     def list_markets(
         self,
@@ -106,48 +108,20 @@ class PolymarketClient:
         """
         Fetch Polymarket Gamma markets, handling offset pagination.
         """
-        all_markets: list[dict] = []
-        offset = 0
-        pages = 0
-
-        while True:
-            params: dict[str, Any] = {"limit": limit, "offset": offset}
-            if closed is not None:
-                params["closed"] = str(closed).lower()
-            if active is not None:
-                params["active"] = str(active).lower()
-            if archived is not None:
-                params["archived"] = str(archived).lower()
-            if slug:
-                params["slug"] = slug
-            if tag_id is not None:
-                params["tag_id"] = tag_id
-            if related_tags is not None:
-                params["related_tags"] = str(related_tags).lower()
-            if exclude_tag_id is not None:
-                params["exclude_tag_id"] = exclude_tag_id
-            if order:
-                params["order"] = order
-            if ascending is not None:
-                params["ascending"] = str(ascending).lower()
-
-            data = self._request(
-                base_url=self.gamma_base_url,
-                path="/markets",
-                params=params,
-            )
-            markets = data if isinstance(data, list) else data.get("data", [])
-            if not markets:
-                break
-
-            all_markets.extend(markets)
-            pages += 1
-            if len(markets) < limit or (max_pages is not None and pages >= max_pages):
-                break
-            offset += limit
-
-        logger.info("Fetched %d Polymarket markets", len(all_markets))
-        return all_markets
+        return self._gamma_rows(
+            "/markets",
+            limit,
+            max_pages,
+            closed=closed,
+            active=active,
+            archived=archived,
+            slug=slug,
+            tag_id=tag_id,
+            related_tags=related_tags,
+            exclude_tag_id=exclude_tag_id,
+            order=order,
+            ascending=ascending,
+        )
 
     def list_events(
         self,
@@ -165,48 +139,20 @@ class PolymarketClient:
         max_pages: int | None = None,
     ) -> list[dict]:
         """Fetch Polymarket Gamma events, handling offset pagination."""
-        all_events: list[dict] = []
-        offset = 0
-        pages = 0
-
-        while True:
-            params: dict[str, Any] = {"limit": limit, "offset": offset}
-            if closed is not None:
-                params["closed"] = str(closed).lower()
-            if active is not None:
-                params["active"] = str(active).lower()
-            if archived is not None:
-                params["archived"] = str(archived).lower()
-            if slug:
-                params["slug"] = slug
-            if tag_id is not None:
-                params["tag_id"] = tag_id
-            if related_tags is not None:
-                params["related_tags"] = str(related_tags).lower()
-            if exclude_tag_id is not None:
-                params["exclude_tag_id"] = exclude_tag_id
-            if order:
-                params["order"] = order
-            if ascending is not None:
-                params["ascending"] = str(ascending).lower()
-
-            data = self._request(
-                base_url=self.gamma_base_url,
-                path="/events",
-                params=params,
-            )
-            events = data if isinstance(data, list) else data.get("data", [])
-            if not events:
-                break
-
-            all_events.extend(events)
-            pages += 1
-            if len(events) < limit or (max_pages is not None and pages >= max_pages):
-                break
-            offset += limit
-
-        logger.info("Fetched %d Polymarket events", len(all_events))
-        return all_events
+        return self._gamma_rows(
+            "/events",
+            limit,
+            max_pages,
+            closed=closed,
+            active=active,
+            archived=archived,
+            slug=slug,
+            tag_id=tag_id,
+            related_tags=related_tags,
+            exclude_tag_id=exclude_tag_id,
+            order=order,
+            ascending=ascending,
+        )
 
     def list_tags(
         self,
@@ -215,28 +161,11 @@ class PolymarketClient:
         max_pages: int | None = None,
     ) -> list[dict]:
         """Fetch Polymarket Gamma tags, handling offset pagination."""
-        all_tags: list[dict] = []
-        offset = 0
-        pages = 0
-
-        while True:
-            data = self._request(
-                base_url=self.gamma_base_url,
-                path="/tags",
-                params={"limit": limit, "offset": offset},
-            )
-            tags = data if isinstance(data, list) else data.get("data", [])
-            if not tags:
-                break
-
-            all_tags.extend(tags)
-            pages += 1
-            if len(tags) < limit or (max_pages is not None and pages >= max_pages):
-                break
-            offset += limit
-
-        logger.info("Fetched %d Polymarket tags", len(all_tags))
-        return all_tags
+        return self._gamma_rows(
+            "/tags",
+            limit,
+            max_pages,
+        )
 
     def search_public(
         self,
@@ -247,6 +176,7 @@ class PolymarketClient:
         search_profiles: bool = False,
     ) -> dict:
         """Search public Polymarket entities such as events and tags."""
+        validate_limits(limit_per_type)
         data = self._request(
             base_url=self.gamma_base_url,
             path="/public-search",
@@ -266,33 +196,19 @@ class PolymarketClient:
         max_pages: int | None = None,
     ) -> list[dict]:
         """Fetch public CLOB simplified markets, handling cursor pagination."""
-        all_markets: list[dict] = []
-        cursor = next_cursor
-        pages = 0
 
-        while True:
+        def fetch(cursor: str | None) -> tuple[list[dict], str | None]:
             data = self._request(
                 base_url=self.clob_base_url,
                 path="/simplified-markets",
                 params={"next_cursor": cursor},
             )
-            markets = data.get("data", [])
-            if not markets:
-                break
+            continuation = data.get("next_cursor")
+            return data.get(
+                "data", []
+            ), None if continuation == "LTE=" else continuation
 
-            all_markets.extend(markets)
-            pages += 1
-            next_value = data.get("next_cursor")
-            if (
-                not next_value
-                or next_value == cursor
-                or (max_pages is not None and pages >= max_pages)
-            ):
-                break
-            cursor = next_value
-
-        logger.info("Fetched %d Polymarket simplified markets", len(all_markets))
-        return all_markets
+        return cursor_rows(fetch, cursor=next_cursor, max_pages=max_pages)
 
     def get_trades(
         self,
@@ -318,6 +234,7 @@ class PolymarketClient:
           documented public query contract.
         """
         del event_slug, outcome
+        validate_limits(limit)
 
         params: dict[str, Any] = {"limit": limit, "offset": offset}
         market_param = market or condition_id

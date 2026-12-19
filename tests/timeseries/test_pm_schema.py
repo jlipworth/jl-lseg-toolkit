@@ -2,6 +2,9 @@
 
 from unittest.mock import MagicMock
 
+import psycopg
+import pytest
+
 from lseg_toolkit.timeseries.prediction_markets.schema import (
     PM_COMPRESSION_SQL,
     PM_HYPERTABLE_SQL,
@@ -118,3 +121,24 @@ class TestSeedPolymarketPlatform:
         sql = mock_cursor.execute.call_args[0][0]
         assert "polymarket" in sql.lower()
         assert "ON CONFLICT" in sql
+
+
+@pytest.mark.parametrize("already", [True, False])
+def test_compression_error_exits_savepoint_before_handling(already):
+    conn = MagicMock()
+    error = psycopg.Error("already enabled" if already else "permission denied")
+    conn.cursor.return_value.__enter__.return_value.execute.side_effect = [
+        None,
+        None,
+        error,
+    ]
+    if already:
+        init_pm_schema(conn)
+        conn.commit.assert_called_once()
+    else:
+        with pytest.raises(psycopg.Error, match="permission"):
+            init_pm_schema(conn)
+        conn.commit.assert_not_called()
+    conn.transaction.assert_called_once()
+    assert conn.transaction.return_value.__exit__.call_args.args[1] is error
+    assert "ADD COLUMN IF NOT EXISTS settlement_value" in PM_SCHEMA_SQL

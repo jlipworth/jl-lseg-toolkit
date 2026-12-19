@@ -46,8 +46,11 @@ class Market(BaseModel):
     strike_value: float | None = None
     open_time: datetime | None = None
     close_time: datetime | None = None
+    # This default applies to new contracts only. On conflict, storage checks
+    # model_fields_set to distinguish a partial update from an explicit status.
     status: str = "active"
     result: str | None = None
+    settlement_value: float | None = None
     last_price: float | None = None
     last_trade_time: datetime | None = None
     volume: int | None = None

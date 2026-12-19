@@ -1,5 +1,7 @@
 """Storage operations for prediction market data."""
 
+from collections.abc import Sequence
+from itertools import batched
 from typing import Any
 
 import psycopg
@@ -40,81 +42,105 @@ def upsert_series(conn: psycopg.Connection[dict[str, Any]], series: Series) -> i
         return result["id"] if result else 0
 
 
-def upsert_market(conn: psycopg.Connection[dict[str, Any]], market: Market) -> int:
-    """
-    Insert or update a prediction market contract.
+MARKET_BATCH_SIZE = 1000
+MARKET_UPSERT_SQL = """
+INSERT INTO pm_markets (
+    platform_id, series_id, market_ticker, platform_market_id,
+    event_ticker, condition_id, token_id, outcome_label, event_slug, question_slug,
+    title, subtitle, strike_value,
+    open_time, close_time, status, result, settlement_value,
+    last_price, last_trade_time, volume, open_interest, fomc_meeting_id,
+    updated_at
+) VALUES (
+    %(platform_id)s, %(series_id)s, %(market_ticker)s, %(platform_market_id)s,
+    %(event_ticker)s, %(condition_id)s, %(token_id)s,
+    %(outcome_label)s, %(event_slug)s, %(question_slug)s,
+    %(title)s, %(subtitle)s, %(strike_value)s,
+    %(open_time)s, %(close_time)s, COALESCE(%(status)s, 'active'),
+    %(result)s, %(settlement_value)s,
+    %(last_price)s, %(last_trade_time)s, %(volume)s, %(open_interest)s,
+    %(fomc_meeting_id)s,
+    NOW()
+)
+ON CONFLICT (platform_id, market_ticker) DO UPDATE SET
+    series_id = COALESCE(EXCLUDED.series_id, pm_markets.series_id),
+    event_ticker = COALESCE(EXCLUDED.event_ticker, pm_markets.event_ticker),
+    condition_id = COALESCE(EXCLUDED.condition_id, pm_markets.condition_id),
+    token_id = COALESCE(EXCLUDED.token_id, pm_markets.token_id),
+    outcome_label = COALESCE(EXCLUDED.outcome_label, pm_markets.outcome_label),
+    event_slug = COALESCE(EXCLUDED.event_slug, pm_markets.event_slug),
+    question_slug = COALESCE(EXCLUDED.question_slug, pm_markets.question_slug),
+    title = COALESCE(EXCLUDED.title, pm_markets.title),
+    subtitle = COALESCE(EXCLUDED.subtitle, pm_markets.subtitle),
+    strike_value = COALESCE(EXCLUDED.strike_value, pm_markets.strike_value),
+    open_time = COALESCE(EXCLUDED.open_time, pm_markets.open_time),
+    close_time = COALESCE(EXCLUDED.close_time, pm_markets.close_time),
+    status = CASE
+        WHEN EXCLUDED.status = 'active' AND
+            pm_markets.status IN ('closed', 'settled')
+            AND EXCLUDED.last_trade_time < pm_markets.last_trade_time
+            THEN pm_markets.status
+        ELSE COALESCE(%(status)s, pm_markets.status)
+    END,
+    result = COALESCE(EXCLUDED.result, pm_markets.result),
+    settlement_value = COALESCE(EXCLUDED.settlement_value,
+                                pm_markets.settlement_value),
+    last_price = CASE
+        WHEN EXCLUDED.last_trade_time IS NOT NULL AND
+            (pm_markets.last_trade_time IS NULL OR
+             EXCLUDED.last_trade_time > pm_markets.last_trade_time)
+            THEN EXCLUDED.last_price
+        WHEN EXCLUDED.last_trade_time IS NOT DISTINCT FROM
+             pm_markets.last_trade_time
+            THEN COALESCE(EXCLUDED.last_price, pm_markets.last_price)
+        ELSE pm_markets.last_price
+    END,
+    last_trade_time = GREATEST(EXCLUDED.last_trade_time, pm_markets.last_trade_time),
+    volume = COALESCE(EXCLUDED.volume, pm_markets.volume),
+    open_interest = COALESCE(EXCLUDED.open_interest, pm_markets.open_interest),
+    fomc_meeting_id = COALESCE(EXCLUDED.fomc_meeting_id, pm_markets.fomc_meeting_id),
+    updated_at = NOW()
+RETURNING id
+"""
 
-    Returns:
-        The market ID.
-    """
+
+def _market_params(market: Market) -> dict[str, Any]:
+    params = market.model_dump()
+    if "status" not in market.model_fields_set:
+        params["status"] = None
+    return params
+
+
+def upsert_market(conn: psycopg.Connection[dict[str, Any]], market: Market) -> int:
+    """Insert or update a prediction market contract and return its ID."""
     with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            """
-            INSERT INTO pm_markets (
-                platform_id, series_id, market_ticker, platform_market_id,
-                event_ticker, condition_id, token_id, outcome_label, event_slug, question_slug,
-                title, subtitle, strike_value,
-                open_time, close_time, status, result,
-                last_price, last_trade_time, volume, open_interest, fomc_meeting_id,
-                updated_at
-            ) VALUES (
-                %(platform_id)s, %(series_id)s, %(market_ticker)s, %(platform_market_id)s,
-                %(event_ticker)s, %(condition_id)s, %(token_id)s, %(outcome_label)s, %(event_slug)s, %(question_slug)s,
-                %(title)s, %(subtitle)s, %(strike_value)s,
-                %(open_time)s, %(close_time)s, %(status)s, %(result)s,
-                %(last_price)s, %(last_trade_time)s, %(volume)s, %(open_interest)s, %(fomc_meeting_id)s,
-                NOW()
-            )
-            ON CONFLICT (platform_id, market_ticker) DO UPDATE SET
-                series_id = EXCLUDED.series_id,
-                event_ticker = EXCLUDED.event_ticker,
-                condition_id = EXCLUDED.condition_id,
-                token_id = EXCLUDED.token_id,
-                outcome_label = EXCLUDED.outcome_label,
-                event_slug = EXCLUDED.event_slug,
-                question_slug = EXCLUDED.question_slug,
-                title = EXCLUDED.title,
-                subtitle = EXCLUDED.subtitle,
-                strike_value = EXCLUDED.strike_value,
-                open_time = EXCLUDED.open_time,
-                close_time = EXCLUDED.close_time,
-                status = EXCLUDED.status,
-                result = EXCLUDED.result,
-                last_price = EXCLUDED.last_price,
-                last_trade_time = EXCLUDED.last_trade_time,
-                volume = EXCLUDED.volume,
-                open_interest = EXCLUDED.open_interest,
-                fomc_meeting_id = EXCLUDED.fomc_meeting_id,
-                updated_at = NOW()
-            RETURNING id
-            """,
-            {
-                "platform_id": market.platform_id,
-                "series_id": market.series_id,
-                "market_ticker": market.market_ticker,
-                "platform_market_id": market.platform_market_id,
-                "event_ticker": market.event_ticker,
-                "condition_id": market.condition_id,
-                "token_id": market.token_id,
-                "outcome_label": market.outcome_label,
-                "event_slug": market.event_slug,
-                "question_slug": market.question_slug,
-                "title": market.title,
-                "subtitle": market.subtitle,
-                "strike_value": market.strike_value,
-                "open_time": market.open_time,
-                "close_time": market.close_time,
-                "status": market.status,
-                "result": market.result,
-                "last_price": market.last_price,
-                "last_trade_time": market.last_trade_time,
-                "volume": market.volume,
-                "open_interest": market.open_interest,
-                "fomc_meeting_id": market.fomc_meeting_id,
-            },
-        )
+        cur.execute(MARKET_UPSERT_SQL, _market_params(market))
         result = cur.fetchone()
         return result["id"] if result else 0
+
+
+def upsert_markets(
+    conn: psycopg.Connection[dict[str, Any]], markets: Sequence[Market]
+) -> dict[str, int]:
+    """Upsert one platform's contracts in input order and return IDs by ticker."""
+    if not markets:
+        return {}
+    ids: dict[str, int] = {}
+    with conn.cursor(row_factory=dict_row) as cur:
+        # Bound the RETURNING results retained by psycopg for large backfills.
+        for batch in batched(markets, MARKET_BATCH_SIZE):
+            cur.executemany(
+                MARKET_UPSERT_SQL, map(_market_params, batch), returning=True
+            )
+            # Each execution produces a separate result set, in input order.
+            for i, market in enumerate(batch):
+                if i and not cur.nextset():
+                    raise RuntimeError("Missing market upsert result set")
+                row = cur.fetchone()
+                if row is None:
+                    raise RuntimeError(f"Missing ID for {market.market_ticker}")
+                ids[market.market_ticker] = row["id"]
+    return ids
 
 
 CANDLESTICK_UPSERT_SQL = """
@@ -147,19 +173,7 @@ def upsert_candlestick(
     with conn.cursor() as cur:
         cur.execute(
             CANDLESTICK_UPSERT_SQL,
-            {
-                "market_id": candle.market_id,
-                "ts": candle.ts,
-                "price_open": candle.price_open,
-                "price_high": candle.price_high,
-                "price_low": candle.price_low,
-                "price_close": candle.price_close,
-                "price_mean": candle.price_mean,
-                "yes_bid_close": candle.yes_bid_close,
-                "yes_ask_close": candle.yes_ask_close,
-                "volume": candle.volume,
-                "open_interest": candle.open_interest,
-            },
+            candle.model_dump(mode="python"),
         )
 
 
@@ -180,7 +194,7 @@ def upsert_candlesticks(
     with conn.cursor() as cur:
         cur.executemany(
             CANDLESTICK_UPSERT_SQL,
-            (candle.model_dump() for candle in candles),
+            (candle.model_dump(mode="python") for candle in candles),
         )
     return len(candles)
 

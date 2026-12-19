@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS pm_markets (
     close_time TIMESTAMPTZ,
     status TEXT DEFAULT 'active',
     result TEXT,
+    settlement_value DOUBLE PRECISION,
     last_price DOUBLE PRECISION,
     last_trade_time TIMESTAMPTZ,
     volume INTEGER,
@@ -62,6 +63,8 @@ CREATE INDEX IF NOT EXISTS idx_pm_markets_series ON pm_markets(series_id);
 CREATE INDEX IF NOT EXISTS idx_pm_markets_fomc ON pm_markets(fomc_meeting_id);
 CREATE INDEX IF NOT EXISTS idx_pm_markets_status ON pm_markets(status);
 CREATE INDEX IF NOT EXISTS idx_pm_markets_event_ticker ON pm_markets(event_ticker);
+ALTER TABLE pm_markets
+    ADD COLUMN IF NOT EXISTS settlement_value DOUBLE PRECISION;
 ALTER TABLE pm_markets
     ADD COLUMN IF NOT EXISTS last_trade_time TIMESTAMPTZ;
 ALTER TABLE pm_markets
@@ -126,7 +129,7 @@ def init_pm_schema(conn: psycopg.Connection[dict[str, Any]]) -> None:
     Create prediction market tables, hypertable, and compression policy.
 
     Safe to re-run (idempotent). Compression ALTER TABLE may fail if
-    settings already exist; this is caught and logged.
+    settings already exist; this is rolled back to a savepoint.
 
     Args:
         conn: PostgreSQL connection. Must have TimescaleDB extension enabled.
@@ -135,7 +138,8 @@ def init_pm_schema(conn: psycopg.Connection[dict[str, Any]]) -> None:
         cur.execute(PM_SCHEMA_SQL)
         cur.execute(PM_HYPERTABLE_SQL)
         try:
-            cur.execute(PM_COMPRESSION_SQL)
+            with conn.transaction():
+                cur.execute(PM_COMPRESSION_SQL)
         except psycopg.Error as e:
             if "already" not in str(e).lower():
                 raise

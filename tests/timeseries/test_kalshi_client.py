@@ -3,6 +3,9 @@
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
+import httpx
+import pytest
+
 from lseg_toolkit.timeseries.prediction_markets.kalshi.client import KalshiClient
 
 
@@ -252,3 +255,49 @@ class TestRetryBehavior:
 
         assert markets == []
         assert mock_get.call_count == 2
+
+
+def test_cursor_cycle_and_invalid_limit():
+    client = KalshiClient()
+    with patch.object(client, "_request") as request:
+        with pytest.raises(ValueError):
+            client.list_markets("FED", limit=0)
+        request.assert_not_called()
+        request.side_effect = [
+            {"markets": [{"ticker": ticker}], "cursor": cursor}
+            for ticker, cursor in zip("XYZ", "ABA", strict=True)
+        ]
+        with pytest.raises(RuntimeError, match="cycle"):
+            client.list_markets("FED")
+        assert request.call_count == 3
+
+
+def test_transport_reuses_client_and_bounds_mixed_retries():
+    request = httpx.Request("GET", "https://example.invalid")
+    http = MagicMock()
+    http.get.side_effect = [
+        httpx.ReadTimeout("timeout"),
+        httpx.Response(429, request=request),
+        httpx.Response(503, request=request),
+        httpx.ConnectError("unavailable"),
+    ]
+    waits = []
+    clock = MagicMock(side_effect=range(10))
+    with KalshiClient(http_client=http, sleep=waits.append, clock=clock) as client:
+        with pytest.raises(httpx.ConnectError):
+            client.list_markets("FED")
+    assert http.get.call_count == 4
+    assert waits == [1, 2, 4]
+    http.close.assert_not_called()
+
+
+def test_owned_transport_closes_on_error_and_never_retries_400():
+    with patch("httpx.Client") as constructor:
+        http = constructor.return_value
+        http.get.return_value = httpx.Response(
+            400, request=httpx.Request("GET", "https://example.invalid")
+        )
+        with pytest.raises(httpx.HTTPStatusError), KalshiClient() as client:
+            client.list_markets("FED")
+        http.get.assert_called_once()
+        http.close.assert_called_once()

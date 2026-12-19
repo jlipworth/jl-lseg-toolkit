@@ -24,8 +24,13 @@ def compare_markets_to_fedwatch(
     """
     Compare a Kalshi strike ladder to a FedWatch distribution.
 
+    Specify meeting_date when the export spans meetings. Without an explicit
+    as_of_date, use the latest complete observation for the selected meeting.
     Returns the generic comparison metrics plus the normalized distributions used.
     """
+    meeting_ids = {m.fomc_meeting_id for m in markets if m.fomc_meeting_id is not None}
+    if len(meeting_ids) > 1:
+        raise ValueError("A strike ladder must belong to a single FOMC meeting")
     pm_dist = rate_distribution(markets)
     fedwatch_dist = build_distribution(
         fedwatch_df,
