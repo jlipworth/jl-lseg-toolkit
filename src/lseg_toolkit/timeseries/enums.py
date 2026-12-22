@@ -95,27 +95,3 @@ class RollMethod(StrEnum):
     FIRST_NOTICE = "first_notice"  # Roll N days before first notice date
     FIXED_DAYS = "fixed_days"  # Roll N days before expiry
     EXPIRY = "expiry"  # Roll on expiry day (LSEG default for c1)
-
-
-class FuturesMonth(StrEnum):
-    """Futures month codes."""
-
-    F = "F"  # January
-    G = "G"  # February
-    H = "H"  # March
-    J = "J"  # April
-    K = "K"  # May
-    M = "M"  # June
-    N = "N"  # July
-    Q = "Q"  # August
-    U = "U"  # September
-    V = "V"  # October
-    X = "X"  # November
-    Z = "Z"  # December
-
-    @classmethod
-    def from_month(cls, month: int) -> "FuturesMonth":
-        """Get month code from month number (1-12)."""
-        if not 1 <= month <= 12:
-            raise ValueError("month must be between 1 and 12")
-        return tuple(cls)[month - 1]

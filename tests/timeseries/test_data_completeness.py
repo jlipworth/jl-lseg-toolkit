@@ -22,7 +22,7 @@ from lseg_toolkit.timeseries.scheduler.config import SchedulerConfig
 from lseg_toolkit.timeseries.scheduler.jobs import ExtractionJob
 from lseg_toolkit.timeseries.storage.fetch_coverage import settled_through
 
-from .conftest import _job_row
+from .conftest import _job_row, fetch_gap, run_instrument
 
 
 def bars(days, price=100.0, column="close"):
@@ -51,12 +51,12 @@ def store(monkeypatch):
         )
 
     monkeypatch.setattr(cache_module.storage, "get_connection", connection)
-    monkeypatch.setattr(cache_module, "get_client", lambda: object())
+    monkeypatch.setattr(cache_module, "get_client", MagicMock)
     monkeypatch.setattr(cache_module, "get_registry", lambda: object())
     monkeypatch.setattr(
         cache_module,
         "get_instrument",
-        lambda _conn, ric: {"id": 1, "data_shape": "ohlcv", "lseg_ric": ric},
+        lambda _conn, ric, **_kwargs: {"id": 1, "data_shape": "ohlcv", "lseg_ric": ric},
     )
     monkeypatch.setattr(cache_module, "load_timeseries", load)
     monkeypatch.setattr(cache_module, "save_timeseries", save)
@@ -79,7 +79,7 @@ def store(monkeypatch):
 
 def provide(cache, monkeypatch, *frames):
     fetch = Mock(side_effect=frames)
-    monkeypatch.setattr(cache, "_fetch_from_lseg", fetch)
+    cache.client.get_history = fetch
     return fetch
 
 
@@ -134,7 +134,9 @@ def test_bar_stored_mid_session_is_replaced_once_the_day_closes(store, monkeypat
         frame = store.get_or_fetch("TYc1", "2026-01-05", "2026-01-06")
         assert frame.close.tolist() == [1.0, 2.0]
     fetch.assert_called_once()
-    assert fetch.call_args.args[1:3] == (date(2026, 1, 6), date(2026, 1, 6))
+    # LSEG excludes the start date of a daily request.
+    window = fetch.call_args.kwargs
+    assert (window["start"], window["end"]) == ("2026-01-05", "2026-01-06")
 
 
 def test_treasury_weekend_makes_no_request(store, monkeypatch):
@@ -238,8 +240,8 @@ def test_scheduler_does_not_cover_an_unpublished_fixing(fx_spec, monkeypatch):
     monkeypatch.setattr(jobs, "save_timeseries", MagicMock(return_value=1))
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
     old = today - timedelta(days=6)
-    monkeypatch.setattr(job, "_fetch_timeseries", lambda *_a: bars([old], column="bid"))
-    job._fetch_gap(MagicMock(), fx_spec, 7, old, today, Granularity.DAILY, 30)
+    job.client.get_history.return_value = bars([old], column="BID")
+    fetch_gap(job, MagicMock(), fx_spec, 7, old, today, Granularity.DAILY)
     # At least one weekday after `old` had no row and must stay open.
     assert saved.call_args.args[-1] < today - timedelta(days=1)
 
@@ -252,11 +254,11 @@ def test_repeated_failures_retry_daily_instead_of_pausing_forever(fx_spec, monke
     assert job._extraction_window(elapsed, 5, Granularity.DAILY) is not None
     assert job._extraction_window(waiting, 5, Granularity.DAILY) is None
 
-    monkeypatch.setattr(jobs, "get_instrument_state", lambda *_a: elapsed)
+    monkeypatch.setattr(jobs, "get_instrument_states_batch", lambda *_a: {7: elapsed})
     monkeypatch.setattr(jobs, "detect_gaps", Mock(side_effect=RuntimeError("offline")))
     state = MagicMock()
     monkeypatch.setattr(jobs, "upsert_instrument_state", state)
-    job._extract_instrument(MagicMock(), fx_spec, 7, _job_row())
+    run_instrument(job, MagicMock(), fx_spec, 7, _job_row())
     # Under a day, so a daily job's next firing is not itself skipped.
     delay = state.call_args.kwargs["retry_delay_seconds"]
     assert timedelta(hours=12) <= timedelta(seconds=delay) < timedelta(days=1)

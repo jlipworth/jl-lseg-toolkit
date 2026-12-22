@@ -54,11 +54,3 @@ EXCEL_MAX_SHEET_NAME_LENGTH = 31
 
 # Divisor to convert raw market cap (in dollars) to millions
 MARKET_CAP_DIVISOR_MILLIONS = 1_000_000
-
-
-# =============================================================================
-# Parallel Processing
-# =============================================================================
-
-# Number of workers for parallel data fetching in earnings pipeline
-EARNINGS_PIPELINE_MAX_WORKERS = 5

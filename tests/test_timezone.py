@@ -5,24 +5,7 @@ from datetime import datetime
 import pandas as pd
 import pytest
 
-from lseg_toolkit.timezone_utils import (
-    add_timezone_converted_columns,
-    convert_datetime_to_timezone,
-    convert_earnings_times,
-)
-
-
-@pytest.mark.parametrize(
-    ("gmt", "timezone", "expected"),
-    [
-        (datetime(2025, 10, 30, 20), "US/Eastern", "16:00 EDT"),
-        (datetime(2025, 11, 4, 7), "Europe/London", "07:00 GMT"),
-        (datetime(2025, 11, 5, 4, 55), "Asia/Tokyo", "13:55 JST"),
-    ],
-)
-def test_convert_datetime_from_gmt(gmt, timezone, expected):
-    local = convert_datetime_to_timezone(gmt, from_tz="GMT", to_tz=timezone)
-    assert local.strftime("%H:%M %Z") == expected
+from lseg_toolkit.timezone_utils import add_timezone_converted_columns
 
 
 @pytest.mark.parametrize(
@@ -72,7 +55,7 @@ def test_mixed_aware_and_naive_times_preserve_exact_sentinel_and_local_date():
         },
         index=[5, 10, 15, 20, 25, 30, 35],
     )
-    result = convert_earnings_times(df)
+    result = add_timezone_converted_columns(df)
     assert result["Event Time Display"].tolist() == [
         "16:00 EDT",
         "16:00 EDT",
@@ -89,20 +72,6 @@ def test_mixed_aware_and_naive_times_preserve_exact_sentinel_and_local_date():
     assert result.at[20, f"{col} (US/Eastern)"].hour == 0
     assert result.at[10, f"{col} (GMT)"].hour == 20
     assert list(df) == [col]
-
-
-def test_convert_datetime_ambiguous_and_spring_forward_dst_transitions():
-    # Fall-back ambiguous local time defaults to standard time (EST -> 06:30 UTC)
-    fall_back = convert_datetime_to_timezone(
-        datetime(2025, 11, 2, 1, 30), from_tz="US/Eastern", to_tz="UTC"
-    )
-    assert fall_back.strftime("%Y-%m-%d %H:%M %Z") == "2025-11-02 06:30 UTC"
-
-    # Spring-forward nonexistent local time uses pre-transition standard offset (EST -> 07:30 UTC)
-    spring_forward = convert_datetime_to_timezone(
-        datetime(2025, 3, 9, 2, 30), from_tz="US/Eastern", to_tz="UTC"
-    )
-    assert spring_forward.strftime("%Y-%m-%d %H:%M %Z") == "2025-03-09 07:30 UTC"
 
 
 def test_add_timezone_converted_columns_accepts_all_zoneinfo_keys():

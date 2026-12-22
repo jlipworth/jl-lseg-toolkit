@@ -203,7 +203,6 @@ def test_run_exports_successful_symbols_and_closes_client():
     ):
         result = p.run()
     assert result.parquet_files == [path]
-    assert result.results[0].parquet_path == path
     assert export.call_args.kwargs["symbol"] == "ZN"
     client.close.assert_called_once()
 

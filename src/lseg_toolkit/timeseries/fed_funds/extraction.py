@@ -217,8 +217,7 @@ def fetch_fed_funds_strip(
         req_start, req_end = start, end
 
     def history(rics: str | list[str]) -> pd.DataFrame:
-        frame = fetch._call_get_history(
-            client,
+        frame = client.get_history(
             rics=rics,
             start=req_start,
             end=req_end,
@@ -243,45 +242,6 @@ def fetch_fed_funds_strip(
             for ric, frame in normalized.items()
         }
     return normalized
-
-
-def extract_contract_life_from_strip(
-    strip_data: dict[str, pd.DataFrame],
-    contract_code: str,
-) -> pd.DataFrame:
-    """
-    Reconstruct the life of one discrete FF contract from rank-series data.
-
-    Args:
-        strip_data: Mapping of continuous symbol/RIC -> DataFrame.
-        contract_code: Discrete contract code to extract (e.g. ``FFZ24``).
-
-    Returns:
-        Concatenated DataFrame containing all rows whose ``source_contract``
-        matches ``contract_code``, sorted by timestamp/index. Adds a
-        ``continuous_symbol`` column so callers can see which rank each
-        segment came from.
-    """
-    segments: list[pd.DataFrame] = []
-
-    for continuous_symbol, df in strip_data.items():
-        if df.empty or "source_contract" not in df.columns:
-            continue
-
-        segment = df[df["source_contract"] == contract_code].copy()
-        if segment.empty:
-            continue
-
-        segment["continuous_symbol"] = continuous_symbol
-        segments.append(segment)
-
-    if not segments:
-        return pd.DataFrame()
-
-    result = pd.concat(segments).sort_index()
-    if result.index.has_duplicates:
-        result = result[~result.index.duplicated(keep="last")]
-    return result
 
 
 def prepare_for_storage(

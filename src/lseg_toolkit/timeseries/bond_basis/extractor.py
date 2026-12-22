@@ -24,7 +24,7 @@ from lseg_toolkit.timeseries.constants import (
     QUARTERLY_MONTH_CODES,
     USD_REPO_RICS,
 )
-from lseg_toolkit.timeseries.fetch import _call_get_history, _fetch_raw_histories
+from lseg_toolkit.timeseries.fetch import _fetch_raw_histories
 
 if TYPE_CHECKING:
     from typing import Any
@@ -107,15 +107,13 @@ class BondBasisExtractor:
         end: date,
         interval: str = "daily",
     ) -> pd.DataFrame:
-        frame = _call_get_history(
-            self.client,
-            rics=ric,
+        frame = self.client.get_history(
+            ric,
             fields=fields,
             start=start.isoformat(),
             end=end.isoformat(),
             interval=interval,
             raise_on_none=isinstance(ric, list) and len(ric) > 1,
-            positional_ric=True,
         )
         return frame if frame is not None else pd.DataFrame()
 

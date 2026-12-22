@@ -22,9 +22,7 @@ from lseg_toolkit.client._calculations import (
 from lseg_toolkit.client.consensus import MEAN_COLUMNS
 from lseg_toolkit.client.earnings import RETURN_COLUMNS
 from lseg_toolkit.constants import (
-    EARNINGS_PIPELINE_MAX_WORKERS,
     MARKET_CAP_DIVISOR_MILLIONS,
-    MAX_WORKERS,
 )
 from lseg_toolkit.earnings.config import EarningsConfig
 from lseg_toolkit.excel import ExcelExporter
@@ -162,15 +160,18 @@ class EarningsReportPipeline(ReportPipeline[EarningsConfig]):
         snapshot_date = self.config.consensus_date.strftime("%Y-%m-%d")
         # Finish the parallel snapshot requests before the historical price pool
         # starts, so the two stages never compete for the SDK request budget.
-        workers = min(EARNINGS_PIPELINE_MAX_WORKERS, MAX_WORKERS)
-        with ThreadPoolExecutor(max_workers=workers) as executor:
+        with ThreadPoolExecutor(max_workers=2) as executor:
             ratios = executor.submit(
                 self.client.get_financial_ratios,
                 earnings_tickers,
                 as_of_date=snapshot_date,
             )
             estimates = executor.submit(
-                self._fetch_consensus, earnings_tickers, snapshot_date
+                self.client.get_consensus_estimates_multi,
+                earnings_tickers,
+                ("FQ1", "FY1"),
+                as_of_date=snapshot_date,
+                include_company_name=False,
             )
             snapshot = self._company_snapshot(
                 ratios.result(), earnings, earnings_tickers, snapshot_date
@@ -198,23 +199,6 @@ class EarningsReportPipeline(ReportPipeline[EarningsConfig]):
                 )
             earnings = earnings.join(details, on="Instrument", validate="many_to_one")
         return earnings
-
-    def _fetch_consensus(
-        self, tickers: list[str], snapshot_date: str
-    ) -> dict[str, pd.DataFrame]:
-        """Use a single snapshot when the supplied client supports it."""
-        periods = ("FQ1", "FY1")
-        multi = getattr(self.client, "get_consensus_estimates_multi", None)
-        if callable(multi):
-            return multi(
-                tickers, periods, as_of_date=snapshot_date, include_company_name=False
-            )
-        return {
-            period: self.client.get_consensus_estimates(
-                tickers, period, as_of_date=snapshot_date, include_company_name=False
-            )
-            for period in periods
-        }
 
     def _company_snapshot(
         self,

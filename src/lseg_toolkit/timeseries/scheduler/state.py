@@ -163,22 +163,6 @@ def delete_job(conn: psycopg.Connection[dict[str, Any]], job_id: int) -> None:
 # =============================================================================
 
 
-def get_instrument_state(
-    conn: psycopg.Connection[dict[str, Any]], job_id: int, instrument_id: int
-) -> dict | None:
-    """Get extraction state for a specific instrument in a job."""
-    with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT {_STATE_COLUMNS}
-            FROM scheduler_state
-            WHERE job_id = %s AND instrument_id = %s
-        """,
-            [job_id, instrument_id],
-        )
-        return cur.fetchone()
-
-
 def get_instrument_states_batch(
     conn: psycopg.Connection[dict[str, Any]], job_id: int, instrument_ids: list[int]
 ) -> dict[int, dict]:

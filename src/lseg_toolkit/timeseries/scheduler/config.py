@@ -41,17 +41,6 @@ class SchedulerConfig:
     # Intraday constraints
     intraday_retention_days: int = INTRADAY_RETENTION_DAYS
 
-    # Default job settings
-    default_lookback_days: int = 5
-    default_max_chunk_days: int = 30
-
-    # Priority levels (lower = higher priority)
-    priority_realtime: int = 10
-    priority_daily_eod: int = 20
-    priority_intraday: int = 30
-    priority_catchup: int = 50
-    priority_backfill: int = 80
-
     # Session health check interval (seconds)
     session_check_interval: int = 300  # 5 minutes
 
@@ -62,8 +51,6 @@ class SchedulerConfig:
             "max_rics_per_batch",
             "consecutive_failure_threshold",
             "intraday_retention_days",
-            "default_lookback_days",
-            "default_max_chunk_days",
             "session_check_interval",
         ):
             if getattr(self, name) <= 0:
@@ -107,8 +94,6 @@ class SchedulerConfig:
             intraday_retention_days=int(
                 os.getenv("SCHEDULER_INTRADAY_RETENTION", str(INTRADAY_RETENTION_DAYS))
             ),
-            default_lookback_days=int(os.getenv("SCHEDULER_LOOKBACK_DAYS", "5")),
-            default_max_chunk_days=int(os.getenv("SCHEDULER_MAX_CHUNK_DAYS", "30")),
             session_check_interval=int(
                 os.getenv("SCHEDULER_SESSION_CHECK_INTERVAL", "300")
             ),

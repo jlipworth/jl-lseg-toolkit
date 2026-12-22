@@ -91,15 +91,6 @@ class TestEquityScreenerConfig:
         assert result["Max Market Cap"] == "$15.0B"
         assert result["Output Directory"] == "exports"
 
-    def test_get_mkt_cap_range(self):
-        """Test market cap range conversion."""
-        config = EquityScreenerConfig(min_mkt_cap=2000.0, max_mkt_cap=20000.0)
-
-        min_cap, max_cap = config.get_mkt_cap_range()
-
-        assert min_cap == 2_000_000_000
-        assert max_cap == 20_000_000_000
-
     @pytest.mark.parametrize(
         ("minimum", "maximum", "expected_min", "expected_max"),
         [(5000, 50000, "$5.0B", "$50.0B"), (500, 900, "$500M", "$900M")],

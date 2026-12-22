@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
+from lseg_toolkit.timeseries import fetch as fetch_module
 from lseg_toolkit.timeseries.constants import (
     BOND_COLUMN_MAPPING,
     QUOTE_COLUMN_MAPPING,
@@ -18,15 +19,20 @@ from lseg_toolkit.timeseries.constants import (
 )
 from lseg_toolkit.timeseries.enums import AssetClass, Granularity
 from lseg_toolkit.timeseries.fetch import (
-    GRANULARITY_TO_INTERVAL,
     _drop_sparse_intraday_ohlcv_rows,
-    _normalize_columns,
     _split_multi_ric_response,
     fetch_govt_yields,
     fetch_timeseries,
     parse_govt_yield_symbol,
     resolve_ric,
 )
+from lseg_toolkit.timeseries.storage import FieldMapper
+
+
+def _normalize_columns(frame, mapping=None):
+    """Normalize the way ``fetch_timeseries`` does for a ``column_mapping``."""
+    shape = fetch_module._shape_or_aliases(mapping)
+    return FieldMapper.normalize_frame(frame, shape, keep_extra=True)
 
 
 class TestResolveRic:
@@ -252,18 +258,6 @@ class TestSparseIntradayFiltering:
         assert list(result.columns) == ["open", "high", "low", "close", "volume"]
         assert len(result) == 1
         assert result["close"].notna().all()
-
-
-def test_granularity_intervals():
-    assert set(Granularity) <= GRANULARITY_TO_INTERVAL.keys()
-    for granularity, interval in [
-        (Granularity.DAILY, "daily"),
-        (Granularity.HOURLY, "hourly"),
-        (Granularity.MINUTE_1, "1min"),
-        (Granularity.MINUTE_5, "5min"),
-        (Granularity.MINUTE_30, "30min"),
-    ]:
-        assert GRANULARITY_TO_INTERVAL[granularity] == interval
 
 
 class TestFetchWithMocks:

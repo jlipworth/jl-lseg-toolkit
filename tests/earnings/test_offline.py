@@ -45,7 +45,6 @@ def test_cli_rejects_bad_config(capsys):
 
 def test_earnings_merge_and_company_counts(tmp_path):
     client = _make_client(get_index_constituents=["A", "B"])
-    del client.get_consensus_estimates_multi
     client.get_earnings_data.return_value = pd.DataFrame(
         {
             "Instrument": ["A", "A", "B"],
@@ -152,13 +151,6 @@ def test_combined_consensus_matches_legacy_earnings_merge():
     client.get_consensus_estimates.assert_not_called()
     assert combined["FQ1_Revenue - Mean"].tolist() == [10, 20, 10]
     assert combined["FY1_Revenue - Mean"].tolist() == [40, 80, 40]
-    del client.get_consensus_estimates_multi
-    client.get_consensus_estimates.side_effect = lambda _, period, **_kwargs: estimates[
-        period
-    ]
-    legacy = pipeline._fetch_earnings_data(["A", "B", "C"])
-    assert client.get_consensus_estimates.call_count == 2
-    pd.testing.assert_frame_equal(combined, legacy)
 
 
 def test_empty_optional_enrichments_and_no_redundant_snapshot():

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import atexit
 import threading
-import warnings
 from contextlib import AbstractContextManager, closing, contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
@@ -106,8 +105,6 @@ def get_connection(
     dsn: str | None = None,
     config: DatabaseConfig | None = None,
     use_pool: bool = True,
-    # Legacy parameter for backwards compatibility
-    db_path: str | None = None,
 ) -> Generator[psycopg.Connection[dict[str, Any]]]:
     """
     Context manager for database connection.
@@ -121,8 +118,6 @@ def get_connection(
         config: Database configuration. Ignored if dsn is provided.
         use_pool: Whether to use connection pooling. Set to False
                   for one-off connections (migrations, scripts).
-        db_path: DEPRECATED - Legacy parameter for DuckDB compatibility.
-                 Ignored, uses PostgreSQL connection instead.
 
     Yields:
         Database connection with dict row factory.
@@ -135,16 +130,6 @@ def get_connection(
         >>> with get_connection(dsn="postgresql://...", use_pool=False) as conn:
         ...     conn.execute("CREATE TABLE ...")
     """
-    # Handle legacy db_path parameter
-    if db_path is not None:
-        warnings.warn(
-            "db_path parameter is deprecated. Connection now uses PostgreSQL via "
-            "DatabaseConfig. Set TSDB_* environment variables instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        # Ignore db_path, use default PostgreSQL connection
-
     manager: AbstractContextManager[psycopg.Connection[dict[str, Any]]]
     if dsn is None and use_pool:
         manager = get_pool(config).connection()

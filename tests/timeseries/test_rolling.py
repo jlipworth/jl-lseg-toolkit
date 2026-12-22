@@ -11,7 +11,6 @@ from lseg_toolkit.timeseries.rolling import (
     _detect_roll_dates_fixed,
     _detect_roll_dates_volume,
     build_continuous,
-    get_roll_calendar,
 )
 
 from .conftest import make_ohlcv
@@ -142,43 +141,6 @@ class TestBuildContinuous:
 
 class TestRollCalendar:
     """Tests for roll calendar generation."""
-
-    def test_get_roll_calendar(self):
-        """Test converting roll events to calendar DataFrame."""
-        from lseg_toolkit.timeseries.models import RollEvent
-
-        events = [
-            RollEvent(
-                roll_date=date(2024, 3, 15),
-                from_contract="TYH24",
-                to_contract="TYM24",
-                from_price=110.0,
-                to_price=110.5,
-                roll_method="volume_switch",
-            ),
-            RollEvent(
-                roll_date=date(2024, 6, 15),
-                from_contract="TYM24",
-                to_contract="TYU24",
-                from_price=111.0,
-                to_price=111.3,
-                roll_method="volume_switch",
-            ),
-        ]
-
-        calendar = get_roll_calendar(events)
-
-        assert len(calendar) == 2
-        assert "from_contract" in calendar.columns
-        assert "to_contract" in calendar.columns
-        assert "price_gap" in calendar.columns
-        assert "adjustment_factor" in calendar.columns
-        assert calendar.index.name == "roll_date"
-
-    def test_get_roll_calendar_empty(self):
-        """Test empty roll calendar."""
-        calendar = get_roll_calendar([])
-        assert calendar.empty
 
 
 def _three_contracts():

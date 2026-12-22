@@ -13,8 +13,6 @@ import psycopg
 
 from lseg_toolkit.exceptions import StorageError
 
-from .types import SHAPES
-
 # =============================================================================
 # PostgreSQL Schema (translated from DuckDB)
 # =============================================================================
@@ -361,22 +359,6 @@ CREATE TABLE IF NOT EXISTS extraction_log (
     extracted_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- Extraction progress tracking (for batch extraction)
-CREATE TABLE IF NOT EXISTS extraction_progress (
-    id SERIAL PRIMARY KEY,
-    asset_class TEXT NOT NULL,
-    instrument TEXT NOT NULL,
-    start_date DATE NOT NULL,
-    end_date DATE NOT NULL,
-    status TEXT DEFAULT 'pending',
-    rows_fetched INTEGER,
-    started_at TIMESTAMPTZ,
-    completed_at TIMESTAMPTZ,
-    error_message TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_progress\
- ON extraction_progress(asset_class, instrument, status);
-
 -- =============================================================================
 -- Bond Basis Tables
 -- =============================================================================
@@ -640,38 +622,6 @@ COMPRESSION_SQL = (
 # =============================================================================
 
 
-def _coverage_cases(aggregate: str) -> str:
-    cases = []
-    for shape, spec in SHAPES.items():
-        value = "COUNT(*)" if aggregate == "COUNT" else f"{aggregate}({spec.time_key})"
-        if aggregate != "COUNT" and spec.time_key == "ts":
-            value += "::DATE"
-        cases.append(
-            f"        WHEN '{shape.value}' THEN (SELECT {value} "
-            f"FROM {spec.table} WHERE instrument_id = i.id)"
-        )
-    return "\n".join(cases)
-
-
-VIEWS_SQL = f"""
--- Data coverage view for gap analysis
-CREATE OR REPLACE VIEW data_coverage AS
-SELECT
-    i.symbol,
-    i.asset_class,
-    i.data_shape,
-    CASE i.data_shape
-{_coverage_cases("MIN")}
-    END as earliest,
-    CASE i.data_shape
-{_coverage_cases("MAX")}
-    END as latest,
-    CASE i.data_shape
-{_coverage_cases("COUNT")}
-    END as row_count
-FROM instruments i;
-"""
-
 MIGRATION_SQL = """
 ALTER TABLE IF EXISTS timeseries_ohlcv
     ADD COLUMN IF NOT EXISTS session_date DATE;
@@ -717,9 +667,6 @@ def init_schema(conn: psycopg.Connection[dict[str, Any]]) -> None:
                 # This is non-fatal
                 if "already set" not in str(e).lower():
                     raise
-
-            # Create views
-            cur.execute(VIEWS_SQL)
 
         conn.commit()
     except psycopg.Error as e:

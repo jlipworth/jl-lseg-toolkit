@@ -26,7 +26,6 @@ from lseg_toolkit.timeseries import storage
 from lseg_toolkit.timeseries._registry import InstrumentRegistry, get_registry
 from lseg_toolkit.timeseries.cache import (
     CacheConfig,
-    CacheError,
     DataCache,
     DateGap,
     FetchResult,
@@ -39,7 +38,6 @@ from lseg_toolkit.timeseries.enums import (
     AssetClass,
     ContinuousType,
     DataShape,
-    FuturesMonth,
     Granularity,
     RollMethod,
 )
@@ -50,7 +48,6 @@ __all__ = [
     "storage",
     # Cache
     "CacheConfig",
-    "CacheError",
     "DataCache",
     "DateGap",
     "FetchResult",
@@ -69,7 +66,6 @@ __all__ = [
     "AssetClass",
     "ContinuousType",
     "DataShape",
-    "FuturesMonth",
     "Granularity",
     "RollMethod",
     # Models

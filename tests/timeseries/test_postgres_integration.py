@@ -21,7 +21,10 @@ from lseg_toolkit.timeseries.export import export_metadata, export_to_parquet
 from lseg_toolkit.timeseries.scheduler.config import SchedulerConfig
 from lseg_toolkit.timeseries.scheduler.jobs import ExtractionJob
 from lseg_toolkit.timeseries.scheduler.models import InstrumentSpec
-from lseg_toolkit.timeseries.scheduler.state import create_job, get_instrument_state
+from lseg_toolkit.timeseries.scheduler.state import (
+    create_job,
+    get_instrument_states_batch,
+)
 from lseg_toolkit.timeseries.storage import (
     load_timeseries,
     save_instrument,
@@ -31,6 +34,8 @@ from lseg_toolkit.timeseries.storage.fetch_coverage import (
     load_fetch_coverage,
     save_fetch_coverage,
 )
+
+from .conftest import run_instrument
 
 pytestmark = pytest.mark.integration
 
@@ -159,21 +164,18 @@ def test_scheduler_partial_calendar_response_rolls_back(postgres_dsn, monkeypatc
             return [DateGap(date(2026, 1, 5), date(2026, 1, 7))]
 
         monkeypatch.setattr(jobs, "detect_gaps", gaps)
-        monkeypatch.setattr(
-            job,
-            "_fetch_timeseries",
-            lambda *args: pd.DataFrame(
-                {"close": [100.0]}, index=pd.to_datetime(["2026-01-05"])
-            ),
+        job.client.get_history.return_value = pd.DataFrame(
+            {"close": [100.0]}, index=pd.to_datetime(["2026-01-05"])
         )
-        result = job._extract_instrument(
+        result = run_instrument(
+            job,
             conn,
             spec,
             instrument,
             {"granularity": "daily", "lookback_days": 5, "max_chunk_days": 30},
         )
         assert not result.success
-        state = get_instrument_state(conn, job_id, instrument)
+        state = get_instrument_states_batch(conn, job_id, [instrument])[instrument]
         assert state["last_success_date"] is None
         assert state["consecutive_failures"] == 1
         assert load_timeseries(conn, "ZN").empty
@@ -200,18 +202,19 @@ def test_scheduler_sql_error_records_failure_in_usable_transaction(
         job = ExtractionJob(job_id, MagicMock(), SchedulerConfig())
         spec = InstrumentSpec("EURUSD", "EUR=", AssetClass.FX_SPOT, DataShape.QUOTE)
 
-        def sql_error(*args):
+        def sql_error(**_kwargs):
             conn.execute("SELECT missing_column FROM instruments")
 
-        monkeypatch.setattr(job, "_fetch_timeseries", sql_error)
-        result = job._extract_instrument(
+        job.client.get_history.side_effect = sql_error
+        result = run_instrument(
+            job,
             conn,
             spec,
             instrument,
-            {"granularity": "hourly", "lookback_days": 5, "max_chunk_days": 30},
+            {"instrument_group": "fx_spot", "granularity": "hourly"},
         )
         assert not result.success
-        state = get_instrument_state(conn, job_id, instrument)
+        state = get_instrument_states_batch(conn, job_id, [instrument])[instrument]
         assert state["consecutive_failures"] == 1
         assert state["last_success_date"] is None
         assert conn.execute("SELECT 1 AS usable").fetchone()["usable"] == 1
@@ -278,16 +281,17 @@ def test_late_fixing_is_stored_by_a_later_run(postgres_dsn, monkeypatch):
         conn.commit()
         job = ExtractionJob(job_id, MagicMock(), SchedulerConfig())
 
-        def fetch(_spec, first, last, _granularity):
-            wanted = [day for day in published if first <= day <= last]
+        def fetch(*, start, end, **_kwargs):
+            # LSEG excludes the start date of a daily request.
+            wanted = [day for day in published if start < day.isoformat() <= end]
             return pd.DataFrame(
                 {"FIXING_1": [4.17] * len(wanted)}, index=pd.to_datetime(wanted)
             )
 
-        monkeypatch.setattr(job, "_fetch_timeseries", fetch)
-        assert job._extract_instrument(conn, spec, instrument, row).success
+        job.client.get_history.side_effect = fetch
+        assert run_instrument(job, conn, spec, instrument, row).success
         published = days  # The last value appears after the first run.
-        assert job._extract_instrument(conn, spec, instrument, row).success
+        assert run_instrument(job, conn, spec, instrument, row).success
         assert list(load_timeseries(conn, "SOFR").index.date) == days
 
 
@@ -307,7 +311,7 @@ def test_cache_replaces_a_partial_bar_and_accepts_an_isolated_hole(
         return_value=pd.DataFrame({"TRDPRC_1": [2.0] * 4}, index=index)
     )
     with DataCache(CacheConfig(validate_instruments=False), MagicMock()) as cache:
-        monkeypatch.setattr(cache, "_fetch_from_lseg", provider)
+        cache.client.get_history = provider
         for _ in range(2):
             assert cache.get_or_fetch("ZB", start, end).close.tolist() == [2.0] * 4
     provider.assert_called_once()
@@ -317,7 +321,7 @@ def test_fomc_resync_corrects_a_stored_decision(db_conn):
     from lseg_toolkit.timeseries.fomc.fetcher import build_fomc_meetings
     from lseg_toolkit.timeseries.fomc.models import FOMCMeeting
     from lseg_toolkit.timeseries.fomc.storage import (
-        get_fomc_meeting_by_date,
+        get_fomc_meetings,
         upsert_fomc_meetings,
     )
 
@@ -334,7 +338,7 @@ def test_fomc_resync_corrects_a_stored_decision(db_conn):
     rates = {date(2024, 8, 1): 5.5, september: 5.5, date(2024, 9, 19): 5.0}
     rows = [{"date": d, "upper": u, "lower": u - 0.25} for d, u in rates.items()]
     upsert_fomc_meetings(db_conn, build_fomc_meetings([july, september], rows))
-    stored = get_fomc_meeting_by_date(db_conn, september)
+    (stored,) = get_fomc_meetings(db_conn, september, september)
     assert (stored["decision"], stored["rate_change_bps"]) == ("cut", -50)
     assert float(stored["rate_upper"]) == 5.0
 

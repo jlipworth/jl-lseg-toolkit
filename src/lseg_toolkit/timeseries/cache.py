@@ -1,8 +1,8 @@
 """
-Async Cache Layer for LSEG time series data.
+Cache layer for LSEG time series data.
 
 Provides cache-first architecture with:
-- Async/await concurrency for parallel multi-RIC fetching
+- Matching gaps of several RICs fetched in one request
 - Granularity-aware gap detection (daily data doesn't satisfy 5min requests)
 - Instrument validation against known set from constants.py
 
@@ -10,8 +10,7 @@ Example:
     >>> cache = DataCache()
     >>> df = cache.get_or_fetch(ric="TYc1", start="2024-01-01", end="2024-12-31")
 
-    >>> # Async usage
-    >>> results = await cache.async_get_or_fetch_many(
+    >>> results = cache.get_or_fetch_many(
     ...     rics=["TYc1", "USc1", "FVc1"],
     ...     start="2024-01-01",
     ...     end="2024-12-31"
@@ -20,12 +19,8 @@ Example:
 
 from __future__ import annotations
 
-import asyncio
-import inspect
 import logging
 from bisect import bisect_left, bisect_right
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
@@ -77,15 +72,11 @@ from lseg_toolkit.timeseries.storage.fetch_coverage import (
 from lseg_toolkit.timeseries.storage.types import SHAPES
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import Callable
 
     import psycopg
 
 logger = logging.getLogger(__name__)
-
-
-class CacheError(Exception):
-    """Base exception for cache operations."""
 
 
 class FetchStatus(StrEnum):
@@ -153,8 +144,6 @@ class FetchResult:
 class CacheConfig:
     """Configuration for DataCache."""
 
-    max_concurrent_fetches: int = 5
-    executor_workers: int = 4
     validate_instruments: bool = True
     auto_register_instruments: bool = True
     # Explicit market calendars avoid interpreting holidays as missing data.
@@ -348,7 +337,7 @@ class _CacheState:
 
 
 class DataCache:
-    """Fetch missing observations on demand with sync and async batch support."""
+    """Fetch missing observations on demand for one or several RICs."""
 
     def __init__(
         self,
@@ -365,47 +354,13 @@ class DataCache:
         self.config = config or CacheConfig()
         self.client = client or get_client()
         self.registry = get_registry()
-        self._executor: ThreadPoolExecutor | None = None
-        self._semaphore: asyncio.Semaphore | None = None
-        # Per-RIC locks to prevent duplicate fetches for same RIC+granularity
-        self._fetch_locks: dict[tuple[str, Granularity], asyncio.Lock] = {}
 
         # Check connectivity only; schema provisioning is an explicit operator step.
         with storage.get_connection():
             pass
 
-    @property
-    def executor(self) -> ThreadPoolExecutor:
-        """Lazy initialization of thread pool executor."""
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(
-                max_workers=self.config.executor_workers,
-                thread_name_prefix="cache_fetch",
-            )
-        return self._executor
-
-    @property
-    def semaphore(self) -> asyncio.Semaphore:
-        """Lazy initialization of concurrency semaphore."""
-        if self._semaphore is None:
-            self._semaphore = asyncio.Semaphore(self.config.max_concurrent_fetches)
-        return self._semaphore
-
-    def _get_fetch_lock(self, ric: str, granularity: Granularity) -> asyncio.Lock:
-        """Get or create a lock for a specific RIC+granularity combination.
-
-        This prevents duplicate concurrent fetches for the same data.
-        """
-        key = (ric, granularity)
-        if key not in self._fetch_locks:
-            self._fetch_locks[key] = asyncio.Lock()
-        return self._fetch_locks[key]
-
     def close(self) -> None:
-        """Clean up resources."""
-        if self._executor is not None:
-            self._executor.shutdown(wait=False)
-            self._executor = None
+        """Kept for ``with`` blocks; the shared client and pool outlive a cache."""
 
     def __enter__(self) -> DataCache:
         return self
@@ -509,18 +464,8 @@ class DataCache:
             for gap in state.gaps
         )
 
-        def fetch_one(
-            state: _CacheState, first: date, last: date, interval: Granularity
-        ) -> pd.DataFrame:
-            return self._fetch_from_lseg(state.provider, first, last, interval)
-
         for state, first, last, raw in fetch_grouped_history(
-            self.client,
-            requests,
-            granularity,
-            fetch_one=fetch_one,
-            # A custom fetcher must handle every request, including grouped gaps.
-            max_batch_size=1 if "_fetch_from_lseg" in vars(self) else None,
+            self.client, requests, granularity
         ):
             gap = DateGap(first, last)
             try:
@@ -640,15 +585,7 @@ class DataCache:
         with storage.get_connection() as conn:
             # Lock the instrument row across the write transaction so a
             # concurrent reassignment cannot redirect these observations.
-            try:
-                has_lock = "for_share" in inspect.signature(get_instrument).parameters
-            except (TypeError, ValueError):
-                has_lock = False
-            current = (
-                get_instrument(conn, state.ric, for_share=True)
-                if has_lock
-                else get_instrument(conn, state.ric)
-            )
+            current = get_instrument(conn, state.ric, for_share=True)
             if current is None and self.config.auto_register_instruments:
                 instrument_id = self.registry.register_instrument(
                     conn, state.ric, state.provider, validate=False
@@ -756,138 +693,6 @@ class DataCache:
             error="; ".join(errors) or None,
         )
 
-    def _fetch_from_lseg(
-        self,
-        ric: str,
-        start_date: date,
-        end_date: date,
-        granularity: Granularity,
-    ) -> pd.DataFrame:
-        """Fetch data from LSEG API."""
-        interval = granularity.value
-
-        logger.info(f"Fetching {ric} from {start_date} to {end_date} ({interval})")
-
-        return fetch_single_history(self.client, ric, start_date, end_date, granularity)
-
     # -------------------------------------------------------------------------
     # Async API
     # -------------------------------------------------------------------------
-
-    async def async_get_or_fetch(
-        self,
-        ric: str,
-        start: str | date,
-        end: str | date,
-        granularity: Granularity = Granularity.DAILY,
-    ) -> pd.DataFrame:
-        """
-        Async version of get_or_fetch.
-
-        Wraps the sync LSEG client with run_in_executor for async compatibility.
-
-        Args:
-            ric: Instrument RIC.
-            start: Start date.
-            end: End date.
-            granularity: Data granularity.
-
-        Returns:
-            DataFrame with time series data.
-
-        Raises:
-            InstrumentNotFoundError: If RIC is not in known set.
-            DataRetrievalError: If fetch fails.
-        """
-        result = await self._async_get_or_fetch_single(ric, start, end, granularity)
-        return result.unwrap()
-
-    async def async_get_or_fetch_many(
-        self,
-        rics: list[str],
-        start: str | date,
-        end: str | date,
-        granularity: Granularity = Granularity.DAILY,
-        progress_callback: Callable[[str, int, int], None] | None = None,
-    ) -> dict[str, pd.DataFrame]:
-        """
-        Fetch matching gaps together on a worker thread.
-
-        Args:
-            rics: List of instrument RICs.
-            start: Start date.
-            end: End date.
-            granularity: Data granularity.
-            progress_callback: Optional callback(ric, completed, total).
-
-        Returns:
-            Dict mapping RIC to DataFrame.
-        """
-        # Take overlapping locks in a stable order, including across single requests.
-        async with self.semaphore, AsyncExitStack() as locks:
-            for ric in sorted(set(rics)):
-                await locks.enter_async_context(self._get_fetch_lock(ric, granularity))
-            results = await asyncio.get_running_loop().run_in_executor(
-                self.executor, self.get_or_fetch_many, rics, start, end, granularity
-            )
-        if progress_callback:
-            for completed, ric in enumerate(rics, 1):
-                progress_callback(ric, completed, len(rics))
-        return results
-
-    async def async_iter_fetch(
-        self,
-        rics: list[str],
-        start: str | date,
-        end: str | date,
-        granularity: Granularity = Granularity.DAILY,
-    ) -> AsyncIterator[FetchResult]:
-        """
-        Async iterator that yields results as they complete.
-
-        Args:
-            rics: List of instrument RICs.
-            start: Start date.
-            end: End date.
-            granularity: Data granularity.
-
-        Yields:
-            FetchResult for each RIC as it completes.
-        """
-
-        async def fetch_one(ric: str) -> FetchResult:
-            async with self.semaphore:
-                return await self._async_get_or_fetch_single(
-                    ric, start, end, granularity
-                )
-
-        tasks = [fetch_one(ric) for ric in rics]
-        for coro in asyncio.as_completed(tasks):
-            result = await coro
-            yield result
-
-    async def _async_get_or_fetch_single(
-        self,
-        ric: str,
-        start: str | date,
-        end: str | date,
-        granularity: Granularity,
-    ) -> FetchResult:
-        """Async wrapper around sync _get_or_fetch_single using executor.
-
-        Uses per-RIC locking to prevent duplicate concurrent fetches for the
-        same RIC+granularity combination. If multiple coroutines request the
-        same data, the first one fetches while others wait and then get cached data.
-        """
-        # Acquire per-RIC lock to prevent duplicate fetches
-        lock = self._get_fetch_lock(ric, granularity)
-        async with lock:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(
-                self.executor,
-                self._get_or_fetch_single,
-                ric,
-                start,
-                end,
-                granularity,
-            )

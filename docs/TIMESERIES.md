@@ -213,5 +213,4 @@ output directory. The pipeline exports full stored history for each extracted
 symbol, avoiding truncation of existing yearly partitions during incremental
 runs. Each data-file replacement is atomic.
 
-The export API accepts `config=DatabaseConfig(...)`; legacy `db_path` is ignored
-because storage is PostgreSQL-backed. Use `--no-parquet` to skip export.
+The export API accepts `config=DatabaseConfig(...)`. Use `--no-parquet` to skip export.

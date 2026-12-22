@@ -51,7 +51,6 @@ Current fact tables are grouped by data shape:
 | `timeseries_bond` | Sovereign/bond yield series |
 | `timeseries_fixing` | Daily fixing series |
 | `roll_events` | Continuous-contract roll metadata |
-| `extraction_progress` | Extraction bookkeeping |
 
 These tables are used by both direct extraction and scheduler workflows.
 

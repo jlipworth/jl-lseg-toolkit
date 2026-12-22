@@ -57,9 +57,6 @@ def _schema(columns: list[str]) -> pa.Schema:
     return pa.schema([pa.field(name, _FIELD_TYPES[name]) for name in columns])
 
 
-OHLCV_DAILY_SCHEMA = _schema(["date", *SHAPES[DataShape.OHLCV].fields])
-OHLCV_INTRADAY_SCHEMA = _schema(["timestamp", *SHAPES[DataShape.OHLCV].fields])
-
 # Instrument metadata schema
 INSTRUMENT_SCHEMA = pa.schema(
     [
@@ -93,7 +90,6 @@ ROLL_EVENTS_SCHEMA = pa.schema(
 
 
 def export_to_parquet(
-    db_path: str | None = None,
     output_dir: str = "data/parquet",
     symbol: str | None = None,
     asset_class: AssetClass | None = None,
@@ -109,7 +105,6 @@ def export_to_parquet(
     Export time series data to Parquet files.
 
     Args:
-        db_path: Deprecated legacy path (ignored); use config or environment.
         config: PostgreSQL configuration; defaults to environment.
         output_dir: Directory for Parquet output.
         symbol: Optional symbol to export (exports all if None).
@@ -134,7 +129,7 @@ def export_to_parquet(
 
     exported_files: list[Path] = []
 
-    with get_connection(config=config, db_path=db_path) as conn:
+    with get_connection(config=config) as conn:
         # Get instruments to export
         instruments: list[dict] = []
         if symbol:
@@ -268,11 +263,6 @@ def _partitions(
             yield None, frame
 
 
-def _write_parquet(df: pd.DataFrame, file_path: Path, granularity: Granularity) -> None:
-    """Write a single in-memory frame with the same schema as streamed batches."""
-    _atomic_write(_arrow_table(df, granularity), file_path)
-
-
 def _arrow_table(df: pd.DataFrame, granularity: Granularity) -> pa.Table:
     # Preserve every data shape (quotes/rates/bonds as well as OHLCV).
     # Normalize the time key rather than dropping an unnamed intraday index.
@@ -334,7 +324,6 @@ def _atomic_write(table: pa.Table, file_path: Path) -> None:
 
 
 def export_metadata(
-    db_path: str | None = None,
     output_dir: str = "data/parquet",
     *,
     config: DatabaseConfig | None = None,
@@ -343,7 +332,6 @@ def export_metadata(
     Export metadata tables to Parquet.
 
     Args:
-        db_path: Deprecated legacy path (ignored); use config or environment.
         config: PostgreSQL configuration; defaults to environment.
         output_dir: Directory for Parquet output.
 
@@ -360,7 +348,7 @@ def export_metadata(
         "instruments": output_path / "instruments.parquet",
         "roll_events": output_path / "roll_events.parquet",
     }
-    with get_connection(config=config, db_path=db_path) as conn:
+    with get_connection(config=config) as conn:
         _export_instruments_metadata(conn, paths["instruments"])
         _export_roll_events_metadata(conn, paths["roll_events"])
     return paths
@@ -414,7 +402,6 @@ def _export_roll_events_metadata(
 
 
 def export_symbol(
-    db_path: str | None,
     symbol: str,
     output_dir: str = "data/parquet",
     granularity: Granularity = Granularity.DAILY,
@@ -425,7 +412,6 @@ def export_symbol(
     Export a single symbol to Parquet (no partitioning).
 
     Args:
-        db_path: Deprecated legacy path (ignored); use config or environment.
         config: PostgreSQL configuration; defaults to environment.
         symbol: Symbol to export.
         output_dir: Output directory.
@@ -438,7 +424,6 @@ def export_symbol(
         StorageError: If export fails or symbol not found.
     """
     files = export_to_parquet(
-        db_path,
         output_dir,
         symbol=symbol,
         granularity=granularity,
