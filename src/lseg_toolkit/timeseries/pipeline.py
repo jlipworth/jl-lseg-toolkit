@@ -17,7 +17,10 @@ import pandas as pd
 
 from lseg_toolkit.timeseries._contracts import futures_root
 from lseg_toolkit.timeseries._registry import get_registry
-from lseg_toolkit.timeseries.calendars import sessions_in_range
+from lseg_toolkit.timeseries.calendars import (
+    treasury_sessions_in_range,
+    unexplained_sessions,
+)
 from lseg_toolkit.timeseries.client import get_client
 from lseg_toolkit.timeseries.config import TimeSeriesConfig
 from lseg_toolkit.timeseries.constants import (
@@ -131,7 +134,7 @@ class TimeSeriesExtractionPipeline:
         """
         self.config = config
         self.verbose = verbose
-        self._closed_sessions: set[date] | None = None
+        self._closed_sessions: pd.DatetimeIndex | None = None
 
     def run(self) -> PipelineResult:
         """
@@ -391,14 +394,16 @@ class TimeSeriesExtractionPipeline:
             if underlying in TREASURY_FUTURES_MAPPING.values():
                 exchange = "CME"
                 if self._closed_sessions is None:
-                    sessions = sessions_in_range(
-                        "CME", self.config.start_date, self.config.end_date
+                    sessions = treasury_sessions_in_range(
+                        self.config.start_date, self.config.end_date
                     )
                     today = datetime.now(UTC).date()
-                    self._closed_sessions = {
-                        day for day in sessions.date if day < today
-                    }
-                if self._closed_sessions - output_dates:
+                    self._closed_sessions = sessions[sessions.date < today]
+                if len(
+                    unexplained_sessions(
+                        self._closed_sessions, pd.to_datetime(sorted(output_dates))
+                    )
+                ):
                     raise ValueError(
                         "Continuous history is missing closed CME sessions"
                     )

@@ -94,8 +94,15 @@ MIN/MAX timestamps as proof of completeness. Apply the schema update described i
 [Getting Started](GETTING_STARTED.md#provision-storage-before-extraction-or-scheduling)
 before using an existing database with this version.
 
-Daily Treasury futures additionally check the CME session calendar for missing
-sessions, excluding holidays. Other instruments can set
+A stored row alone does not make a day complete, because it may have been fetched
+before the session closed. Recent weekdays that came back without a row stay open
+for 7 days, since values such as SOFR are published after the date they belong to.
+
+Daily Treasury futures additionally check for missing sessions, using the days
+shared by the CME and NYSE calendars: LSEG has no bar on other CME sessions, such
+as Labor Day. A single missing session between two that arrived is accepted as the
+provider's own gap, with `coverage_verified=False`. Longer runs and missing first
+or last sessions raise. Other instruments can set
 `CacheConfig(exchange_calendars={"RIC": "exchange_calendars_code"})`, or provide
 `expected_timestamps(ric, start, end, granularity)` for exact intraday bar coverage.
 Without a known schedule, coverage means **a successful provider request**, not
@@ -103,6 +110,9 @@ an independent guarantee that every market bar exists. `FetchResult.coverage_ver
 reports the stronger schedule check. Provider failures retain their errors and
 single-instrument APIs raise instead of silently returning partial/empty data.
 Current/future dates are not stored as completed coverage and are refreshed.
+
+Intraday requests are split into windows of 30 days (1min) or 90 days (longer
+bars), the most that fits in one LSEG response.
 
 ### Direct client access
 

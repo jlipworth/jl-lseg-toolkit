@@ -30,7 +30,10 @@ class SchedulerConfig:
     max_retries: int = 3
     retry_base_delay: int = 60  # seconds
     retry_max_delay: int = 3600  # 1 hour cap
-    consecutive_failure_threshold: int = 5  # pause instrument after this many failures
+    # After this many consecutive failures, retry about once a day. The delay is
+    # under 24 hours so a daily job's next firing is not itself skipped.
+    consecutive_failure_threshold: int = 5
+    failing_retry_delay: int = 20 * 3600
 
     # Intraday constraints
     intraday_retention_days: int = INTRADAY_RETENTION_DAYS
@@ -67,6 +70,7 @@ class SchedulerConfig:
             "max_retries",
             "retry_base_delay",
             "retry_max_delay",
+            "failing_retry_delay",
         ):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} cannot be negative")

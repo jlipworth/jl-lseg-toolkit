@@ -297,14 +297,14 @@ def test_exception_rolls_back_and_finalizes_run(mocked_run, monkeypatch, error, 
     assert conn.commit.call_count >= 2
 
 
-def test_backoff_and_failure_pause_do_not_touch_state(mocked_run):
+def test_backoff_and_daily_retry_do_not_touch_state(mocked_run):
     from datetime import timedelta
 
     conn, job, _ = mocked_run
     now = datetime.now(UTC)
     jobs.get_instrument_states_batch.return_value = {
         1: {"next_retry_at": now + timedelta(hours=1), "consecutive_failures": 1},
-        2: {"next_retry_at": now - timedelta(hours=1), "consecutive_failures": 3},
+        2: {"next_retry_at": now + timedelta(hours=9), "consecutive_failures": 3},
         3: {"next_retry_at": now - timedelta(hours=1), "consecutive_failures": 2},
     }
     result = job.execute(conn)
@@ -357,8 +357,9 @@ def test_intraday_retention_is_utc_and_reads_coverage_by_id(
     result = job._extract_instrument(
         conn, fx_spec, 7, _job_row(granularity=interval, lookback_days=365)
     )
-    assert not result.success
-    assert coverage.call_count == 2
+    # A successful empty response is evidence when no schedule is known.
+    assert result.success
+    assert coverage.call_count == 1
     today = datetime.now(UTC).date()
     for call in coverage.call_args_list:
         assert call.args == (
@@ -521,9 +522,10 @@ def test_known_calendar_reloads_timestamps_by_id_before_watermark(
     conn = MagicMock()
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
     expected = pd.date_range(end=datetime.now(UTC).date(), periods=3, tz="UTC")
-    read = MagicMock(side_effect=[expected[:0], expected[:-1]])
+    read = MagicMock(return_value=expected[:-1])
     monkeypatch.setattr(jobs, "_schedule", lambda *_a: expected)
     monkeypatch.setattr(jobs, "load_timestamps", read)
+    monkeypatch.setattr(jobs, "load_fetch_coverage", lambda *_a: [])
     monkeypatch.setattr(jobs, "get_instrument_state", lambda *_a: None)
     monkeypatch.setattr(jobs, "upsert_instrument_state", MagicMock())
     monkeypatch.setattr(job, "_fetch_timeseries", lambda *_a: pd.DataFrame())
@@ -531,9 +533,11 @@ def test_known_calendar_reloads_timestamps_by_id_before_watermark(
         cache, "get_instrument_id", MagicMock(side_effect=AssertionError)
     )
     assert job._extract_instrument(conn, treasury_spec, 7, _job_row()).success
-    assert read.call_count == 2
-    for call in read.call_args_list:
-        assert call.kwargs == {"instrument_id": 7, "data_shape": DataShape.OHLCV}
+    read.assert_called_once()
+    assert read.call_args.kwargs == {
+        "instrument_id": 7,
+        "data_shape": DataShape.OHLCV,
+    }
     cache.get_instrument_id.assert_not_called()
     assert jobs.upsert_instrument_state.call_args.kwargs["success"]
 

@@ -13,6 +13,7 @@ from functools import lru_cache
 from typing import Literal
 
 import exchange_calendars as xcals
+import numpy as np
 import pandas as pd
 
 from .constants import TREASURY_FUTURES_MAPPING
@@ -61,6 +62,33 @@ def sessions_in_range(exchange: str, start: date, end: date) -> pd.DatetimeIndex
         raise ValueError("start_date must be <= end_date")
     calendar = _calendar_for_range(exchange, start, end)
     return calendar.sessions_in_range(start, end)
+
+
+def treasury_sessions_in_range(start: date, end: date) -> pd.DatetimeIndex:
+    """Resolve the days on which LSEG publishes a daily Treasury futures bar.
+
+    CME lists sessions on days such as Labor Day and Martin Luther King Day, but
+    that trading settles into the next session and LSEG has no bar for them.
+    Those days are NYSE holidays; bond-market-only holidays do have bars.
+    """
+    return sessions_in_range("CME", start, end).intersection(
+        sessions_in_range("NYSE", start, end)
+    )
+
+
+def unexplained_sessions(
+    expected: pd.DatetimeIndex, actual: pd.DatetimeIndex
+) -> pd.DatetimeIndex:
+    """Return missing sessions that suggest a truncated response.
+
+    LSEG lacks the odd bar for some contracts. A single missing session between
+    two that arrived is the provider's own gap. A longer run, or a missing first
+    or last session, cannot be told apart from truncation.
+    """
+    present = expected.isin(actual)
+    bracketed = np.zeros(len(expected), dtype=bool)
+    bracketed[1:-1] = present[:-2] & present[2:]
+    return expected[~present & ~bracketed]
 
 
 def _next_trading_day(dt: date, exchange: ExchangeCode = "CME") -> date:
@@ -148,5 +176,5 @@ def _schedule(
         symbol in TREASURY_FUTURES_MAPPING
         or re.sub(r"c\d+$", "", symbol) in TREASURY_FUTURES_MAPPING.values()
     ):
-        exchange = "CME"
+        return treasury_sessions_in_range(start, end)
     return sessions_in_range(exchange, start, end) if exchange else None

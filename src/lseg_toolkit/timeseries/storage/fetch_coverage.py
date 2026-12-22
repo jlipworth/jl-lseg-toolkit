@@ -9,9 +9,34 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+import pandas as pd
 import psycopg
 
 from lseg_toolkit.timeseries.enums import Granularity
+
+# A daily value can be published days after the date it belongs to: SOFR and ESTR
+# appear the next business day, which a holiday weekend pushes out further.
+SETTLEMENT_DAYS = 7
+
+
+def settled_through(
+    start: date, end: date, index: pd.Index, *, today: date | None = None
+) -> date:
+    """Return the last date of a fetched range that needs no further request.
+
+    A recent weekday after the last returned row may only be unpublished, so it
+    stays open. Weekends and older dates are final even without rows. The result
+    precedes ``start`` when nothing has settled.
+    """
+    today = today or datetime.now(UTC).date()
+    day = max(start, today - timedelta(days=SETTLEMENT_DAYS))
+    if len(index):
+        day = max(day, index.max().date() + timedelta(days=1))
+    while day <= min(end, today - timedelta(days=1)):
+        if day.weekday() < 5:
+            return day - timedelta(days=1)
+        day += timedelta(days=1)
+    return end
 
 
 def load_fetch_coverage(

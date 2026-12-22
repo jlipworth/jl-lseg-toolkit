@@ -132,6 +132,12 @@ Key columns:
 - `next_retry_at`
 - `error_message`
 
+After 5 consecutive failures an instrument is retried about once a day until it
+succeeds. `lseg-scheduler reset` makes it eligible immediately.
+
+Each run also reconsiders the last 7 days, and requests again any recent weekday
+that has no value yet.
+
 ### `scheduler_runs`
 
 Audit/history table for job executions.
