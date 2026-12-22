@@ -146,6 +146,73 @@ class TestGetCandlesticks:
         assert candles == []
 
 
+class TestArchiveAndBatches:
+    def fetch(self, payload, call):
+        client = KalshiClient(base_url="")
+        with patch.object(client, "_get_json", return_value=payload) as get:
+            return call(client), *get.call_args.args
+
+    def test_archived_markets(self):
+        rows, path, params = self.fetch(
+            {"markets": [{"ticker": "FED-22SEP-T0.5"}], "cursor": ""},
+            lambda c: c.list_historical_markets("KXFED"),
+        )
+        assert rows == [{"ticker": "FED-22SEP-T0.5"}]
+        assert path == "/historical/markets"
+        assert params == {"series_ticker": "KXFED", "limit": 1000}
+
+    def test_archived_market(self):
+        row, path, _ = self.fetch(
+            {"market": {"ticker": "OLD"}}, lambda c: c.get_historical_market("OLD")
+        )
+        assert (row, path) == ({"ticker": "OLD"}, "/historical/markets/OLD")
+
+    def test_archived_candles(self):
+        rows, path, params = self.fetch(
+            {"ticker": "OLD", "candlesticks": [{"end_period_ts": 1}]},
+            lambda c: c.get_historical_candlesticks("OLD", start_ts=5, end_ts=9),
+        )
+        assert rows == [{"end_period_ts": 1}]
+        assert path == "/historical/markets/OLD/candlesticks"
+        assert params == {"start_ts": 5, "end_ts": 9, "period_interval": 1440}
+
+    def test_candles_of_several_markets(self):
+        rows, path, params = self.fetch(
+            {"markets": [{"market_ticker": "A", "candlesticks": [{"x": 1}]}]},
+            lambda c: c.get_candlesticks_batch(["A", "B"], start_ts=5, end_ts=9),
+        )
+        # An unknown ticker is left out of the response.
+        assert rows == {"A": [{"x": 1}]}
+        assert path == "/markets/candlesticks"
+        assert params == {
+            "market_tickers": "A,B",
+            "start_ts": 5,
+            "end_ts": 9,
+            "period_interval": 1440,
+        }
+
+
+def test_requests_follow_the_rate_limit_after_a_burst():
+    """Kalshi allows 12 requests at once, then 4 a second; stay just below."""
+    now = [0.0]
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+
+    http = MagicMock()
+    http.get.return_value = mock_json_response({"trades": []})
+    client = KalshiClient(http_client=http, sleep=sleep, clock=lambda: now[0])
+    for _ in range(12):
+        client.get_trades("A")
+    assert waits == pytest.approx([0.26, 0.26])
+    now[0] += 60
+    for _ in range(10):
+        client.get_trades("A")
+    assert len(waits) == 2
+
+
 class TestGetTrades:
     """Tests for trade history helpers."""
 

@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -18,6 +19,9 @@ class HTTPTransport:
 
     Standalone requests retain the module-level httpx.get dispatch. The owner
     of an injected client is responsible for closing it.
+
+    Up to ``burst`` requests go out at once, then one per ``interval`` seconds.
+    Threads can share one transport.
     """
 
     def __init__(
@@ -28,6 +32,7 @@ class HTTPTransport:
         sleep: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
         interval: float = 0.06,
+        burst: int = 1,
         timeout: float = 30.0,
         retries: int = 3,
     ) -> None:
@@ -36,8 +41,11 @@ class HTTPTransport:
         self._sleep = sleep or time.sleep
         self._clock = clock or time.monotonic
         self._interval = interval
+        self._burst = burst
         self._retries = retries
-        self._last_request_time: float | None = None
+        self._lock = threading.Lock()
+        # When the allowance is full again.
+        self._refilled_at = float("-inf")
         self._options: dict[str, Any] = {"timeout": timeout}
         if headers is not None:
             self._options["headers"] = headers
@@ -61,11 +69,12 @@ class HTTPTransport:
             self._client = None
 
     def _throttle(self) -> None:
-        if self._last_request_time is not None:
-            delay = self._interval - (self._clock() - self._last_request_time)
-            if delay > 0:
-                self._sleep(delay)
-        self._last_request_time = self._clock()
+        with self._lock:
+            now = self._clock()
+            delay = self._refilled_at - (self._burst - 1) * self._interval - now
+            self._refilled_at = max(self._refilled_at, now) + self._interval
+        if delay > 0:
+            self._sleep(delay)
 
     def _get_json(self, url: str, params: dict | None) -> Any:
         get = self._client.get if self._client is not None else httpx.get

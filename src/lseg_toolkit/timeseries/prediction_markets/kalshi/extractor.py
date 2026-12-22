@@ -6,11 +6,13 @@ Follows FK dependency order: platform → series → markets → candlesticks.
 
 import logging
 import re
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from datetime import datetime, timedelta
 from typing import Any
 
+import httpx
 import psycopg
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
@@ -18,7 +20,10 @@ from psycopg.rows import dict_row
 from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries.fomc import sync_fomc_meetings
 from lseg_toolkit.timeseries.fomc.storage import get_fomc_meetings
-from lseg_toolkit.timeseries.prediction_markets.kalshi.client import KalshiClient
+from lseg_toolkit.timeseries.prediction_markets.kalshi.client import (
+    FIRST_MARKET_TS,
+    KalshiClient,
+)
 from lseg_toolkit.timeseries.prediction_markets.models import (
     Candlestick,
     Market,
@@ -38,6 +43,11 @@ from .._normalize import fomc_meeting_ids, parse_timestamp, parse_utc_timestamp
 logger = logging.getLogger(__name__)
 
 SERIES_TICKERS = ["KXFED", "KXFEDDECISION", "KXRATECUTCOUNT"]
+
+# Limits of one batch candle request
+MAX_BATCH_TICKERS = 100
+MAX_BATCH_CANDLES = 10_000
+DAY_SECONDS = 86_400
 
 # Regex to extract strike value from tickers like KXFED-26JAN-T4.50
 _STRIKE_RE = re.compile(r"-T(\d+\.?\d*)$")
@@ -133,25 +143,6 @@ def parse_candlestick(raw: dict, market_id: int) -> Candlestick:
     )
 
 
-def link_fomc_meeting(
-    conn: psycopg.Connection[dict[str, Any]],
-    close_time: datetime,
-) -> int | None:
-    """
-    Find the FOMC meeting ID matching a market's close_time date.
-
-    Returns:
-        Meeting ID if found, None otherwise.
-    """
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            "SELECT id FROM fomc_meetings WHERE meeting_date = %s",
-            (close_time.date(),),
-        )
-        result = cur.fetchone()
-        return result["id"] if result else None
-
-
 def _writer(conn: Connection) -> AbstractContextManager[Connection]:
     """Open an independent transaction on the same database as the metadata."""
     dsn = conn.info.dsn
@@ -176,108 +167,196 @@ def _latest_candles(conn: Connection, market_ids: list[int]) -> dict[int, dateti
         return {row["market_id"]: row["latest_ts"] for row in cur.fetchall()}
 
 
-def _fetch_candlesticks_for_markets(
+def _candle_batches(
+    starts: dict[str, int], end: int
+) -> Iterator[tuple[list[str], int]]:
+    """Group tickers with similar start times within Kalshi's request limits."""
+    tickers = sorted(starts, key=lambda ticker: starts[ticker])
+    while tickers:
+        start = starts[tickers[0]]
+        periods = max(end - start, 0) // DAY_SECONDS + 1
+        size = max(1, min(MAX_BATCH_TICKERS, MAX_BATCH_CANDLES // periods))
+        yield tickers[:size], start
+        tickers = tickers[size:]
+
+
+def _fetch_batch(
+    client: KalshiClient, tickers: list[str], start: int
+) -> dict[str, list[dict]]:
+    """Fetch a batch, isolating a ticker that makes Kalshi reject all of it."""
+    try:
+        return client.get_candlesticks_batch(tickers, start_ts=start)
+    except Exception as exc:
+        rejected = (
+            isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 400
+        )
+        if rejected and len(tickers) > 1:
+            middle = len(tickers) // 2
+            return _fetch_batch(client, tickers[:middle], start) | _fetch_batch(
+                client, tickers[middle:], start
+            )
+        logger.exception("Failed to fetch Kalshi candles for %s", ", ".join(tickers))
+        return {}
+
+
+def _fetch_candles(
+    client: KalshiClient, starts: dict[str, int], archived: set[str]
+) -> Iterator[tuple[str, list[dict] | None]]:
+    """Yield each market's candles, or None if they could not be fetched."""
+    live = {ticker: ts for ticker, ts in starts.items() if ticker not in archived}
+    for tickers, start in _candle_batches(live, int(time.time())):
+        found = _fetch_batch(client, tickers, start)
+        for ticker in tickers:
+            candles = found.get(ticker)
+            if candles is not None:
+                # The batch starts with its oldest market.
+                candles = [c for c in candles if c["end_period_ts"] >= starts[ticker]]
+            yield ticker, candles
+    for ticker in starts.keys() & archived:
+        try:
+            yield (
+                ticker,
+                client.get_historical_candlesticks(ticker, start_ts=starts[ticker]),
+            )
+        except Exception:
+            logger.exception("Failed to fetch archived Kalshi candles for %s", ticker)
+            yield ticker, None
+
+
+def _store_candles(
+    conn: Connection, raw: list[dict], market_id: int, settlement: Market | None
+) -> int:
+    """Commit one market's candles together with its settlement, if any."""
+    candles = [parse_candlestick(c, market_id) for c in raw]
+    if settlement is not None:
+        # The candle endpoint can lag settlement. A successful HTTP response
+        # alone does not confirm coverage of the last trade.
+        final_trade = settlement.last_trade_time
+        if final_trade and not any(c.ts >= final_trade for c in candles):
+            raise ValueError("Candle history does not cover the final trade")
+        if not candles and (settlement.volume or 0) > 0:
+            raise ValueError("No candles returned for a traded settlement")
+    elif not candles:
+        return 0
+    with conn.transaction():
+        count = upsert_candlesticks(conn, candles)
+        if settlement is not None:
+            # Leave the market on the next refresh's watch list if either the
+            # fetch or the final candle transaction fails.
+            upsert_market(conn, settlement)
+    return count
+
+
+def _sync_candles(
     conn: Connection,
     client: KalshiClient,
-    series_ticker: str,
-    market_tickers: list[str],
-    market_ids: list[int],
+    starts: dict[str, int],
+    market_ids: dict[str, int],
     *,
-    connection_factory: ConnectionFactory | None = None,
-    start_times: dict[int, int] | None = None,
-    failed_markets: list[str] | None = None,
-    settlements: dict[int, Market] | None = None,
+    archived: set[str],
+    settlements: dict[str, Market],
+    failures: list[str],
+    connection_factory: ConnectionFactory | None,
 ) -> int:
-    """Commit each market separately so a failed write can be retried."""
+    """Store candles from each market's start time on; return the row count."""
+    if not starts:
+        return 0
     total = 0
-    for ticker, market_id in zip(market_tickers, market_ids, strict=True):
-        try:
-            raw = client.get_candlesticks(
-                series_ticker=series_ticker,
-                market_ticker=ticker,
-                start_ts=(start_times or {}).get(market_id),
-            )
-            candles = [parse_candlestick(c, market_id) for c in raw]
-            settlement = (settlements or {}).get(market_id)
-            if settlement is not None and settlement.last_trade_time is not None:
-                # The candle endpoint can lag settlement. A successful HTTP
-                # response alone does not confirm coverage of the last trade.
-                final_trade = settlement.last_trade_time
-                if not any(c.ts >= final_trade for c in candles):
-                    raise ValueError("Candle history does not cover the final trade")
-            if not candles:
-                if settlement is None:
-                    continue
-                if (settlement.volume or 0) > 0:
-                    raise ValueError("No candles returned for a traded settlement")
-            with (
-                connection_factory() if connection_factory else _writer(conn)
-            ) as write_conn:
-                count = upsert_candlesticks(write_conn, candles)
-                if settlement is not None:
-                    # Leave the market on the next refresh's watch list if
-                    # either the fetch or the final candle transaction fails.
-                    upsert_market(write_conn, settlement)
-            total += count
-        except Exception:
-            logger.exception("Failed to refresh Kalshi candles for %s", ticker)
-            if failed_markets is None:
-                raise
-            failed_markets.append(ticker)
+    with connection_factory() if connection_factory else _writer(conn) as write_conn:
+        for ticker, raw in _fetch_candles(client, starts, archived):
+            try:
+                if raw is None:
+                    raise ValueError("No candle history returned")
+                total += _store_candles(
+                    write_conn, raw, market_ids[ticker], settlements.get(ticker)
+                )
+            except Exception:
+                logger.exception("Failed to refresh Kalshi candles for %s", ticker)
+                failures.append(ticker)
     return total
 
 
-def _filter_markets_missing_candlesticks(
-    conn: Connection,
-    market_tickers: list[str],
-    market_ids: list[int],
-    *,
-    latest: dict[int, datetime] | None = None,
-    closed_at: dict[int, datetime] | None = None,
-) -> tuple[list[str], list[int]]:
-    """Resume incomplete histories, including a missing final trading day."""
-    if latest is None:
-        latest = _latest_candles(conn, market_ids)
-    tickers, ids = [], []
-    for ticker, mid in zip(market_tickers, market_ids, strict=True):
-        close = (closed_at or {}).get(mid)
-        if mid not in latest or (close is not None and latest[mid] < close):
-            tickers.append(ticker)
-            ids.append(mid)
-    return tickers, ids
+def _is_complete(market: Market, latest: datetime | None) -> bool:
+    """Whether stored candles reach the close, including the final trading day."""
+    return latest is not None and (
+        market.close_time is None or latest >= market.close_time
+    )
+
+
+def _traded_since(row: dict, stored: dict | None) -> bool:
+    """Whether the stored last trade may be out of date."""
+    volume = _field(row, "volume", "fp")
+    if volume is not None and float(volume) == 0:
+        return False
+    recent = _field(row, "volume_24h", "fp")
+    if volume is None or recent is None:
+        return True
+    if stored is None or stored["last_trade_time"] is None:
+        return True
+    return stored["volume"] != int(float(volume)) or float(recent) > 0
+
+
+def _reconcile(client: KalshiClient, ticker: str) -> tuple[dict, bool]:
+    """Fetch a market that left the open list, and whether it is archived."""
+    try:
+        return client.get_market(ticker), False
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
+    return client.get_historical_market(ticker), True
 
 
 def _fetch_markets(
     client: KalshiClient,
-    ticker: str,
-    tracked: dict[str, int],
+    series: str,
+    tracked: dict[str, dict],
     failures: list[str],
     *,
     daily: bool,
-) -> list[dict]:
+) -> tuple[list[dict], set[str]]:
+    """Return market rows and the tickers that only the archive knows."""
     if not daily:
-        return client.list_markets(series_ticker=ticker)
+        live = client.list_markets(series_ticker=series)
+        known = {row["ticker"] for row in live}
+        old = [
+            row
+            for row in client.list_historical_markets(series)
+            if row["ticker"] not in known
+        ]
+        return live + old, {row["ticker"] for row in old}
 
-    rows = client.list_markets(series_ticker=ticker, status="active")
+    rows = []
+    for row in client.list_markets(series_ticker=series, status="active"):
+        stored = tracked.get(row["ticker"])
+        rows.append((row, stored, _traded_since(row, stored)))
+    archived = set()
     # Probe only known markets missing from today's open list.
-    for missing in sorted(tracked.keys() - {row["ticker"] for row in rows}):
+    for ticker in sorted(tracked.keys() - {row["ticker"] for row, *_ in rows}):
         try:
-            rows.append(client.get_market(missing))
+            row, is_archived = _reconcile(client, ticker)
         except Exception:
-            logger.exception("Failed to reconcile Kalshi market %s", missing)
-            failures.append(missing)
-    refreshed = []
-    for row in rows:
-        try:
-            latest = client.get_last_trade_time(row["ticker"])
-        except Exception:
-            logger.exception("Failed to fetch last trade for %s", row["ticker"])
-            failures.append(row["ticker"])
+            logger.exception("Failed to reconcile Kalshi market %s", ticker)
+            failures.append(ticker)
             continue
+        if is_archived:
+            archived.add(ticker)
+        # The trades endpoint does not cover the archive.
+        rows.append((row, tracked[ticker], not is_archived))
+
+    refreshed = []
+    for row, stored, look_up in rows:
+        latest = stored["last_trade_time"] if stored else None
+        if look_up:
+            try:
+                latest = client.get_last_trade_time(row["ticker"]) or latest
+            except Exception:
+                logger.exception("Failed to fetch last trade for %s", row["ticker"])
+                failures.append(row["ticker"])
+                continue
         refreshed.append(
             {**row, "last_trade_time": latest or row.get("last_trade_time")}
         )
-    return refreshed
+    return refreshed, archived
 
 
 def _sync(
@@ -304,20 +383,20 @@ def _sync(
             )
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
-                    """SELECT market_ticker, id FROM pm_markets
+                    """SELECT market_ticker, id, volume, last_trade_time
+                       FROM pm_markets
                        WHERE series_id = %s
                          AND status IN ('active', 'closed', 'determined')""",
                     (series_id,),
                 )
-                tracked = {row["market_ticker"]: row["id"] for row in cur.fetchall()}
+                tracked = {row["market_ticker"]: row for row in cur.fetchall()}
             conn.commit()
 
             failures: list[str] = []
-            raw = _fetch_markets(client, ticker, tracked, failures, daily=daily)
-            starts: dict[int, int] = {}
-            candidates: dict[int, str] = {}
-            closed_at: dict[int, datetime] = {}
-            settlements: dict[int, Market] = {}
+            raw, archived = _fetch_markets(
+                client, ticker, tracked, failures, daily=daily
+            )
+            settlements: dict[str, Market] = {}
             markets = [parse_market(row, platform_id, series_id) for row in raw]
             metadata = []
             for market in markets:
@@ -325,46 +404,44 @@ def _sync(
                     market.fomc_meeting_id = meetings.get(market.close_time.date())
                 if market.status == "settled" and market.market_ticker in tracked:
                     # Publish the transition only with its final candles.
-                    settlements[tracked[market.market_ticker]] = market
+                    settlements[market.market_ticker] = market
                 else:
                     metadata.append(market)
 
-            market_ids = tracked | upsert_markets(conn, metadata)
-            for market in markets:
-                if daily or market.status in {"closed", "settled"}:
-                    mid = market_ids[market.market_ticker]
-                    candidates[mid] = market.market_ticker
-                    if market.open_time:
-                        starts[mid] = int(market.open_time.timestamp())
-                    if market.close_time:
-                        closed_at[mid] = market.close_time
-
-            ids = list(candidates)
-            tickers = list(candidates.values())
-            latest = _latest_candles(conn, ids)
+            market_ids = {name: row["id"] for name, row in tracked.items()}
+            market_ids |= upsert_markets(conn, metadata)
+            latest = _latest_candles(
+                conn, [market_ids[m.market_ticker] for m in markets]
+            )
             conn.commit()
-            # Cover a one-day revision window, including the latest stored bar.
-            for mid, last in latest.items():
-                starts[mid] = int((last - timedelta(days=1)).timestamp())
-            if not daily:
+
+            starts: dict[str, int] = {}
+            for market in markets:
+                name = market.market_ticker
+                last = latest.get(market_ids[name])
                 # Always recheck a transition, even with a provisional last bar.
-                tickers, ids = _filter_markets_missing_candlesticks(
-                    conn,
-                    tickers,
-                    ids,
-                    latest={k: v for k, v in latest.items() if k not in settlements},
-                    closed_at=closed_at,
-                )
-            count = _fetch_candlesticks_for_markets(
+                if not daily and (
+                    market.status not in {"closed", "settled"}
+                    or (name not in settlements and _is_complete(market, last))
+                ):
+                    continue
+                if last:
+                    # Cover a one-day revision window and the latest stored bar.
+                    start = last - timedelta(days=1)
+                    starts[name] = int(start.timestamp())
+                elif market.open_time:
+                    starts[name] = int(market.open_time.timestamp())
+                else:
+                    starts[name] = FIRST_MARKET_TS
+            count = _sync_candles(
                 conn,
                 client,
-                ticker,
-                tickers,
-                ids,
-                connection_factory=connection_factory,
-                start_times=starts,
-                failed_markets=failures,
+                starts,
+                market_ids,
+                archived=archived,
                 settlements=settlements,
+                failures=failures,
+                connection_factory=connection_factory,
             )
             summary["series"][ticker] = {
                 "series_id": series_id,
