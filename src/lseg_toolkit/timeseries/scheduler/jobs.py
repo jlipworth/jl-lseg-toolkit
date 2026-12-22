@@ -18,6 +18,7 @@ from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries.cache import (
     DateGap,
     detect_gaps,
+    overlapping_gaps,
 )
 from lseg_toolkit.timeseries.calendars import _schedule
 from lseg_toolkit.timeseries.enums import Granularity
@@ -54,8 +55,10 @@ if TYPE_CHECKING:
     from lseg_toolkit.timeseries.client import LSEGDataClient
 
 from lseg_toolkit.timeseries.storage.fetch_coverage import (
+    SETTLEMENT_DAYS,
     load_fetch_coverage,
     save_fetch_coverage,
+    settled_through,
 )
 
 logger = logging.getLogger(__name__)
@@ -167,9 +170,7 @@ class ExtractionJob:
     ) -> None:
         messages = result.errors[:5]
         if result.instruments_skipped:
-            messages.append(
-                f"{result.instruments_skipped} skipped (paused or awaiting retry)"
-            )
+            messages.append(f"{result.instruments_skipped} skipped (awaiting retry)")
         complete_run(
             conn,
             result.run_id,
@@ -253,62 +254,54 @@ class ExtractionJob:
         return ids
 
     @staticmethod
-    def _gaps(
+    def _is_incomplete(
         conn: psycopg.Connection[dict[str, Any]],
-        spec: InstrumentSpec,
-        instrument_id: int,
-        start: date,
-        end: date,
+        plan: _Plan,
         granularity: Granularity,
-        expected: pd.DatetimeIndex | None,
-        *,
-        refresh_mutable: bool = True,
-    ) -> list[DateGap]:
-        """Read fresh evidence by ID on each side of the transactional writes."""
-        if expected is None:
-            coverage = load_fetch_coverage(conn, instrument_id, granularity, start, end)
-            cached = None
-        else:
-            coverage = None
-            cached = pd.DataFrame(
-                index=load_timestamps(
-                    conn,
-                    spec.symbol,
-                    start,
-                    end,
-                    granularity,
-                    data_shape=spec.data_shape,
-                    instrument_id=instrument_id,
-                )
-            )
-        return detect_gaps(
+    ) -> bool:
+        """Compare stored rows with a known schedule after the writes."""
+        if not plan.gaps or plan.window is None or plan.expected is None:
+            return False
+        stored = load_timestamps(
             conn,
-            spec.symbol,
-            start,
-            end,
+            plan.spec.symbol,
+            *plan.window,
             granularity,
-            expected_timestamps=expected,
-            cached_data=cached,
-            covered_ranges=coverage,
-            refresh_mutable=refresh_mutable,
+            data_shape=plan.spec.data_shape,
+            instrument_id=plan.instrument_id,
         )
+        missing = detect_gaps(
+            conn,
+            plan.spec.symbol,
+            *plan.window,
+            granularity,
+            expected_timestamps=plan.expected,
+            cached_data=pd.DataFrame(index=stored),
+            refresh_mutable=False,
+        )
+        # Judge only what was just requested; covered days are already settled.
+        return bool(overlapping_gaps(missing, plan.gaps))
 
     def _extraction_window(
         self, state: dict | None, lookback_days: int, granularity: Granularity
     ) -> tuple[date, date] | None:
-        """Return the UTC window, or None while paused or awaiting retry."""
+        """Return the UTC window, or None while awaiting retry.
+
+        The window reaches back past the last success because recent values can
+        be published late. Coverage decides which of those days are requested.
+        """
         now = datetime.now(UTC)
         if state:
             retry_at = state.get("next_retry_at")
-            failures = state.get("consecutive_failures") or 0
-            if failures >= self.config.consecutive_failure_threshold or (
-                retry_at is not None and retry_at > now
-            ):
+            if retry_at is not None and retry_at > now:
                 return None
 
         end = now.date()
-        start = (state and state.get("last_success_date")) or end - timedelta(
-            days=lookback_days
+        last_success = state and state.get("last_success_date")
+        start = (
+            min(last_success, end - timedelta(days=SETTLEMENT_DAYS))
+            if last_success
+            else end - timedelta(days=lookback_days)
         )
         if granularity.is_intraday:
             start = max(
@@ -340,7 +333,7 @@ class ExtractionJob:
                 plan.state = states.get(plan.instrument_id)
                 try:
                     self._set_window(plan, job.lookback_days, granularity)
-                    if plan.window and plan.expected is None:
+                    if plan.window:
                         windows[plan.instrument_id] = plan.window
                 except Exception as exc:
                     plan.error = exc
@@ -350,24 +343,14 @@ class ExtractionJob:
             if not plan.window or plan.error:
                 continue
             try:
-                if plan.expected is None:
-                    plan.gaps = detect_gaps(
-                        conn,
-                        plan.spec.symbol,
-                        *plan.window,
-                        granularity,
-                        covered_ranges=coverage[plan.instrument_id],
-                    )
-                else:
-                    with conn.transaction():
-                        plan.gaps = self._gaps(
-                            conn,
-                            plan.spec,
-                            plan.instrument_id,
-                            *plan.window,
-                            granularity,
-                            plan.expected,
-                        )
+                plan.gaps = detect_gaps(
+                    conn,
+                    plan.spec.symbol,
+                    *plan.window,
+                    granularity,
+                    expected_timestamps=plan.expected,
+                    covered_ranges=coverage[plan.instrument_id],
+                )
             except Exception as exc:
                 plan.error = exc
 
@@ -418,6 +401,7 @@ class ExtractionJob:
         spec = plan.spec
         total = 0
         for first, last, df in plan.chunks:
+            frame = df
             if not df.empty:
                 frame = FieldMapper.provider_frame(df, spec.data_shape, spec.ric)
                 rows = save_timeseries(
@@ -431,7 +415,13 @@ class ExtractionJob:
                     raise DataRetrievalError(f"No observations saved for {spec.symbol}")
                 total += rows
             # A genuine empty response also proves the request completed.
-            save_fetch_coverage(conn, plan.instrument_id, granularity, first, last)
+            save_fetch_coverage(
+                conn,
+                plan.instrument_id,
+                granularity,
+                first,
+                settled_through(first, last, pd.to_datetime(frame.index, utc=True)),
+            )
         return total
 
     def _extract_instrument(
@@ -459,13 +449,15 @@ class ExtractionJob:
                     plan.state = get_instrument_state(conn, self.job_id, instrument_id)
                     self._set_window(plan, lookback_days, granularity)
                     if plan.window:
-                        plan.gaps = self._gaps(
+                        plan.gaps = detect_gaps(
                             conn,
-                            spec,
-                            instrument_id,
+                            spec.symbol,
                             *plan.window,
                             granularity,
-                            plan.expected,
+                            expected_timestamps=plan.expected,
+                            covered_ranges=load_fetch_coverage(
+                                conn, instrument_id, granularity, *plan.window
+                            ),
                         )
                 self._fetch_plans([plan], granularity, max_chunk_days)
             if plan.error is not None:
@@ -477,16 +469,7 @@ class ExtractionJob:
             start, end = plan.window
             with conn.transaction():
                 rows = self._save_chunks(conn, plan, granularity)
-                if plan.gaps and self._gaps(
-                    conn,
-                    spec,
-                    instrument_id,
-                    start,
-                    end,
-                    granularity,
-                    plan.expected,
-                    refresh_mutable=False,
-                ):
+                if self._is_incomplete(conn, plan, granularity):
                     raise ValueError(
                         "Requested coverage remains incomplete after fetch"
                     )
@@ -512,14 +495,20 @@ class ExtractionJob:
             failures = (
                 plan.state.get("consecutive_failures", 0) if plan and plan.state else 0
             )
-            retry_delay = self.config.retry_base_delay * 2 ** min(failures, 5)
+            if failures + 1 >= self.config.consecutive_failure_threshold:
+                retry_delay = self.config.failing_retry_delay
+            else:
+                retry_delay = min(
+                    self.config.retry_base_delay * 2 ** min(failures, 5),
+                    self.config.retry_max_delay,
+                )
             upsert_instrument_state(
                 conn,
                 self.job_id,
                 instrument_id,
                 success=False,
                 error_message=str(exc)[:500],
-                retry_delay_seconds=min(retry_delay, self.config.retry_max_delay),
+                retry_delay_seconds=retry_delay,
             )
             return ExtractionResult(
                 instrument_id, spec.symbol, success=False, error=str(exc)

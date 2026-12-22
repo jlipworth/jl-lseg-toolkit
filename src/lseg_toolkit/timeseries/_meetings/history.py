@@ -52,15 +52,21 @@ def build_history[M: BaseMeeting](
     dates: list[date],
     rates: Mapping[date, float | tuple[float, float]] | None,
     make_meeting: Callable[[date], M],
+    *,
+    effective_lag: timedelta = timedelta(0),
 ) -> list[M]:
-    """Align single rates or (upper, lower) pairs without crossing a meeting."""
+    """Align single rates or (upper, lower) pairs without crossing a meeting.
+
+    ``effective_lag`` is how long after the announcement the source first shows
+    the new rate. Observations before then still carry the previous one.
+    """
     days = sorted(set(dates))
     observations = sorted(rates) if rates else []
     meetings = []
     previous = None
     for i, day in enumerate(days):
         meeting = make_meeting(day)
-        index = bisect_left(observations, day)
+        index = bisect_left(observations, day + effective_lag)
         if rates and index < len(observations):
             observed = observations[index]
             if observed - day <= _MAX_DELAY and (

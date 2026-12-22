@@ -322,6 +322,17 @@ def test_missing_optional_contract_cannot_hide_closed_session_holes(symbol):
     connection.assert_not_called()
 
 
+def test_continuous_history_accepts_holiday_without_a_bar():
+    p = pipeline(continuous=True)
+    p.config.start_date = date(2025, 8, 28)
+    p.config.end_date = date(2025, 9, 3)
+    days = pd.to_datetime(["2025-08-28", "2025-08-29", "2025-09-02", "2025-09-03"])
+    front = pd.DataFrame({"close": [100.0] * 4, "volume": [100.0] * 4}, index=days)
+    with patch.object(p, "_store_timeseries", return_value=success()) as store:
+        assert p._build_and_store_continuous("ZN", {"TYZ25": front}).success
+    store.assert_called_once()
+
+
 def test_complete_closed_sessions_store_without_optional_roll():
     p = pipeline(continuous=True)
     p.config.start_date = date(2026, 1, 5)
@@ -400,7 +411,9 @@ def test_distinct_adjustments_and_cached_calendar():
     p = pipeline(continuous=True)
     p.config.start_date = p.config.end_date = date(2026, 1, 2)
     with (
-        patch("lseg_toolkit.timeseries.pipeline.sessions_in_range") as calendar,
+        patch(
+            "lseg_toolkit.timeseries.pipeline.treasury_sessions_in_range"
+        ) as calendar,
         patch.object(p, "_store_timeseries", return_value=success()) as store,
     ):
         calendar.return_value = frame().index
@@ -411,7 +424,7 @@ def test_distinct_adjustments_and_cached_calendar():
             p.config.continuous_type = adjustment
             assert p._build_and_store_continuous("TYc1", {"TYH26": frame()}).success
         assert len({call.kwargs["symbol"] for call in store.call_args_list}) == 2
-        calendar.assert_called_once_with("CME", p.config.start_date, p.config.end_date)
+        calendar.assert_called_once_with(p.config.start_date, p.config.end_date)
 
 
 @pytest.mark.parametrize("prices", [[None, None], [100, None]])

@@ -19,6 +19,13 @@ All notable changes to this project are documented here.
 - Repo examples/docs now avoid stale flags and outdated schema/table names
 
 ### Fixed
+- Long intraday requests no longer lose their oldest bars to an SDK paging bug
+- Treasury futures no longer fail on holidays or on a single bar LSEG does not have
+- Bars fetched before the session closed are refreshed once it has
+- Fixings published after the run that first asked for them are now stored
+- Repeatedly failing instruments are retried daily instead of being paused forever
+- FOMC decisions use the rate effective the day after the statement
+- `pytest` no longer runs live tests by default, and none of them write to a configured database
 - Removed stale CLI/documentation references such as nonexistent `--db` / `--ric` examples
 - Archived implementation-plan / roadmap docs that had become historical rather than active guidance
 - Reconciled bond-futures mapping docs with current code in `timeseries/constants.py`

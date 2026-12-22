@@ -143,6 +143,28 @@ def postgres_dsn():
 
 
 @pytest.fixture
+def ambient_postgres(postgres_dsn, monkeypatch):
+    """Point code that reads TSDB_* settings at the disposable database."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    from lseg_toolkit.timeseries.storage.connection import close_pool
+
+    settings = conninfo_to_dict(postgres_dsn)
+    for name, key in {
+        "HOST": "host",
+        "PORT": "port",
+        "DATABASE": "dbname",
+        "USER": "user",
+        "PASSWORD": "password",
+    }.items():
+        monkeypatch.setenv(f"TSDB_{name}", str(settings[key]))
+    monkeypatch.delenv("TSDB_SSLMODE", raising=False)
+    close_pool()
+    yield postgres_dsn
+    close_pool()
+
+
+@pytest.fixture
 def db_conn(postgres_dsn):
     import psycopg
     from psycopg.rows import dict_row

@@ -8,14 +8,14 @@ This document describes the test workflow for `jl-lseg-toolkit`.
 # Exact local mirror of Woodpecker CI
 make ci-local
 
-# All tests (includes integration; requires LSEG Workspace)
+# Offline tests (the default; integration tests are deselected)
 uv run pytest tests/ --no-cov
 
-# Unit-test CI slice only
-uv run pytest tests/ -m "not integration" --no-cov
+# Integration tests only (LSEG Workspace, and Docker for the storage tests)
+uv run pytest tests/ -m integration --no-cov -v
 
-# Integration tests only
-uv run pytest tests/ -m "integration" -v
+# Everything
+uv run pytest tests/ -m "" --no-cov
 ```
 
 ## What CI actually runs

@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -37,6 +38,7 @@ from lseg_toolkit.timeseries import storage
 from lseg_toolkit.timeseries._registry import InstrumentRegistry as InstrumentRegistry
 from lseg_toolkit.timeseries._registry import get_registry as get_registry
 from lseg_toolkit.timeseries.calendars import _schedule as _schedule
+from lseg_toolkit.timeseries.calendars import unexplained_sessions
 from lseg_toolkit.timeseries.client import LSEGDataClient, get_client
 from lseg_toolkit.timeseries.constants import (
     TREASURY_FUTURES_MAPPING as TREASURY_FUTURES_MAPPING,
@@ -70,6 +72,7 @@ from lseg_toolkit.timeseries.storage import (
 from lseg_toolkit.timeseries.storage.fetch_coverage import (
     load_fetch_coverage,
     save_fetch_coverage,
+    settled_through,
 )
 from lseg_toolkit.timeseries.storage.types import SHAPES
 
@@ -193,7 +196,10 @@ def _scheduled_gaps(
     actual = pd.DatetimeIndex(pd.to_datetime(actual_index, utc=True))
     if granularity == Granularity.DAILY:
         expected, actual = expected.normalize(), actual.normalize()
-    missing = set(expected.difference(actual).date)
+    if granularity == Granularity.DAILY and not refresh_mutable:
+        missing = set(unexplained_sessions(expected, actual).date)
+    else:
+        missing = set(expected.difference(actual).date)
     if refresh_mutable and end_date >= today:
         missing.update(pd.date_range(max(start_date, today), end_date).date)
     missing_days = sorted(missing)
@@ -221,10 +227,14 @@ def detect_gaps(
 ) -> list[DateGap]:
     """Find missing coverage, never infer trading sessions from weekdays alone.
 
-    Daily Treasury futures use the CME calendar. Other markets can supply an
-    exchange calendar, or exact expected timestamps for intraday bars. Without
-    a known schedule, use successful request intervals (including empty results),
-    never min/max rows. Absent coverage metadata, refetch the request.
+    Daily Treasury futures use the sessions CME and NYSE share. Other markets can
+    supply an exchange calendar, or exact expected timestamps for intraday bars.
+
+    Request planning passes ``covered_ranges``: a stored row alone may be a bar
+    fetched before its session closed. A known schedule then only drops ranges
+    without any session. With a schedule and no ``covered_ranges``, compare the
+    stored rows against it instead. Without a schedule, always use successful
+    request intervals (including empty results), never min/max rows.
     All returned gaps are clamped to the requested range.
     """
     if start_date > end_date:
@@ -237,6 +247,10 @@ def detect_gaps(
     if expected_timestamps is None:
         expected_timestamps = _schedule(
             symbol, start_date, end_date, granularity, exchange_calendar
+        )
+    if expected_timestamps is not None and covered_ranges is not None:
+        return _planned_gaps(
+            start_date, end_date, covered_ranges, expected_timestamps, today
         )
     if expected_timestamps is not None:
         actual_index = (
@@ -266,6 +280,15 @@ def detect_gaps(
     return _uncovered_ranges(start_date, end_date, covered_ranges, today)
 
 
+def overlapping_gaps(missing: list[DateGap], fetched: list[DateGap]) -> list[DateGap]:
+    """Keep missing ranges that intersect a range just requested."""
+    return [
+        gap
+        for gap in missing
+        if any(gap.start <= other.end and other.start <= gap.end for other in fetched)
+    ]
+
+
 def _uncovered_ranges(
     start_date: date,
     end_date: date,
@@ -286,6 +309,26 @@ def _uncovered_ranges(
     if cursor <= end_date:
         gaps.append(DateGap(cursor, end_date))
     return gaps
+
+
+def _planned_gaps(
+    start_date: date,
+    end_date: date,
+    covered_ranges: list[tuple[date, date]],
+    expected: pd.DatetimeIndex | None,
+    today: date,
+) -> list[DateGap]:
+    """Drop uncovered ranges in which a known schedule has no session."""
+    gaps = _uncovered_ranges(start_date, end_date, covered_ranges, today)
+    if expected is None:
+        return gaps
+    days = sorted(set(pd.DatetimeIndex(pd.to_datetime(expected, utc=True)).date))
+    return [
+        gap
+        for gap in gaps
+        if gap.end >= today
+        or bisect_left(days, gap.start) < bisect_right(days, gap.end)
+    ]
 
 
 @dataclass
@@ -501,7 +544,7 @@ class DataCache:
                 FetchStatus.FROM_CACHE,
                 state.cached,
                 rows_from_cache=len(state.cached),
-                coverage_verified=state.expected is not None,
+                coverage_verified=self._has_every_session(state, state.cached),
             )
 
         fetched, errors = state.fetched, state.errors
@@ -554,7 +597,7 @@ class DataCache:
                 provider = instrument["lseg_ric"]
             coverage = (
                 load_fetch_coverage(conn, instrument_id, granularity, start, end)
-                if instrument_id is not None and expected is None
+                if instrument_id is not None
                 else []
             )
             cached = (
@@ -573,13 +616,7 @@ class DataCache:
 
         cached = _clamp_frame(cached, start, end)
         today = datetime.now(UTC).date()
-        gaps = (
-            _uncovered_ranges(start, end, coverage, today)
-            if expected is None
-            else _scheduled_gaps(
-                expected, cached.index, start, end, granularity, today, True
-            )
-        )
+        gaps = _planned_gaps(start, end, coverage, expected, today)
         return _CacheState(
             ric,
             start,
@@ -645,11 +682,28 @@ class DataCache:
                 # A successful empty response is evidence for unknown schedules.
                 if complete or state.expected is None:
                     save_fetch_coverage(
-                        conn, instrument_id, state.granularity, gap.start, gap.end
+                        conn,
+                        instrument_id,
+                        state.granularity,
+                        gap.start,
+                        settled_through(gap.start, gap.end, frame.index),
                     )
 
     @staticmethod
+    def _has_every_session(state: _CacheState, frame: pd.DataFrame) -> bool:
+        """Whether every closed session of a known schedule has a row."""
+        if state.expected is None:
+            return False
+        expected = pd.DatetimeIndex(pd.to_datetime(state.expected, utc=True))
+        actual = pd.DatetimeIndex(pd.to_datetime(frame.index, utc=True))
+        if state.granularity == Granularity.DAILY:
+            expected, actual = expected.normalize(), actual.normalize()
+        closed = expected[expected.date < datetime.now(UTC).date()]
+        return bool(closed.isin(actual).all())
+
+    @classmethod
     def _merge_and_finalize(
+        cls,
         state: _CacheState,
         fetched: list[tuple[DateGap, pd.DataFrame]],
         errors: list[str],
@@ -666,17 +720,21 @@ class DataCache:
             if not combined.index.is_monotonic_increasing:
                 combined = combined.sort_index()
 
+        # Judge only what was just requested; covered days are already settled.
         if (
             not errors
             and state.expected is not None
-            and _scheduled_gaps(
-                state.expected,
-                combined.index,
-                state.start,
-                state.end,
-                state.granularity,
-                datetime.now(UTC).date(),
-                False,
+            and overlapping_gaps(
+                _scheduled_gaps(
+                    state.expected,
+                    combined.index,
+                    state.start,
+                    state.end,
+                    state.granularity,
+                    datetime.now(UTC).date(),
+                    False,
+                ),
+                state.gaps,
             )
         ):
             errors.append("Requested coverage remains incomplete after fetch")
@@ -693,7 +751,7 @@ class DataCache:
             combined,
             rows_fetched=rows_fetched,
             rows_from_cache=len(state.cached),
-            coverage_verified=state.expected is not None and not errors,
+            coverage_verified=not errors and cls._has_every_session(state, combined),
             complete=not errors,
             error="; ".join(errors) or None,
         )

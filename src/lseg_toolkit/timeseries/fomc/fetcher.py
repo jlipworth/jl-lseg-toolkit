@@ -116,6 +116,8 @@ def build_fomc_meetings(
             has_presser=True,
             source="fedtools",
         ),
+        # FRED dates a new target range from the day after the statement.
+        effective_lag=timedelta(days=1),
     )
 
 

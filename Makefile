@@ -14,7 +14,7 @@ install:  ## Install dependencies via uv
 install-hooks:  ## Install git pre-commit hooks for this clone
 	uv run --group test pre-commit install
 
-test:  ## Run all tests
+test:  ## Run offline tests
 	uv run pytest tests/ -v
 
 test-quick:  ## Run tests without coverage

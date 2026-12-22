@@ -112,9 +112,10 @@ testpaths = ["tests"]
 python_files = ["test_*.py", "*_test.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = "-v --cov=src --cov-report=html --cov-report=term"
+# Live tests run only on request: pytest -m integration
+addopts = "-v -m 'not integration' --cov=src --cov-report=html --cov-report=term"
 markers = [
-    "integration: tests that call live external services and stay opt-in in CI",
+    "integration: tests that call live services or start Docker; deselected by default",
     "unit: pure unit tests with no external I/O",
     "slow: long-running tests",
 ]

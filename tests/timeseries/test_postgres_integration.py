@@ -5,7 +5,7 @@ ordinary table semantics, not TimescaleDB extension/compression policies.
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from threading import Barrier
 from unittest.mock import MagicMock
 
@@ -259,3 +259,81 @@ def test_continuous_registration_copy_conflicts_and_roll_retries(
         first = save_roll_event(conn, "ZN", *values)
         assert save_roll_event(conn, "ZN", *values) == first
         assert len(get_roll_events(conn, "ZN")) == 1
+
+
+def test_late_fixing_is_stored_by_a_later_run(postgres_dsn, monkeypatch):
+    today = datetime.now(UTC).date()
+    days = [d.date() for d in pd.bdate_range(today - timedelta(days=9), today)]
+    days = [day for day in days if day < today]
+    spec = InstrumentSpec("SOFR", "USDSOFR=", AssetClass.FIXING, DataShape.FIXING)
+    row = {"granularity": "daily", "lookback_days": 9, "max_chunk_days": 30}
+    published = days[:-1]
+    with psycopg.connect(postgres_dsn, row_factory=dict_row) as conn:
+        instrument = save_instrument(
+            conn, "SOFR", "", AssetClass.FIXING, "USDSOFR=", data_shape=DataShape.FIXING
+        )
+        job_id = create_job(
+            conn, "fixings", "benchmark_fixings", "daily", "0 22 * * mon-fri"
+        )
+        conn.commit()
+        job = ExtractionJob(job_id, MagicMock(), SchedulerConfig())
+
+        def fetch(_spec, first, last, _granularity):
+            wanted = [day for day in published if first <= day <= last]
+            return pd.DataFrame(
+                {"FIXING_1": [4.17] * len(wanted)}, index=pd.to_datetime(wanted)
+            )
+
+        monkeypatch.setattr(job, "_fetch_timeseries", fetch)
+        assert job._extract_instrument(conn, spec, instrument, row).success
+        published = days  # The last value appears after the first run.
+        assert job._extract_instrument(conn, spec, instrument, row).success
+        assert list(load_timeseries(conn, "SOFR").index.date) == days
+
+
+def test_cache_replaces_a_partial_bar_and_accepts_an_isolated_hole(
+    ambient_postgres, monkeypatch
+):
+    from lseg_toolkit.timeseries.cache import CacheConfig, DataCache
+
+    start, end = date(2025, 6, 16), date(2025, 6, 23)
+    with psycopg.connect(ambient_postgres, row_factory=dict_row) as conn:
+        instrument = save_instrument(conn, "ZB", "", AssetClass.BOND_FUTURES, "USc1")
+        partial = pd.DataFrame({"close": [1.0]}, index=pd.to_datetime([end]))
+        save_timeseries(conn, instrument, partial)
+    # LSEG has no USc1 bar for 2025-06-18, and 2025-06-19 is a holiday.
+    index = pd.to_datetime(["2025-06-16", "2025-06-17", "2025-06-20", "2025-06-23"])
+    provider = MagicMock(
+        return_value=pd.DataFrame({"TRDPRC_1": [2.0] * 4}, index=index)
+    )
+    with DataCache(CacheConfig(validate_instruments=False), MagicMock()) as cache:
+        monkeypatch.setattr(cache, "_fetch_from_lseg", provider)
+        for _ in range(2):
+            assert cache.get_or_fetch("ZB", start, end).close.tolist() == [2.0] * 4
+    provider.assert_called_once()
+
+
+def test_fomc_resync_corrects_a_stored_decision(db_conn):
+    from lseg_toolkit.timeseries.fomc.fetcher import build_fomc_meetings
+    from lseg_toolkit.timeseries.fomc.models import FOMCMeeting
+    from lseg_toolkit.timeseries.fomc.storage import (
+        get_fomc_meeting_by_date,
+        upsert_fomc_meetings,
+    )
+
+    july, september = date(2024, 7, 31), date(2024, 9, 18)
+    wrong = FOMCMeeting(
+        meeting_date=september,
+        rate_upper=5.5,
+        rate_lower=5.25,
+        rate_change_bps=0,
+        decision="hold",
+        source="fedtools",
+    )
+    upsert_fomc_meetings(db_conn, [wrong])
+    rates = {date(2024, 8, 1): 5.5, september: 5.5, date(2024, 9, 19): 5.0}
+    rows = [{"date": d, "upper": u, "lower": u - 0.25} for d, u in rates.items()]
+    upsert_fomc_meetings(db_conn, build_fomc_meetings([july, september], rows))
+    stored = get_fomc_meeting_by_date(db_conn, september)
+    assert (stored["decision"], stored["rate_change_bps"]) == ("cut", -50)
+    assert float(stored["rate_upper"]) == 5.0

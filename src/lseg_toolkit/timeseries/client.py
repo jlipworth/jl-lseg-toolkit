@@ -15,7 +15,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from functools import wraps
 from itertools import batched
 from typing import TypeVar
@@ -34,6 +34,34 @@ from lseg_toolkit.timeseries.constants import VALID_INTERVALS
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+# Days of bars that fit in one provider page at 24 hours a day (measured
+# 2026-12-22). The SDK compares timedelta.seconds, not total_seconds(), when it
+# decides whether to fetch another page, so a longer request can silently lose
+# its oldest bars.
+_PAGE_DAYS = {"1min": 30, "5min": 90, "10min": 90, "30min": 90, "hourly": 90}
+
+
+def _page_windows(start: str, end: str, interval: str) -> list[tuple[str, str]]:
+    """Split an intraday request so that no window needs a second page."""
+    days = _PAGE_DAYS.get(interval)
+    if days is None:
+        return [(start, end)]
+    size, step = timedelta(days=days), timedelta(seconds=1)
+    first, last = datetime.fromisoformat(start), datetime.fromisoformat(end)
+    if first.tzinfo is None or last.tzinfo is None:
+        # Compare mixed inputs as UTC, the timezone LSEG assumes.
+        first = first.replace(tzinfo=first.tzinfo or UTC)
+        last = last.replace(tzinfo=last.tzinfo or UTC)
+    if last - first < size:
+        return [(start, end)]
+    windows = []
+    while first <= last:
+        stop = min(first + size - step, last)
+        windows.append((first.isoformat(), stop.isoformat()))
+        first = stop + step
+    return windows
+
 
 # LSEG's default session is process-global. Serialize calls and lifecycle changes;
 # per-client locks alone cannot protect the shared SDK session.
@@ -359,6 +387,25 @@ class LSEGDataClient:
                 interval,
                 raise_on_none=raise_on_none,
             )
+
+        windows = _page_windows(start, end, interval)
+        if len(windows) > 1:
+            pages: list[pd.DataFrame] = []
+            for window_start, window_end in windows:
+                page = self.get_history(
+                    rics,
+                    window_start,
+                    window_end,
+                    fields,
+                    interval,
+                    raise_on_none=raise_on_none,
+                )
+                if page.empty:
+                    continue
+                if len(rics) > 1:
+                    page = _align_history_batch(page, rics, pages[0] if pages else None)
+                pages.append(page)
+            return pd.concat(pages) if pages else pd.DataFrame()
 
         def _fetch() -> pd.DataFrame:
             df = rd.get_history(
