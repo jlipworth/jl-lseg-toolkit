@@ -8,16 +8,21 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
+import psycopg
 
 from lseg_toolkit.timeseries._contracts import futures_root
 from lseg_toolkit.timeseries._registry import get_registry
+from lseg_toolkit.timeseries.cache import DateGap, detect_gaps, overlapping_gaps
 from lseg_toolkit.timeseries.calendars import (
+    _schedule,
     treasury_sessions_in_range,
     unexplained_sessions,
 )
@@ -39,12 +44,9 @@ from lseg_toolkit.timeseries.fed_funds.extraction import (
 )
 from lseg_toolkit.timeseries.fetch import (
     GOVT_YIELD_SYMBOL_PATTERN,
-    fetch_batch_history,
-    fetch_fras,
     fetch_futures,
-    fetch_fx,
-    fetch_govt_yields,
-    fetch_ois,
+    fetch_grouped_history,
+    fetch_single_history,
     get_bond_contract_chain,
     parse_govt_yield_symbol,
     resolve_ric,
@@ -53,10 +55,18 @@ from lseg_toolkit.timeseries.models import RollEvent
 from lseg_toolkit.timeseries.rolling import build_continuous
 from lseg_toolkit.timeseries.storage import (
     get_connection,
+    get_data_shape,
+    get_instrument,
+    load_timestamps,
     log_extraction,
     save_instrument,
     save_roll_events,
     save_timeseries,
+)
+from lseg_toolkit.timeseries.storage.fetch_coverage import (
+    load_fetch_coverage,
+    save_fetch_coverage,
+    settled_through,
 )
 from lseg_toolkit.timeseries.storage.field_mapping import FieldMapper
 
@@ -85,6 +95,21 @@ class ExtractionResult:
     error: str | None = None
     roll_events: int = 0
     parquet_path: Path | None = None
+    up_to_date: bool = False  # Every requested date was already stored
+
+
+@dataclass
+class _Target:
+    """One vendor series to extract, and the ranges still to be requested."""
+
+    symbol: str
+    ric: str
+    asset_class: AssetClass
+    details: dict[str, Any] = field(default_factory=dict)
+    expected: pd.DatetimeIndex | None = None
+    gaps: list[DateGap] = field(default_factory=list)
+    fetched: list[tuple[DateGap, pd.DataFrame]] = field(default_factory=list)
+    error: Exception | None = None
 
 
 def _failure(symbol: str, error: str) -> ExtractionResult:
@@ -118,7 +143,7 @@ class TimeSeriesExtractionPipeline:
 
     Orchestrates the full workflow:
     1. Resolve symbols to LSEG RICs
-    2. Fetch time series data
+    2. Fetch the dates that are not stored yet (all of them with ``refresh``)
     3. Build continuous contracts (optional)
     4. Store to TimescaleDB
     5. Export to Parquet (optional)
@@ -236,55 +261,31 @@ class TimeSeriesExtractionPipeline:
 
     def _extract_stir_futures(self) -> list[ExtractionResult]:
         """Extract STIR futures. Currently supports Fed Funds continuous ranks."""
-        results: list[ExtractionResult] = []
-
-        interval = self.config.granularity
-        symbols = [
-            (symbol, parse_ff_continuous_rank(symbol)) for symbol in self.config.symbols
-        ]
-        rics = [f"FFc{rank}" for _, rank in symbols if rank is not None]
-        supported = interval in (Granularity.DAILY, Granularity.HOURLY)
-        strip = (
-            fetch_batch_history(
-                get_client(),
-                rics,
-                self.config.start_date,
-                self.config.end_date,
-                interval,
-            )
-            if supported and rics
-            else {}
-        )
-
-        for symbol, rank in symbols:
+        supported = self.config.granularity in (Granularity.DAILY, Granularity.HOURLY)
+        items: list[_Target | ExtractionResult] = []
+        for symbol in self.config.symbols:
+            rank = parse_ff_continuous_rank(symbol)
             if rank is None:
-                results.append(_failure(symbol, "Unsupported STIR symbol or rank"))
+                items.append(_failure(symbol, "Unsupported STIR symbol or rank"))
                 continue
             canonical = get_ff_continuous_symbol(rank)
             if not supported:
-                results.append(
+                items.append(
                     _failure(
                         canonical, "Fed Funds supports only daily/hourly extraction"
                     )
                 )
                 continue
-            df = strip[f"FFc{rank}"]
-            if isinstance(df, Exception):
-                results.append(_failure(canonical, str(df)))
-                continue
-            results.append(
-                self._store_timeseries(
-                    symbol=canonical,
-                    df=df,
-                    asset_class=AssetClass.STIR_FUTURES,
-                    ric=f"FFc{rank}",
-                    name=get_ff_display_name(rank),
-                    underlying="FF",
-                    exchange="CME",
-                    continuous_type="continuous",
-                )
+            details = {
+                "name": get_ff_display_name(rank),
+                "underlying": "FF",
+                "exchange": "CME",
+                "continuous_type": "continuous",
+            }
+            items.append(
+                _Target(canonical, f"FFc{rank}", AssetClass.STIR_FUTURES, details)
             )
-        return results
+        return self._extract_targets(items)
 
     def _extract_futures(self) -> list[ExtractionResult]:
         """Extract futures data."""
@@ -327,33 +328,21 @@ class TimeSeriesExtractionPipeline:
                 results.append(result)
         else:
             registry = get_registry()
-            # Pass direct RICs for aliases outside fetch_futures' exchange map.
-            requests = {
-                symbol: registry.provider_ric(symbol)
-                if symbol == "HSI_FUT" or symbol in STIR_CME_TO_LSEG
-                else symbol
-                for symbol in self.config.symbols
-            }
-            with timer("Fetching futures data", self.verbose):
-                data = fetch_futures(
-                    list(requests.values()),
-                    self.config.start_date,
-                    self.config.end_date,
-                    self.config.granularity,
-                    continuous=True,
-                )
+            targets = []
             for symbol in self.config.symbols:
-                request = requests[symbol]
+                # Resolve aliases outside the exchange map through the registry.
+                known = symbol == "HSI_FUT" or symbol in STIR_CME_TO_LSEG
+                request = registry.provider_ric(symbol) if known else symbol
                 ric = resolve_ric(request, AssetClass.BOND_FUTURES)
                 asset = registry.get_asset_class(f"{futures_root(ric)}c1")
-                results.append(
-                    self._store_timeseries(
-                        symbol="HSI_FUT" if symbol == "HSI" else symbol,
-                        df=data.get(request, pd.DataFrame()),
-                        asset_class=asset or AssetClass.BOND_FUTURES,
-                        ric=ric,
+                targets.append(
+                    _Target(
+                        "HSI_FUT" if symbol == "HSI" else symbol,
+                        ric,
+                        asset or AssetClass.BOND_FUTURES,
                     )
                 )
+            results = self._extract_targets(targets)
 
         return results
 
@@ -438,29 +427,17 @@ class TimeSeriesExtractionPipeline:
 
     def _extract_fx(self) -> list[ExtractionResult]:
         """Extract FX data."""
-        results: list[ExtractionResult] = []
-
-        with timer("Fetching FX data", self.verbose):
-            data = fetch_fx(
-                self.config.symbols,
-                self.config.start_date,
-                self.config.end_date,
-                self.config.granularity,
-            )
-
-        for pair in self.config.symbols:
-            df = data.get(pair, pd.DataFrame())
-            result = self._store_timeseries(
-                symbol=pair,
-                df=df,
-                asset_class=AssetClass.FX_SPOT,
-                ric=resolve_ric(pair, AssetClass.FX_SPOT),
-                base_currency=pair[:3],
-                quote_currency=pair[3:6],
-            )
-            results.append(result)
-
-        return results
+        return self._extract_targets(
+            [
+                _Target(
+                    pair,
+                    resolve_ric(pair, AssetClass.FX_SPOT),
+                    AssetClass.FX_SPOT,
+                    {"base_currency": pair[:3], "quote_currency": pair[3:6]},
+                )
+                for pair in self.config.symbols
+            ]
+        )
 
     def _extract_ois(self) -> list[ExtractionResult]:
         return self._extract_usd_rates(AssetClass.OIS)
@@ -473,28 +450,19 @@ class TimeSeriesExtractionPipeline:
             return self._daily_only_failures()
         is_ois = asset_class == AssetClass.OIS
         suffix = "OIS" if is_ois else "F"
-        fetch = fetch_ois if is_ois else fetch_fras
         get_ric = get_ois_ric if is_ois else get_fra_ric
-        tenors = [
-            symbol.upper().removesuffix("=").removeprefix("USD").removesuffix(suffix)
-            for symbol in self.config.symbols
-        ]
-        data = fetch("USD", tenors, self.config.start_date, self.config.end_date)
-        results = []
-        for tenor in tenors:
+        targets = []
+        for symbol in self.config.symbols:
+            tenor = symbol.upper().removesuffix("=").removeprefix("USD")
+            tenor = tenor.removesuffix(suffix)
             ric = get_ric("USD", tenor)
-            results.append(
-                self._store_timeseries(
-                    symbol=ric.removesuffix("="),
-                    df=data.get(tenor, pd.DataFrame()),
-                    asset_class=asset_class,
-                    ric=ric,
-                    currency="USD",
-                    tenor=tenor,
-                    reference_rate="SOFR" if is_ois else None,
-                )
-            )
-        return results
+            details = {
+                "currency": "USD",
+                "tenor": tenor,
+                "reference_rate": "SOFR" if is_ois else None,
+            }
+            targets.append(_Target(ric.removesuffix("="), ric, asset_class, details))
+        return self._extract_targets(targets)
 
     def _daily_only_failures(self) -> list[ExtractionResult]:
         return [
@@ -504,37 +472,158 @@ class TimeSeriesExtractionPipeline:
 
     def _extract_treasury_yields(self) -> list[ExtractionResult]:
         """Extract government yield curves, defaulting bare tenors to US Treasuries."""
-        results: list[ExtractionResult] = []
-
         if self.config.granularity != Granularity.DAILY:
             return self._daily_only_failures()
-        with timer("Fetching Treasury yield data", self.verbose):
-            data = fetch_govt_yields(
-                self.config.symbols,
-                self.config.start_date,
-                self.config.end_date,
-            )
-
+        targets = []
         for configured_symbol in self.config.symbols:
             country, tenor, symbol, ric = parse_govt_yield_symbol(configured_symbol)
-            df = data.get(symbol, pd.DataFrame())
-            result = self._store_timeseries(
-                symbol=symbol,
-                df=df,
-                asset_class=AssetClass.GOVT_YIELD,
-                ric=ric,
-                country=country,
-                tenor=tenor,
-            )
-            results.append(result)
-
-        return results
+            details = {"country": country, "tenor": tenor}
+            targets.append(_Target(symbol, ric, AssetClass.GOVT_YIELD, details))
+        return self._extract_targets(targets)
 
     def _extract_generic(self) -> list[ExtractionResult]:
         return [
             _failure(symbol, f"Unsupported asset class: {self.config.asset_class}")
             for symbol in self.config.symbols
         ]
+
+    def _extract_targets(
+        self, items: Sequence[_Target | ExtractionResult]
+    ) -> list[ExtractionResult]:
+        """Request and store what is missing, passing results through in order."""
+        targets = [item for item in items if isinstance(item, _Target)]
+        try:
+            self._plan(targets)
+        except Exception as exc:
+            # Without the database there is nowhere to put the data.
+            logger.error("Failed to read stored coverage: %s", exc)
+            return [
+                _failure(item.symbol, str(exc)) if isinstance(item, _Target) else item
+                for item in items
+            ]
+        with timer("Fetching data", self.verbose and any(t.gaps for t in targets)):
+            self._fetch(targets)
+        return [
+            self._store_target(item) if isinstance(item, _Target) else item
+            for item in items
+        ]
+
+    def _plan(self, targets: list[_Target]) -> None:
+        """Leave out dates that a settled request has already covered."""
+        config = self.config
+        window = config.start_date, config.end_date
+        for target in targets:
+            target.expected = _schedule(
+                target.symbol, *window, config.granularity, None
+            )
+            target.gaps = [DateGap(*window)]
+        if config.refresh or not targets:
+            return
+        with get_connection() as conn:
+            for target in targets:
+                instrument = get_instrument(conn, target.symbol)
+                if instrument is None:
+                    continue
+                target.gaps = detect_gaps(
+                    conn,
+                    target.symbol,
+                    *window,
+                    config.granularity,
+                    expected_timestamps=target.expected,
+                    covered_ranges=load_fetch_coverage(
+                        conn, instrument["id"], config.granularity, *window
+                    ),
+                )
+
+    def _fetch(self, targets: list[_Target]) -> None:
+        requests = [
+            (target, target.ric, gap.start, gap.end)
+            for target in targets
+            for gap in target.gaps
+        ]
+        if not requests:
+            return
+        client = get_client()
+
+        def fetch_one(
+            target: _Target, first: date, last: date, interval: Granularity
+        ) -> pd.DataFrame:
+            return fetch_single_history(client, target.ric, first, last, interval)
+
+        for target, first, last, raw in fetch_grouped_history(
+            client,
+            requests,
+            self.config.granularity,
+            pending=lambda target: target.error is None,
+            fetch_one=fetch_one,
+        ):
+            try:
+                if isinstance(raw, Exception):
+                    raise raw
+                shape = get_data_shape(target.asset_class)
+                frame = FieldMapper.provider_frame(raw, shape, target.ric)
+                target.fetched.append((DateGap(first, last), frame))
+            except Exception as exc:
+                logger.warning("Failed to fetch %s: %s", target.symbol, exc)
+                target.error = exc
+
+    def _store_target(self, target: _Target) -> ExtractionResult:
+        if target.error is not None:
+            return _failure(target.symbol, str(target.error))
+        if not target.gaps:
+            return ExtractionResult(target.symbol, 0, None, None, True, up_to_date=True)
+        frames = [frame for _, frame in target.fetched if not frame.empty]
+        return self._store_timeseries(
+            symbol=target.symbol,
+            df=pd.concat(frames) if frames else pd.DataFrame(),
+            asset_class=target.asset_class,
+            ric=target.ric,
+            target=target,
+            **target.details,
+        )
+
+    def _save_coverage(
+        self,
+        conn: psycopg.Connection[dict[str, Any]],
+        instrument_id: int,
+        target: _Target,
+    ) -> None:
+        """Mark the fetched ranges as stored, unless known sessions are missing."""
+        window = self.config.start_date, self.config.end_date
+        granularity = self.config.granularity
+        if target.expected is not None:
+            stored = load_timestamps(
+                conn,
+                target.symbol,
+                *window,
+                granularity,
+                data_shape=get_data_shape(target.asset_class),
+                instrument_id=instrument_id,
+            )
+            missing = detect_gaps(
+                conn,
+                target.symbol,
+                *window,
+                granularity,
+                expected_timestamps=target.expected,
+                cached_data=pd.DataFrame(index=stored),
+                refresh_mutable=False,
+            )
+            if missing := overlapping_gaps(missing, target.gaps):
+                logger.warning(
+                    "%s has no data for %s sessions between %s and %s; "
+                    "the next run will request them again",
+                    target.symbol,
+                    len(missing),
+                    missing[0].start,
+                    missing[-1].end,
+                )
+                return
+        for gap, frame in target.fetched:
+            settled = settled_through(
+                gap.start, gap.end, pd.to_datetime(frame.index, utc=True)
+            )
+            save_fetch_coverage(conn, instrument_id, granularity, gap.start, settled)
 
     def _store_timeseries(
         self,
@@ -543,10 +632,17 @@ class TimeSeriesExtractionPipeline:
         asset_class: AssetClass,
         ric: str,
         roll_events: list[RollEvent] | None = None,
+        target: _Target | None = None,
         **kwargs,
     ) -> ExtractionResult:
-        """Store time series data to database."""
-        if df.empty:
+        """Store observations and, for a vendor series, the ranges they cover."""
+        first, last = self.config.start_date, self.config.end_date
+        if target is not None:
+            first, last = target.gaps[0].start, target.gaps[-1].end
+        if df.empty and (
+            target is None
+            or (first, last) == (self.config.start_date, self.config.end_date)
+        ):
             return _failure(symbol, "No data returned")
 
         try:
@@ -562,15 +658,16 @@ class TimeSeriesExtractionPipeline:
                     **kwargs,
                 )
 
-                # Save time series
-                rows = save_timeseries(
-                    conn,
-                    inst_id,
-                    df,
-                    self.config.granularity,
-                )
-
-                if not rows or rows != len(df):
+                rows = 0
+                if not df.empty:
+                    rows = save_timeseries(
+                        conn,
+                        inst_id,
+                        df,
+                        self.config.granularity,
+                        data_shape=get_data_shape(asset_class),
+                    )
+                if rows != len(df):
                     raise ValueError(
                         f"Incomplete save for {symbol}: wrote {rows} of {len(df)} rows"
                     )
@@ -578,34 +675,17 @@ class TimeSeriesExtractionPipeline:
                     roll_events
                 ):
                     raise ValueError(f"Incomplete roll event save for {symbol}")
+                if target is not None:
+                    self._save_coverage(conn, inst_id, target)
 
                 # Log extraction
-                log_extraction(
-                    conn,
-                    symbol,
-                    self.config.start_date,
-                    self.config.end_date,
-                    self.config.granularity,
-                    rows,
-                )
-
-            # Get date range from data
-            start_date = (
-                df.index.min().date()
-                if hasattr(df.index.min(), "date")
-                else df.index.min()
-            )
-            end_date = (
-                df.index.max().date()
-                if hasattr(df.index.max(), "date")
-                else df.index.max()
-            )
+                log_extraction(conn, symbol, first, last, self.config.granularity, rows)
 
             return ExtractionResult(
                 symbol=symbol,
                 rows_fetched=rows,
-                start_date=start_date,
-                end_date=end_date,
+                start_date=df.index.min().date() if rows else None,
+                end_date=df.index.max().date() if rows else None,
                 success=True,
                 roll_events=len(roll_events or []),
             )
@@ -642,6 +722,8 @@ class TimeSeriesExtractionPipeline:
         print("=" * 80)
         print(f"Total Rows:   {result.total_rows:,}")
         print(f"Successful:   {result.success_count}/{len(result.results)}")
+        if current := sum(r.up_to_date for r in result.results):
+            print(f"Up to date:   {current} (use --refresh to request them again)")
         print(f"Elapsed:      {result.elapsed_seconds:.2f}s")
         if result.parquet_files:
             print(f"Parquet:      {len(result.parquet_files)} files")

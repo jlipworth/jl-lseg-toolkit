@@ -105,8 +105,11 @@ bbg-extract fx-atm-vol --pairs EURUSD USDJPY --tenors 1M 3M
 ### `lseg-extract` highlights
 
 ```bash
-# Extract Treasury futures
+# Extract Treasury futures (dates already stored are skipped)
 uv run lseg-extract ZN ZB
+
+# Request the whole range again, e.g. to pick up vendor corrections
+uv run lseg-extract ZN ZB --refresh
 
 # Continuous contract with ratio adjustment
 uv run lseg-extract ZN --continuous --adjust ratio

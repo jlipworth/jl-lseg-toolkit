@@ -132,6 +132,9 @@ Examples:
   # Intraday data (recent dates only)
   lseg-extract ZN --start 2025-01-01 --end 2025-01-05 --interval hourly
 
+  # Request dates that are already stored again
+  lseg-extract ZN --refresh
+
   # Custom parquet output path
   lseg-extract ZN --parquet ./output/
 
@@ -170,6 +173,12 @@ Examples:
         "--end",
         type=parse_date,
         help="End date (YYYY-MM-DD) [default: today]",
+    )
+
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Request the whole range again, including dates already stored",
     )
 
     # Granularity
@@ -248,6 +257,7 @@ def _build_config(
         roll_method=RollMethod.VOLUME_SWITCH,
         parquet_dir=args.parquet,
         export_parquet=not args.no_parquet,
+        refresh=args.refresh,
     )
 
 

@@ -24,7 +24,33 @@ from lseg_toolkit.timeseries.rolling import (
 )
 
 
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    """Fail at once, rather than wait or connect, when a test forgets a double."""
+    for name in ("get_connection", "get_client"):
+        monkeypatch.setattr(
+            f"lseg_toolkit.timeseries.pipeline.{name}",
+            MagicMock(side_effect=AssertionError(f"unexpected {name}")),
+        )
+
+
+def answering(frames):
+    """Answer each requested RIC from ``frames``, and with no rows otherwise."""
+
+    def grouped(_client, requests, *_args, **_kwargs):
+        for target, ric, start, end in requests:
+            yield target, start, end, frames.get(ric, pd.DataFrame())
+
+    return patch.multiple(
+        "lseg_toolkit.timeseries.pipeline",
+        fetch_grouped_history=MagicMock(side_effect=grouped),
+        get_client=MagicMock(),
+    )
+
+
 def pipeline(**kwargs):
+    """Skip coverage planning, which needs a database, unless a test asks for it."""
+    kwargs.setdefault("refresh", True)
     return TimeSeriesExtractionPipeline(
         TimeSeriesConfig(
             symbols=kwargs.pop("symbols", ["ZN"]),
@@ -89,18 +115,18 @@ def test_continuous_roots_fetched_and_built_separately():
 
 
 @pytest.mark.parametrize(
-    "method,fetch_name,symbols,data",
+    "method,symbols",
     [
-        ("_extract_futures", "fetch_futures", ["ZN", "ZB"], {}),
-        ("_extract_fx", "fetch_fx", ["EURUSD"], {}),
-        ("_extract_ois", "fetch_ois", ["1M"], {}),
-        ("_extract_fras", "fetch_fras", ["1X4"], {}),
-        ("_extract_treasury_yields", "fetch_govt_yields", ["10Y"], {}),
+        ("_extract_futures", ["ZN", "ZB"]),
+        ("_extract_fx", ["EURUSD"]),
+        ("_extract_ois", ["1M"]),
+        ("_extract_fras", ["1X4"]),
+        ("_extract_treasury_yields", ["10Y"]),
     ],
 )
-def test_missing_responses_are_failures(method, fetch_name, symbols, data):
+def test_missing_responses_are_failures(method, symbols):
     p = pipeline(symbols=symbols)
-    with patch(f"lseg_toolkit.timeseries.pipeline.{fetch_name}", return_value=data):
+    with answering({}):
         results = getattr(p, method)()
     assert len(results) == len(symbols)
     assert all(not result.success for result in results)
@@ -109,10 +135,7 @@ def test_missing_responses_are_failures(method, fetch_name, symbols, data):
 def test_failure_does_not_silently_drop_partial_batch():
     p = pipeline(symbols=["ZN", "ZB"])
     with (
-        patch(
-            "lseg_toolkit.timeseries.pipeline.fetch_futures",
-            return_value={"ZN": frame()},
-        ),
+        answering({"TYc1": frame()}),
         patch.object(
             p,
             "_store_timeseries",
@@ -441,24 +464,18 @@ def test_volume_without_price_cannot_pass_coverage(prices):
     store.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "symbol,fetch_name,tenor",
-    [("USD1MOIS", "fetch_ois", "1M"), ("USD1X4F", "fetch_fras", "1X4")],
-)
-def test_auto_detected_rate_symbols_round_trip(symbol, fetch_name, tenor):
+@pytest.mark.parametrize("symbol", ["USD1MOIS", "USD1X4F"])
+def test_auto_detected_rate_symbols_round_trip(symbol):
     p = pipeline(symbols=[symbol])
+    quotes = frame().rename(columns={"close": "rate"})
     with (
-        patch("lseg_toolkit.timeseries.pipeline.get_client"),
-        patch(
-            f"lseg_toolkit.timeseries.pipeline.{fetch_name}",
-            return_value={tenor: frame()},
-        ) as fetch,
+        answering({f"{symbol}=": quotes}),
         patch.object(p, "_store_timeseries", return_value=success(symbol)) as store,
     ):
         assert p.run().success_count == 1
-    assert fetch.call_args.args[:2] == ("USD", [tenor])
     assert store.call_args.kwargs["symbol"] == symbol
     assert store.call_args.kwargs["ric"] == symbol + "="
+    assert store.call_args.kwargs["df"].rate.tolist() == [100]
 
 
 @pytest.mark.parametrize("symbol", ["USD1MOIS", "USD1X4F", "DE10YT", "ZN"])
@@ -525,10 +542,7 @@ def test_ordinary_futures_register_each_asset_class():
     }
     p = pipeline(symbols=list(expected))
     with (
-        patch(
-            "lseg_toolkit.timeseries.pipeline.fetch_futures",
-            return_value={key: frame() for key in expected},
-        ),
+        answering({ric: frame() for ric, _ in expected.values()}),
         patch("lseg_toolkit.timeseries.pipeline.get_connection"),
         patch(
             "lseg_toolkit.timeseries.pipeline.save_instrument", return_value=1

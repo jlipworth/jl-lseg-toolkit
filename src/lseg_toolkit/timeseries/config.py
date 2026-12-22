@@ -117,6 +117,7 @@ class TimeSeriesConfig:
         roll_days_before: Days before expiry/notice for FIXED_DAYS roll
         parquet_dir: Directory for Parquet exports
         export_parquet: Whether to export to Parquet
+        refresh: Request the whole range again, including dates already stored
     """
 
     symbols: list[str] = field(default_factory=list)
@@ -130,6 +131,7 @@ class TimeSeriesConfig:
     roll_days_before: int = 5
     parquet_dir: str = "data/parquet"
     export_parquet: bool = True
+    refresh: bool = False
 
     def __post_init__(self):
         """Validate configuration."""
@@ -169,4 +171,5 @@ class TimeSeriesConfig:
             "roll_method": self.roll_method.value if self.continuous else None,
             "parquet_dir": self.parquet_dir,
             "export_parquet": self.export_parquet,
+            "refresh": self.refresh,
         }
