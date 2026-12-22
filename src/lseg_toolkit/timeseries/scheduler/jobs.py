@@ -357,15 +357,19 @@ class ExtractionJob:
     def _fetch_plans(
         self, plans: list[_Plan], granularity: Granularity, max_chunk_days: int
     ) -> None:
-        """Group identical chunks within one job interval, with no open DB transaction."""
+        """Group identical chunks within one job interval, with no open DB transaction.
+
+        One request returns decades of daily bars, so only intraday gaps are split.
+        """
         if max_chunk_days <= 0:
             raise ValueError("max_chunk_days must be positive")
         requests = []
         for plan in plans:
             for gap in plan.gaps:
+                chunk_days = max_chunk_days if granularity.is_intraday else gap.days
                 current = gap.start
                 while current <= gap.end:
-                    last = min(current + timedelta(days=max_chunk_days - 1), gap.end)
+                    last = min(current + timedelta(days=chunk_days - 1), gap.end)
                     requests.append((plan, plan.spec.ric, current, last))
                     current = last + timedelta(days=1)
 

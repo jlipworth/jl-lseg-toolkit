@@ -28,6 +28,9 @@ class SchedulerConfig:
 
     # Retry settings
     max_retries: int = 3
+    # First wait between attempts at one request, doubling each time. A failed
+    # instrument then waits for retry_base_delay before the job asks again.
+    request_retry_delay: float = 5.0  # seconds
     retry_base_delay: int = 60  # seconds
     retry_max_delay: int = 3600  # 1 hour cap
     # After this many consecutive failures, retry about once a day. The delay is
@@ -68,6 +71,7 @@ class SchedulerConfig:
         for name in (
             "rate_limit_delay",
             "max_retries",
+            "request_retry_delay",
             "retry_base_delay",
             "retry_max_delay",
             "failing_retry_delay",
@@ -81,7 +85,7 @@ class SchedulerConfig:
             rate_limit_delay=self.rate_limit_delay,
             max_rics_per_request=self.max_rics_per_batch,
             max_retries=max(1, self.max_retries),
-            retry_delay=self.retry_base_delay,
+            retry_delay=self.request_retry_delay,
         )
 
     @classmethod
@@ -94,6 +98,7 @@ class SchedulerConfig:
             rate_limit_delay=float(os.getenv("SCHEDULER_RATE_LIMIT", "0.05")),
             max_rics_per_batch=int(os.getenv("SCHEDULER_MAX_RICS", "100")),
             max_retries=int(os.getenv("SCHEDULER_MAX_RETRIES", "3")),
+            request_retry_delay=float(os.getenv("SCHEDULER_REQUEST_RETRY_DELAY", "5")),
             retry_base_delay=int(os.getenv("SCHEDULER_RETRY_DELAY", "60")),
             retry_max_delay=int(os.getenv("SCHEDULER_RETRY_MAX", "3600")),
             consecutive_failure_threshold=int(

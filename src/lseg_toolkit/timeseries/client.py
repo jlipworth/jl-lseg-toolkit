@@ -27,6 +27,7 @@ from lseg_toolkit.client.session import SESSION_LOCK, SessionManager
 from lseg_toolkit.exceptions import (
     DataRetrievalError,
     DataValidationError,
+    ProviderUnavailableError,
     SessionError,
 )
 from lseg_toolkit.timeseries.constants import VALID_INTERVALS
@@ -202,7 +203,8 @@ class LSEGDataClient:
             Result from function.
 
         Raises:
-            DataRetrievalError: If all retries fail.
+            DataRetrievalError: If the request itself is at fault.
+            ProviderUnavailableError: If all retries fail.
         """
         last_exception: Exception | None = None
 
@@ -244,7 +246,7 @@ class LSEGDataClient:
 
         if isinstance(last_exception, SessionError):
             raise last_exception
-        raise DataRetrievalError(
+        raise ProviderUnavailableError(
             f"Failed to {operation} after {self.config.max_retries} attempts: "
             f"{last_exception}"
         ) from last_exception

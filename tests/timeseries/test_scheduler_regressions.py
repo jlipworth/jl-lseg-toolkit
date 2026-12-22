@@ -431,7 +431,10 @@ def test_daemon_uses_configured_client_and_joins_idle_health_thread(monkeypatch)
     monkeypatch.setattr(daemon, "init_db", MagicMock())
     monkeypatch.setattr(daemon.signal, "signal", MagicMock())
     config = SchedulerConfig(
-        max_retries=2, retry_base_delay=7, rate_limit_delay=0.2, max_rics_per_batch=42
+        max_retries=2,
+        request_retry_delay=7,
+        rate_limit_delay=0.2,
+        max_rics_per_batch=42,
     )
     worker = ExtractionDaemon(config)
     monkeypatch.setattr(worker, "_cleanup_zombie_runs", MagicMock())
