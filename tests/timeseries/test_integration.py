@@ -2,16 +2,18 @@
 Integration tests for timeseries module.
 
 These tests require LSEG Workspace to be running and connected.
-They are skipped in CI using: pytest -m "not integration"
+Storage tests also need Docker, which provides a disposable database.
+Integration tests are deselected by default.
 
-Run locally with: uv run pytest tests/timeseries/test_integration.py -v
+Run locally with: uv run pytest tests/timeseries/test_integration.py -m integration -v
 """
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 
 import pytest
 
 from lseg_toolkit.timeseries import get_client
+from lseg_toolkit.timeseries.client import reset_client
 from lseg_toolkit.timeseries.enums import AssetClass, Granularity
 from lseg_toolkit.timeseries.fed_funds import fetch_fed_funds_hourly
 from lseg_toolkit.timeseries.fetch import (
@@ -23,6 +25,13 @@ from lseg_toolkit.timeseries.fetch import (
     fetch_treasury_yields,
     resolve_ric,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def release_session():
+    """Do not leave the shared LSEG session open for later test modules."""
+    yield
+    reset_client()
 
 
 @pytest.fixture(scope="module")
@@ -57,19 +66,6 @@ def assert_intraday_frame(df, required_columns: list[str]) -> None:
         assert col in df.columns, f"Missing column: {col}"
 
 
-def require_storage() -> None:
-    """Skip storage-backed integration tests when TimescaleDB is unavailable."""
-    from lseg_toolkit.timeseries.storage import get_connection
-
-    try:
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-                cur.fetchone()
-    except Exception as exc:  # pragma: no cover - live integration only
-        pytest.skip(f"Storage not available for integration test: {exc}")
-
-
 def load_stored_frame(
     symbol: str,
     start_date: date,
@@ -94,53 +90,6 @@ def load_stored_frame(
         )
 
     return instrument, df
-
-
-def clear_stored_range(
-    symbol: str,
-    start_date: date,
-    end_date: date,
-    granularity: Granularity,
-) -> None:
-    """Delete existing rows for a symbol/date window to keep live tests repeatable."""
-    from lseg_toolkit.timeseries.storage import get_connection
-
-    table_by_shape = {
-        "ohlcv": "timeseries_ohlcv",
-        "quote": "timeseries_quote",
-        "rate": "timeseries_rate",
-        "bond": "timeseries_bond",
-    }
-
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT id, data_shape FROM instruments WHERE symbol = %s", [symbol]
-            )
-            instrument = cur.fetchone()
-            if instrument is None:
-                return
-
-            table = table_by_shape.get(instrument["data_shape"])
-            if table is None:
-                return
-
-            cur.execute(
-                f"""
-                DELETE FROM {table}
-                WHERE instrument_id = %s
-                  AND granularity = %s
-                  AND ts >= %s
-                  AND ts <= %s
-                """,
-                [
-                    instrument["id"],
-                    granularity.value,
-                    datetime.combine(start_date, datetime.min.time(), tzinfo=UTC),
-                    datetime.combine(end_date, datetime.max.time(), tzinfo=UTC),
-                ],
-            )
-        conn.commit()
 
 
 @pytest.mark.integration
@@ -428,19 +377,14 @@ class TestResolveRicIntegration:
 
 @pytest.mark.integration
 @pytest.mark.slow
+@pytest.mark.usefixtures("ambient_postgres")
 class TestEndToEndIntegration:
-    """End-to-end integration tests."""
+    """Live LSEG data written to a disposable database, never a configured one."""
 
     def test_full_extraction_pipeline(self, tmp_path, date_range):
-        """Test full extraction pipeline with storage.
-
-        Note: This test requires a running TimescaleDB instance.
-        Configure via TSDB_* environment variables.
-        """
+        """Test full extraction pipeline with storage."""
         from lseg_toolkit.timeseries.config import TimeSeriesConfig
         from lseg_toolkit.timeseries.pipeline import TimeSeriesExtractionPipeline
-
-        require_storage()
 
         config = TimeSeriesConfig(
             symbols=["ZN"],
@@ -464,8 +408,6 @@ class TestEndToEndIntegration:
         """Hourly futures pipeline should persist and reload intraday OHLCV bars."""
         from lseg_toolkit.timeseries.config import TimeSeriesConfig
         from lseg_toolkit.timeseries.pipeline import TimeSeriesExtractionPipeline
-
-        require_storage()
 
         config = TimeSeriesConfig(
             symbols=["ZN"],
@@ -500,8 +442,6 @@ class TestEndToEndIntegration:
         """5-minute FX pipeline should persist and reload quote-shaped intraday data."""
         from lseg_toolkit.timeseries.config import TimeSeriesConfig
         from lseg_toolkit.timeseries.pipeline import TimeSeriesExtractionPipeline
-
-        require_storage()
 
         config = TimeSeriesConfig(
             symbols=["EURUSD"],
@@ -547,8 +487,6 @@ class TestEndToEndIntegration:
         from lseg_toolkit.timeseries.config import TimeSeriesConfig
         from lseg_toolkit.timeseries.pipeline import TimeSeriesExtractionPipeline
 
-        require_storage()
-
         config = TimeSeriesConfig(
             symbols=[symbol],
             asset_class=asset,
@@ -557,13 +495,6 @@ class TestEndToEndIntegration:
             granularity=Granularity.DAILY,
             parquet_dir=str(tmp_path / "parquet"),
             export_parquet=False,
-        )
-
-        clear_stored_range(
-            stored_symbol,
-            short_date_range["start"],
-            short_date_range["end"],
-            Granularity.DAILY,
         )
 
         pipeline = TimeSeriesExtractionPipeline(config, verbose=False)
@@ -594,8 +525,6 @@ class TestEndToEndIntegration:
         """Hourly FF continuous pipeline should round-trip storage metadata."""
         from lseg_toolkit.timeseries.config import TimeSeriesConfig
         from lseg_toolkit.timeseries.pipeline import TimeSeriesExtractionPipeline
-
-        require_storage()
 
         config = TimeSeriesConfig(
             symbols=["FF_CONTINUOUS"],
