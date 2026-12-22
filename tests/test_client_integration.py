@@ -70,6 +70,13 @@ class TestIndexConstituents:
         assert len(filtered) <= len(all_rics)
         assert set(filtered) <= set(all_rics)
 
+    def test_country_filter(self, lseg_client_class):
+        """The default screen filters by country, under a header LSEG chooses."""
+        everyone = lseg_client_class.get_index_constituents("NDX")
+        domestic = lseg_client_class.get_index_constituents("NDX", country="US")
+        assert "AAPL.OQ" in domestic
+        assert len(everyone) * 0.7 < len(domestic) < len(everyone)
+
     def test_get_index_constituents_invalid_index(self, lseg_client_class):
         with pytest.raises(DataRetrievalError):
             lseg_client_class.get_index_constituents("INVALID_INDEX")
@@ -101,6 +108,17 @@ class TestEarningsData:
         assert pd.to_datetime(df["Event Start Date"]).dt.date.between(start, end).all()
         for time in df["Event Start Time"].dropna():
             assert ":" in str(time) or str(time) == ""
+
+    def test_releases_are_not_trimmed(self, lseg_client_class):
+        """Nearly every company reports within half a year."""
+        tickers = lseg_client_class.get_index_constituents("NDX")
+        end = datetime.now()
+        releases = lseg_client_class.get_earnings_data(
+            tickers,
+            start_date=(end - timedelta(days=180)).strftime("%Y-%m-%d"),
+            end_date=end.strftime("%Y-%m-%d"),
+        )
+        assert releases["Instrument"].nunique() > len(tickers) * 0.9
 
     def test_get_earnings_data_empty_result(self, lseg_client_class):
         df = lseg_client_class.get_earnings_data(

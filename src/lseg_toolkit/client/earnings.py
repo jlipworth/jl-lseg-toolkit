@@ -14,9 +14,19 @@ import pandas as pd
 from ..constants import EARNINGS_LOOKBACK_DAYS, MAX_WORKERS
 from ..exceptions import DataRetrievalError
 from ._calculations import numeric
+from ._snapshot import get_snapshot
 from .company import snapshot_parameters
 
 logger = logging.getLogger(__name__)
+
+# LSEG trims a long event list without saying so. Asking for all event types lost
+# most releases of an index, so request releases only and limit the names per call.
+RELEASE_EVENTS = {"EventType": "RES"}
+EVENT_PART_SIZE = 200
+
+# Instruments times dates in one price request. LSEG queues larger ones. Measured for
+# 503 names on 47 dates (2026-12-22): 2.5 s at 250, 19 s at 500, 10 s per single date.
+MAX_PRICE_CELLS = 250
 
 
 RETURN_COLUMNS = [
@@ -106,15 +116,13 @@ def get_earnings_data(
         ]
 
         # Add date filtering parameters if provided
-        parameters = None
-        if start_date or end_date:
-            parameters = {}
-            if start_date:
-                parameters["SDate"] = start_date
-            if end_date:
-                parameters["EDate"] = end_date
+        parameters = dict(RELEASE_EVENTS)
+        if start_date:
+            parameters["SDate"] = start_date
+        if end_date:
+            parameters["EDate"] = end_date
 
-        df = rd.get_data(universe=tickers, fields=fields, parameters=parameters)
+        df = get_snapshot(tickers, fields, parameters, part_size=EVENT_PART_SIZE)
 
         if df is not None:
             df = _releases(df)
@@ -136,10 +144,15 @@ def get_earnings_data(
 def _latest_releases(tickers: list[str], reference: date) -> pd.Series:
     """Find each instrument's latest release within the inclusive lookback."""
     start = reference - timedelta(days=EARNINGS_LOOKBACK_DAYS)
-    events = rd.get_data(
-        universe=tickers,
-        fields=["TR.EventStartDate", "TR.EventType"],
-        parameters={"SDate": start.isoformat(), "EDate": reference.isoformat()},
+    events = get_snapshot(
+        tickers,
+        ["TR.EventStartDate", "TR.EventType"],
+        {
+            **RELEASE_EVENTS,
+            "SDate": start.isoformat(),
+            "EDate": reference.isoformat(),
+        },
+        part_size=EVENT_PART_SIZE,
     )
     if events is not None:
         events = _releases(events)
@@ -186,43 +199,67 @@ def _closing_prices(tickers: list[str], day: str | None) -> pd.Series:
     )
 
 
+def _price_batches(days: pd.Series) -> list[pd.Series]:
+    """Group instruments with neighbouring dates within the request size limit."""
+    batches: list[pd.Series] = []
+    for _, group in days.groupby(days):
+        if batches:
+            merged = pd.concat([batches[-1], group])
+            if len(merged) * merged.nunique() <= MAX_PRICE_CELLS:
+                batches[-1] = merged
+                continue
+        batches.append(group)
+    return batches
+
+
+def _closes_on(days: pd.Series) -> pd.Series:
+    """Fetch each instrument's close on its own date in one request.
+
+    Every requested date returns a column named Price Close, in request order.
+    """
+    dates = sorted(days.unique())
+    data = rd.get_data(
+        universe=days.index.tolist(),
+        fields=[f"TR.PriceClose(SDate={d},EDate={d})" for d in dates],
+    )
+    if data is None or data.shape[1] != len(dates) + 1:
+        raise DataRetrievalError("Unexpected price columns")
+    closes = [
+        _price_series(data.iloc[:, [0, position]]).reindex(days.index[days == day])
+        for position, day in enumerate(dates, 1)
+    ]
+    return pd.concat(closes)
+
+
 def _return_prices(
     latest: pd.Series, as_of_date: str | None, current: pd.Series | None
 ) -> tuple[pd.Series, pd.Series]:
-    """Batch historical closes by day, sharing one pool with any snapshot request."""
+    """Fetch the historical closes alongside any snapshot request."""
+    # A release on the snapshot date uses the same close for both legs.
+    same_day = (
+        latest.eq(pd.Timestamp(as_of_date))
+        if as_of_date
+        else pd.Series(False, index=latest.index)
+    )
+    batches = _price_batches(latest[~same_day].dt.strftime("%Y-%m-%d"))
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         snapshot = (
             executor.submit(_closing_prices, latest.index.tolist(), as_of_date)
             if current is None
             else None
         )
-        # A release on the snapshot date uses the same close for both legs.
-        same_day = (
-            latest.eq(pd.Timestamp(as_of_date))
-            if as_of_date
-            else pd.Series(False, index=latest.index)
-        )
-        earlier = latest[~same_day]
-        requests = [
-            (
-                group.index,
-                executor.submit(
-                    _closing_prices, group.index.tolist(), day.strftime("%Y-%m-%d")
-                ),
-            )
-            for day, group in earlier.groupby(earlier, sort=False)
-        ]
+        requests = [executor.submit(_closes_on, batch) for batch in batches]
         if snapshot is not None:
             current = snapshot.result()
         assert current is not None
         current = current.reindex(latest.index)
-        batches = [current[same_day]]
-        for instruments, future in requests:
+        closes = [current[same_day]]
+        for future in requests:
             try:
-                batches.append(future.result().reindex(instruments))
+                closes.append(future.result())
             except Exception as exc:
-                logger.warning("Historical price batch failed: %s", exc)
-    return current, pd.concat(batches).reindex(latest.index)
+                logger.warning("Historical price request failed: %s", exc)
+    return current, pd.concat(closes).reindex(latest.index)
 
 
 def get_since_last_earnings_return(

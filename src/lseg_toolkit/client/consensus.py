@@ -134,6 +134,15 @@ def get_consensus_estimates_multi(
     except Exception as e:
         raise DataRetrievalError(f"Failed to get consensus estimates: {e}") from e
 
+    if df is None or df.empty:
+        # The single-period call describes an empty result without a request.
+        return {
+            period: get_consensus_estimates(
+                [], period, as_of_date, include_company_name=include_company_name
+            )
+            for period in periods
+        }
+
     # A missing or reordered field would shift values into the wrong period.
     expected = pd.Index(shared + block * len(periods))
     if not isinstance(df, pd.DataFrame) or not df.columns.equals(expected):

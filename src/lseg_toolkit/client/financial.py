@@ -20,6 +20,7 @@ from ._calculations import (
     SECTOR,
     calculate_metrics,
 )
+from ._snapshot import get_snapshot
 from .company import snapshot_parameters
 
 logger = logging.getLogger(__name__)
@@ -106,10 +107,8 @@ def get_financial_ratios(
             "%Y-%m-%d"
         )
         fields.append(f"TR.TotalReturn(SDate={two_yr_start},EDate={end})")
-        df = rd.get_data(
-            universe=tickers,
-            fields=fields,
-            parameters=snapshot_parameters(end if as_of_date else None),
+        df = get_snapshot(
+            tickers, fields, snapshot_parameters(end if as_of_date else None)
         )
         if df is None or df.empty:
             return pd.DataFrame(columns=columns)
