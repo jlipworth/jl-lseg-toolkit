@@ -86,9 +86,7 @@ uv run pytest tests/timeseries/test_pm_models.py \
   tests/timeseries/test_polymarket_client.py \
   tests/timeseries/test_polymarket_extractor.py \
   tests/timeseries/test_polymarket_trades.py \
-  tests/timeseries/test_polymarket_resolution.py \
-  tests/timeseries/test_polymarket_candles_orchestration.py \
-  tests/timeseries/test_polymarket_workflow.py -v
+  tests/timeseries/test_polymarket_resolution.py -v
 ```
 
 ### Bloomberg quick commands

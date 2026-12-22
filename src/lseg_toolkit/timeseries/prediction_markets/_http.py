@@ -1,6 +1,5 @@
 """Synchronous prediction-market transport and pagination primitives."""
 
-import json
 import logging
 import threading
 import time
@@ -12,6 +11,9 @@ from typing import Any, Self
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# Seconds. Longer waits are cut short; the retries then run out and raise.
+MAX_RETRY_AFTER = 60
 
 
 class HTTPTransport:
@@ -79,6 +81,7 @@ class HTTPTransport:
     def _get_json(self, url: str, params: dict | None) -> Any:
         get = self._client.get if self._client is not None else httpx.get
         for attempt in range(self._retries + 1):
+            retry_after = 0
             self._throttle()
             try:
                 response = get(url, params=params, **self._options)
@@ -98,7 +101,10 @@ class HTTPTransport:
                     response.raise_for_status()
                     return response.json()
                 reason = str(status)
-            delay = 2**attempt
+                seconds = response.headers.get("Retry-After", "")
+                if seconds.isdecimal():
+                    retry_after = min(int(seconds), MAX_RETRY_AFTER)
+            delay = max(2**attempt, retry_after)
             logger.warning("GET %s failed (%s), retrying in %ds", url, reason, delay)
             self._sleep(delay)
         raise ValueError("retries must be nonnegative")
@@ -124,54 +130,35 @@ class Pagination:
         logger.warning("Pagination truncated: %s", reason)
 
 
-def offset_pages(
-    fetch: Callable[[int], list[dict]],
-    limit: int,
-    max_pages: int | None,
-    state: Pagination,
+def cursor_pages(
+    fetch: Callable[[str | None], tuple[list[dict], str | None]],
+    *,
+    max_pages: int | None = None,
+    state: Pagination | None = None,
 ) -> Iterator[list[dict]]:
-    """Yield pages, detecting ignored offsets without retaining every row."""
-    validate_limits(limit, max_pages)
-    seen: set[int] = set()
-    offset = 0
+    """Yield pages until the cursor runs out, recording an early stop in state."""
+    validate_limits(1, max_pages)
+    cursor: str | None = None
+    seen: set[str] = set()
     while True:
-        rows = fetch(offset)
-        if not rows:
+        page, cursor = fetch(cursor)
+        if page:
+            yield page
+        if not cursor:
             return
-        if len(rows) >= limit:
-            fingerprint = hash(json.dumps(rows, sort_keys=True))
-            if fingerprint in seen:
-                state.truncate(f"repeated page at offset {offset}")
-                return
-            seen.add(fingerprint)
-        yield rows
-        if len(rows) < limit:
-            return
-        offset += limit
-        if max_pages is not None and offset >= max_pages * limit:
-            state.truncate(f"max_pages={max_pages}")
+        if not page:
+            raise RuntimeError("Empty page with a continuation cursor")
+        if cursor in seen:
+            raise RuntimeError(f"Pagination cursor cycle at {cursor!r}")
+        seen.add(cursor)
+        if max_pages is not None and len(seen) >= max_pages:
+            (state or Pagination()).truncate(f"max_pages={max_pages}")
             return
 
 
 def cursor_rows(
     fetch: Callable[[str | None], tuple[list[dict], str | None]],
     *,
-    cursor: str | None = None,
     max_pages: int | None = None,
 ) -> list[dict]:
-    validate_limits(1, max_pages)
-    seen: set[str | None] = set()
-    rows: list[dict] = []
-    while True:
-        if cursor in seen:
-            raise RuntimeError(f"Pagination cursor cycle at {cursor!r}")
-        seen.add(cursor)
-        page, cursor = fetch(cursor)
-        rows.extend(page)
-        if not cursor:
-            return rows
-        if not page:
-            raise RuntimeError("Empty page with a continuation cursor")
-        if max_pages is not None and len(seen) >= max_pages:
-            logger.warning("Pagination truncated: max_pages=%d", max_pages)
-            return rows
+    return [row for page in cursor_pages(fetch, max_pages=max_pages) for row in page]

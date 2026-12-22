@@ -9,20 +9,13 @@ from typing import Any
 
 import httpx
 
-from .._http import (
-    HTTPTransport,
-    Pagination,
-    cursor_rows,
-    offset_pages,
-    validate_limits,
-)
+from .._http import HTTPTransport, cursor_rows, validate_limits
 from .._normalize import parse_utc_timestamp
 
 logger = logging.getLogger(__name__)
 
 POLYMARKET_GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
 POLYMARKET_DATA_BASE_URL = "https://data-api.polymarket.com"
-POLYMARKET_CLOB_BASE_URL = "https://clob.polymarket.com"
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; jl-lseg-toolkit/0.1.0; +https://github.com/jlipworth/jl-lseg-toolkit)",
     "Accept": "application/json",
@@ -36,7 +29,6 @@ class PolymarketClient(HTTPTransport):
         self,
         gamma_base_url: str = POLYMARKET_GAMMA_BASE_URL,
         data_base_url: str = POLYMARKET_DATA_BASE_URL,
-        clob_base_url: str = POLYMARKET_CLOB_BASE_URL,
         *,
         http_client: httpx.Client | None = None,
         sleep: Callable[[float], None] | None = None,
@@ -50,7 +42,6 @@ class PolymarketClient(HTTPTransport):
         )
         self.gamma_base_url = gamma_base_url.rstrip("/")
         self.data_base_url = data_base_url.rstrip("/")
-        self.clob_base_url = clob_base_url.rstrip("/")
 
     def _request(
         self,
@@ -62,57 +53,55 @@ class PolymarketClient(HTTPTransport):
         return self._get_json(f"{base_url}{path}", params)
 
     def _gamma_rows(
-        self, path: str, limit: int, max_pages: int | None, **filters: Any
+        self, kind: str, limit: int, max_pages: int | None, **filters: Any
     ) -> list[dict]:
+        validate_limits(limit, max_pages)
         params = {
             k: str(v).lower() if isinstance(v, bool) else v
             for k, v in filters.items()
             if v is not None
-        }
+        } | {"limit": limit}
 
-        def fetch(offset: int) -> list[dict]:
+        def fetch(cursor: str | None) -> tuple[list[dict], str | None]:
             data = self._request(
                 base_url=self.gamma_base_url,
-                path=path,
-                params={**params, "limit": limit, "offset": offset},
+                path=f"/{kind}/keyset",
+                params={**params, "after_cursor": cursor} if cursor else params,
             )
-            return data if isinstance(data, list) else data.get("data", [])
+            return data[kind], data.get("next_cursor")
 
-        return [
-            row
-            for page in offset_pages(fetch, limit, max_pages, Pagination())
-            for row in page
-        ]
+        return cursor_rows(fetch, max_pages=max_pages)
 
     def list_markets(
         self,
         *,
         limit: int = 100,
         closed: bool | None = None,
-        active: bool | None = None,
-        archived: bool | None = None,
+        condition_ids: list[str] | None = None,
         slug: str | None = None,
         tag_id: int | None = None,
         related_tags: bool | None = None,
-        exclude_tag_id: int | None = None,
         order: str | None = None,
         ascending: bool | None = None,
         max_pages: int | None = None,
     ) -> list[dict]:
         """
-        Fetch Polymarket Gamma markets, handling offset pagination.
+        Fetch Polymarket Gamma markets, following the cursor.
+
+        With ``closed=None``, listing by ``condition_ids`` returns open and
+        closed markets; any other listing returns only open ones, because the
+        API cannot list both at once. Pages hold at most 100 markets, and a
+        request takes about 100 condition IDs.
         """
         return self._gamma_rows(
-            "/markets",
+            "markets",
             limit,
             max_pages,
-            closed=closed,
-            active=active,
-            archived=archived,
+            closed="any" if closed is None and condition_ids else closed,
+            condition_ids=condition_ids,
             slug=slug,
             tag_id=tag_id,
             related_tags=related_tags,
-            exclude_tag_id=exclude_tag_id,
             order=order,
             ascending=ascending,
         )
@@ -122,8 +111,6 @@ class PolymarketClient(HTTPTransport):
         *,
         limit: int = 100,
         closed: bool | None = None,
-        active: bool | None = None,
-        archived: bool | None = None,
         slug: str | None = None,
         tag_id: int | None = None,
         related_tags: bool | None = None,
@@ -132,33 +119,22 @@ class PolymarketClient(HTTPTransport):
         ascending: bool | None = None,
         max_pages: int | None = None,
     ) -> list[dict]:
-        """Fetch Polymarket Gamma events, handling offset pagination."""
+        """
+        Fetch Polymarket Gamma events with their markets, following the cursor.
+
+        ``closed=None`` returns open and closed events. Pages hold at most 100.
+        """
         return self._gamma_rows(
-            "/events",
+            "events",
             limit,
             max_pages,
             closed=closed,
-            active=active,
-            archived=archived,
             slug=slug,
             tag_id=tag_id,
             related_tags=related_tags,
             exclude_tag_id=exclude_tag_id,
             order=order,
             ascending=ascending,
-        )
-
-    def list_tags(
-        self,
-        *,
-        limit: int = 100,
-        max_pages: int | None = None,
-    ) -> list[dict]:
-        """Fetch Polymarket Gamma tags, handling offset pagination."""
-        return self._gamma_rows(
-            "/tags",
-            limit,
-            max_pages,
         )
 
     def search_public(
@@ -183,88 +159,50 @@ class PolymarketClient(HTTPTransport):
         )
         return data if isinstance(data, dict) else {}
 
-    def list_simplified_markets(
-        self,
-        *,
-        next_cursor: str = "MA==",
-        max_pages: int | None = None,
-    ) -> list[dict]:
-        """Fetch public CLOB simplified markets, handling cursor pagination."""
-
-        def fetch(cursor: str | None) -> tuple[list[dict], str | None]:
-            data = self._request(
-                base_url=self.clob_base_url,
-                path="/simplified-markets",
-                params={"next_cursor": cursor},
-            )
-            continuation = data.get("next_cursor")
-            return data.get(
-                "data", []
-            ), None if continuation == "LTE=" else continuation
-
-        return cursor_rows(fetch, cursor=next_cursor, max_pages=max_pages)
-
     def get_trades(
         self,
         *,
+        condition_id: str | list[str] | None = None,
         limit: int = 100,
-        offset: int = 0,
-        market: str | list[str] | None = None,
-        condition_id: str | None = None,
-        event_slug: str | None = None,
-        outcome: str | None = None,
+        cursor: str | None = None,
         side: str | None = None,
         taker_only: bool = True,
-    ) -> list[dict]:
-        """Fetch recent public trades.
-
-        Notes:
-        - The publicly documented market filter is `market=<condition_id>` with
-          optional offset pagination.
-        - `condition_id` is kept as a compatibility alias for callers in this
-          repo and is translated into the documented `market` parameter.
-        - `event_slug` and `outcome` are accepted for backward compatibility
-          with earlier code but are not sent because they are not part of the
-          documented public query contract.
+    ) -> tuple[list[dict], str | None]:
         """
-        del event_slug, outcome
-        validate_limits(limit)
+        Fetch one page of public trades, newest first.
 
-        params: dict[str, Any] = {"limit": limit, "offset": offset}
-        market_param = market or condition_id
-        if isinstance(market_param, list):
-            params["market"] = ",".join(str(value) for value in market_param)
-        elif market_param:
-            params["market"] = market_param
+        Args:
+            condition_id: One condition ID, or up to 20.
+            limit: Page size (max 1000).
+            cursor: Continue after a previous page of the same query.
+            side: Optional filter: 'BUY', 'SELL'
+            taker_only: Leave out the maker side of each trade.
+
+        Returns:
+            The trades, and the cursor of the next page if there is one.
+        """
+        validate_limits(limit)
+        params: dict[str, Any] = {"limit": limit}
+        if condition_id:
+            params["condition"] = (
+                condition_id
+                if isinstance(condition_id, str)
+                else ",".join(condition_id)
+            )
         if side:
             params["side"] = side
-        params["takerOnly"] = str(taker_only).lower()
+        if cursor:
+            params["cursor"] = cursor
+        params["taker_only"] = str(taker_only).lower()
 
         data = self._request(
-            base_url=self.data_base_url,
-            path="/trades",
-            params=params,
+            base_url=self.data_base_url, path="/v2/trades", params=params
         )
-        trades = data if isinstance(data, list) else data.get("data", [])
-        logger.debug("Fetched %d Polymarket trades", len(trades))
-        return trades
+        page = data["pagination"]
+        logger.debug("Fetched %d Polymarket trades", len(data["data"]))
+        return data["data"], page.get("next_cursor") if page["has_more"] else None
 
-    def get_last_trade_time(
-        self,
-        *,
-        condition_id: str | None = None,
-        event_slug: str | None = None,
-        outcome: str | None = None,
-    ) -> datetime | None:
-        """Fetch the timestamp of the most recent public trade, if any."""
-        trades = self.get_trades(
-            limit=1,
-            offset=0,
-            condition_id=condition_id,
-            event_slug=event_slug,
-            outcome=outcome,
-        )
-        if not trades:
-            return None
-
-        return parse_utc_timestamp(trades[0].get("timestamp"))
+    def get_last_trade_time(self, *, condition_id: str) -> datetime | None:
+        """Fetch the timestamp of a condition's most recent trade, if any."""
+        trades, _ = self.get_trades(limit=1, condition_id=condition_id)
+        return parse_utc_timestamp(trades[0].get("timestamp")) if trades else None

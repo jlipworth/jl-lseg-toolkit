@@ -1,8 +1,7 @@
 """Trade normalization and derived-bar helpers for Polymarket.
 
-These helpers intentionally operate on the documented public Data API trades
-endpoint (`market=<condition_id>` + `offset` pagination). Token-level bars are
-derived client-side by filtering condition trades by `asset`/token id.
+These helpers operate on the public Data API trades endpoint, one condition at a
+time. Token-level bars are derived client-side by filtering on the token id.
 """
 
 from __future__ import annotations
@@ -11,14 +10,12 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
-import httpx
-
 from lseg_toolkit.timeseries.prediction_markets.models import Candlestick
 from lseg_toolkit.timeseries.prediction_markets.polymarket.client import (
     PolymarketClient,
 )
 
-from .._http import Pagination, offset_pages, validate_limits
+from .._http import Pagination, cursor_pages, validate_limits
 from .._normalize import parse_utc_timestamp
 
 
@@ -44,16 +41,16 @@ def parse_trade(raw: dict) -> PolymarketTrade:
         raise ValueError(f"Unsupported trade timestamp: {raw_ts!r}")
 
     return PolymarketTrade(
-        condition_id=str(raw["conditionId"]),
-        token_id=str(raw["asset"]),
+        condition_id=str(raw["condition_id"]),
+        token_id=str(raw["token_id"]),
         price=float(raw["price"]),
         size=float(raw["size"]),
         timestamp=ts,
         side=str(raw["side"]) if raw.get("side") is not None else None,
         outcome_label=(str(raw["outcome"]) if raw.get("outcome") is not None else None),
         transaction_hash=(
-            str(raw["transactionHash"])
-            if raw.get("transactionHash") is not None
+            str(raw["transaction_hash"])
+            if raw.get("transaction_hash") is not None
             else None
         ),
     )
@@ -82,16 +79,10 @@ def iter_condition_trades(
 ) -> Iterator[PolymarketTrade]:
     """Stream newest-first trades, stopping after the page crossing the cutoff."""
 
-    def fetch(offset: int) -> list[dict]:
-        try:
-            return client.get_trades(limit=limit, offset=offset, market=condition_id)
-        except httpx.HTTPStatusError as exc:
-            if offset == 0 or exc.response.status_code != 400:
-                raise
-            pagination.truncate(f"HTTP 400 for {condition_id} at offset {offset}")
-            return []
+    def fetch(cursor: str | None) -> tuple[list[dict], str | None]:
+        return client.get_trades(limit=limit, condition_id=condition_id, cursor=cursor)
 
-    for page in offset_pages(fetch, limit, max_pages, pagination):
+    for page in cursor_pages(fetch, max_pages=max_pages, state=pagination):
         crossed_cutoff = False
         for raw in page:
             trade = parse_trade(raw)
@@ -129,7 +120,7 @@ def get_last_trade_times_by_token(
     *,
     condition_id: str,
     token_ids: list[str],
-    limit: int = 100,
+    limit: int = 1000,
     max_pages: int = 10,
 ) -> dict[str, datetime | None]:
     """Use the first occurrence of each token in the newest-first feed."""

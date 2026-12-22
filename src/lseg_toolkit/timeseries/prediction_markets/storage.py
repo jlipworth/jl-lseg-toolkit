@@ -1,6 +1,7 @@
 """Storage operations for prediction market data."""
 
 from collections.abc import Sequence
+from datetime import datetime
 from itertools import batched
 from typing import Any
 
@@ -197,6 +198,23 @@ def upsert_candlesticks(
             (candle.model_dump(mode="python") for candle in candles),
         )
     return len(candles)
+
+
+def latest_candle_times(
+    conn: psycopg.Connection[dict[str, Any]], market_ids: list[int]
+) -> dict[int, datetime]:
+    """Return the newest candle time of each market that has candles."""
+    if not market_ids:
+        return {}
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT market_id, MAX(ts) AS latest_ts FROM pm_candlesticks
+            WHERE market_id = ANY(%s) GROUP BY market_id
+            """,
+            (market_ids,),
+        )
+        return {row["market_id"]: row["latest_ts"] for row in cur.fetchall()}
 
 
 def get_platform_by_name(

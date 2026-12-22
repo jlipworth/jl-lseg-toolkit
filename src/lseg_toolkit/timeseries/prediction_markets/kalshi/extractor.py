@@ -31,6 +31,7 @@ from lseg_toolkit.timeseries.prediction_markets.models import (
 )
 from lseg_toolkit.timeseries.prediction_markets.schema import seed_kalshi_platform
 from lseg_toolkit.timeseries.prediction_markets.storage import (
+    latest_candle_times,
     upsert_candlesticks,
     upsert_market,
     upsert_markets,
@@ -151,20 +152,6 @@ def _writer(conn: Connection) -> AbstractContextManager[Connection]:
     if isinstance(password, str) and password:
         dsn = make_conninfo(dsn, password=password)
     return get_connection(dsn=dsn)
-
-
-def _latest_candles(conn: Connection, market_ids: list[int]) -> dict[int, datetime]:
-    if not market_ids:
-        return {}
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            """
-            SELECT market_id, MAX(ts) AS latest_ts FROM pm_candlesticks
-            WHERE market_id = ANY(%s) GROUP BY market_id
-            """,
-            (market_ids,),
-        )
-        return {row["market_id"]: row["latest_ts"] for row in cur.fetchall()}
 
 
 def _candle_batches(
@@ -410,7 +397,7 @@ def _sync(
 
             market_ids = {name: row["id"] for name, row in tracked.items()}
             market_ids |= upsert_markets(conn, metadata)
-            latest = _latest_candles(
+            latest = latest_candle_times(
                 conn, [market_ids[m.market_ticker] for m in markets]
             )
             conn.commit()

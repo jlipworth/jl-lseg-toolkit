@@ -1,16 +1,18 @@
 """Polymarket extraction orchestrator.
 
-Supports metadata ingest, active-market refresh, targeted Fed/macro discovery,
-and explicit/manual trade-derived candlestick backfill.
+Supports metadata ingest, a daily refresh of Fed markets, targeted Fed/macro
+discovery, and explicit/manual trade-derived candlestick backfill.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import Any
 
 import psycopg
@@ -20,10 +22,11 @@ from lseg_toolkit.timeseries.fomc.storage import get_fomc_meetings
 
 from .._http import Pagination
 from .._normalize import fomc_meeting_ids, parse_timestamp
-from ..models import Market, Series
+from ..models import Candlestick, Market, Series
 from ..schema import seed_polymarket_platform
 from ..storage import (
     MARKET_BATCH_SIZE,
+    latest_candle_times,
     upsert_candlesticks,
     upsert_markets,
     upsert_series,
@@ -42,6 +45,12 @@ from .trades import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Polymarket's "Fed Rates" tag
+FED_TAG_ID = 100196
+# Requests in flight at once, and condition IDs per request (URL length)
+MAX_WORKERS = 8
+CONDITION_BATCH_SIZE = 100
 
 
 def _parse_json_list(value: str | list | None) -> list:
@@ -114,10 +123,10 @@ def extract_event_markets(events: Iterable[dict[str, Any]]) -> list[dict[str, An
 
 def _macro_tag_ids(tags: Iterable[dict]) -> set[int]:
     return {
-        tag["id"]
+        int(tag["id"])
         for tag in tags
         if isinstance(tag, dict)
-        and isinstance(tag.get("id"), int)
+        and str(tag.get("id")).isdecimal()
         and is_macro_resolution_candidate({"tags": [tag]})
     }
 
@@ -126,25 +135,23 @@ def _discovery_rows(
     client: PolymarketClient,
     queries: Iterable[str],
     limit_per_type: int,
-    max_event_pages: int,
-    active: bool | None,
+    max_event_pages: int | None,
     closed: bool | None,
 ) -> Iterator[dict]:
+    """Yield the Fed tag's events, then those of searches and their tags."""
     tag_ids: set[int] = set()
     for query in queries:
         payload = client.search_public(str(query), limit_per_type=limit_per_type)
         yield from payload.get("events") or []
         tag_ids.update(_macro_tag_ids(payload.get("tags") or []))
-    tag_ids.update(_macro_tag_ids(client.list_tags(limit=500, max_pages=1)))
-    for tag_id in sorted(tag_ids):
+    for tag_id in [FED_TAG_ID, *sorted(tag_ids - {FED_TAG_ID})]:
         yield from client.list_events(
             tag_id=tag_id,
             related_tags=True,
-            active=active,
             closed=closed,
             order="volume",
             ascending=False,
-            max_pages=max_event_pages,
+            max_pages=None if tag_id == FED_TAG_ID else max_event_pages,
         )
 
 
@@ -172,13 +179,15 @@ def discover_fed_events(
     active: bool | None = None,
     closed: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Discover Fed/macro-relevant Polymarket events via search + tag expansion."""
+    """Discover Fed/macro-relevant Polymarket events via tags and search.
+
+    The Fed tag is always listed in full. Searches add related events and tags,
+    of which ``max_event_pages`` pages are read; pass ``queries=()`` to skip them.
+    """
     events_by_slug: dict[str, dict[str, Any]] = {}
     api = client if client is not None else PolymarketClient()
     with api if client is None else nullcontext():
-        rows = _discovery_rows(
-            api, queries, limit_per_type, max_event_pages, active, closed
-        )
+        rows = _discovery_rows(api, queries, limit_per_type, max_event_pages, closed)
         for row in rows:
             event = _matching_event(row, active, closed)
             if event is None:
@@ -280,10 +289,8 @@ def build_market_ticker(condition_id: str, token_id: str) -> str:
     return f"POLY:{condition_id}:{token_id}"
 
 
-def normalize_status(raw: dict, simplified: dict | None = None) -> str:
+def normalize_status(raw: dict) -> str:
     """Map Polymarket market booleans into our generic market statuses."""
-    if simplified and simplified.get("closed") and not simplified.get("active", True):
-        return "settled"
     if str(raw.get("umaResolutionStatus", "")).lower() == "resolved":
         return "settled"
     return "closed" if raw.get("closed") or raw.get("archived") else "active"
@@ -337,12 +344,16 @@ def _token_pairs(raw: dict) -> list[tuple[str, str]]:
     return [(str(t).strip(), o) for t, o in zip(tokens, outcomes, strict=True)]
 
 
+def _market_volume(raw: dict) -> int | None:
+    volume = _coerce_int(raw.get("volumeNum"))
+    return volume if volume is not None else _coerce_int(raw.get("volume"))
+
+
 def _market_fields(raw: dict, status: str) -> dict[str, Any]:
     """Fields shared by all outcomes of a Gamma condition."""
     event = _first_event(raw)
     condition = raw["conditionId"]
     slug = raw.get("slug")
-    volume = _coerce_int(raw.get("volumeNum"))
     return {
         "condition_id": condition,
         "event_ticker": condition,
@@ -355,23 +366,9 @@ def _market_fields(raw: dict, status: str) -> dict[str, Any]:
         "close_time": parse_timestamp(
             event.get("endDate") or raw.get("endDate") or raw.get("endDateIso")
         ),
-        "volume": volume if volume is not None else _coerce_int(raw.get("volume")),
+        "volume": _market_volume(raw),
         **({"status": status} if status != "active" or raw.get("active") else {}),
     }
-
-
-def _token_price(prices: list, index: int, token: dict) -> float | None:
-    if index < len(prices) and prices[index] is not None:
-        return float(prices[index])
-    price = token.get("price")
-    return float(price) if isinstance(price, (int, float)) else None
-
-
-def _token_result(token: dict, status: str) -> str | None:
-    winner = token.get("winner")
-    if winner is True:
-        return "yes"
-    return "no" if winner is False and status == "settled" else None
 
 
 def parse_market_tokens(
@@ -379,25 +376,23 @@ def parse_market_tokens(
     platform_id: int,
     series_id: int | None = None,
     *,
-    simplified: dict | None = None,
     last_trade_times: dict[str, datetime | None] | None = None,
 ) -> list[Market]:
     """Parse a Polymarket Gamma market row into token-level Market rows."""
     pairs = _token_pairs(raw)
     if not pairs:
         return []
-    status = normalize_status(raw, simplified)
+    status = normalize_status(raw)
     fields = _market_fields(raw, status)
     prices = _parse_json_list(raw.get("outcomePrices"))
-    tokens = {
-        token["token_id"]: token
-        for token in (simplified or {}).get("tokens", [])
-        if isinstance(token.get("token_id"), str)
-    }
 
     markets = []
     for index, (token_id, outcome) in enumerate(pairs):
-        token = tokens.get(token_id, {})
+        known = index < len(prices) and prices[index] is not None
+        price = float(prices[index]) if known else None
+        result = None
+        if status == "settled" and price in (0, 1):
+            result = "yes" if price else "no"
         markets.append(
             Market(
                 platform_id=platform_id,
@@ -407,8 +402,8 @@ def parse_market_tokens(
                 token_id=token_id,
                 outcome_label=outcome,
                 subtitle=outcome,
-                result=_token_result(token, status),
-                last_price=_token_price(prices, index, token),
+                result=result,
+                last_price=price,
                 last_trade_time=(last_trade_times or {}).get(token_id),
                 **fields,
             )
@@ -420,7 +415,6 @@ def _persist_markets(
     conn: psycopg.Connection[dict[str, Any]],
     raw_markets: list[dict],
     *,
-    simplified: dict[str, dict] | None = None,
     latest: dict[str, dict[str, datetime | None]] | None = None,
 ) -> dict:
     """Persist a fully fetched snapshot in FK order, without network calls."""
@@ -433,7 +427,6 @@ def _persist_markets(
         markets = parse_market_tokens(
             raw,
             platform_id,
-            simplified=(simplified or {}).get(condition),
             last_trade_times=(latest or {}).get(condition),
         )
         if not markets:
@@ -463,10 +456,14 @@ def backfill(
     *,
     max_pages: int | None = None,
 ) -> dict:
-    """Backfill metadata. Use backfill_with_candlesticks for trade bars too."""
+    """Backfill metadata of every open market, tens of thousands in all.
+
+    Use backfill_fed_discovery for Fed markets only, and
+    backfill_with_candlesticks for trade bars too.
+    """
     client = PolymarketClient()
     with client:
-        raw_markets = client.list_markets(max_pages=max_pages)
+        raw_markets = client.list_markets(closed=False, max_pages=max_pages)
     return _persist_markets(conn, raw_markets)
 
 
@@ -479,7 +476,7 @@ def backfill_fed_discovery(
     active: bool | None = None,
     closed: bool | None = None,
 ) -> dict:
-    """Backfill targeted Fed/macro markets discovered via search + tag expansion."""
+    """Backfill targeted Fed/macro markets, closed ones too by default."""
     raw_markets = discover_fed_markets(
         queries=queries,
         limit_per_type=limit_per_type,
@@ -490,36 +487,137 @@ def backfill_fed_discovery(
     return _persist_markets(conn, raw_markets)
 
 
+def _stored_conditions(
+    conn: psycopg.Connection[dict[str, Any]], platform_id: int
+) -> dict[str, list[dict[str, Any]]]:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT condition_id, token_id, status, volume, last_trade_time
+            FROM pm_markets
+            WHERE platform_id = %s
+            """,
+            (platform_id,),
+        )
+        return _group_markets_by_condition(cur.fetchall())
+
+
+def _is_settled(rows: list[dict[str, Any]]) -> bool:
+    return all(row["status"] == "settled" for row in rows)
+
+
+def _traded_since(raw: dict, stored: list[dict[str, Any]]) -> bool:
+    """Whether the stored last trade times may be out of date."""
+    if float(raw.get("volume24hr") or 0) > 0:
+        return True
+    volume = _market_volume(raw)
+    if volume == 0:
+        return False
+    if not stored or any(row["volume"] != volume for row in stored):
+        return True
+    # A token may never trade, but one of them must have.
+    return not _is_settled(stored) and not any(row["last_trade_time"] for row in stored)
+
+
+def _run_all[R](
+    function: Callable[[str], R], conditions: Collection[str], failures: list[str]
+) -> Iterator[tuple[str, R]]:
+    """Call a trade request per condition in a few threads; yield results in order."""
+
+    def attempt(condition: str) -> tuple[R] | None:
+        try:
+            return (function(condition),)
+        except Exception:
+            logger.exception("Failed to fetch Polymarket trades for %s", condition)
+            return None
+
+    pool = ThreadPoolExecutor(MAX_WORKERS)
+    try:
+        results = pool.map(attempt, conditions)
+        for condition, result in zip(conditions, results, strict=True):
+            if result is None:
+                failures.append(condition)
+            else:
+                yield condition, result[0]
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
 def daily_refresh(
     conn: psycopg.Connection[dict[str, Any]],
     *,
-    limit: int | None = None,
     max_pages: int | None = None,
     include_closed: bool = False,
+    all_markets: bool = False,
 ) -> dict:
-    """Refresh active Polymarket markets and populate latest trade times."""
-    client = PolymarketClient()
-    list_kwargs: dict = {"max_pages": max_pages}
-    if not include_closed:
-        list_kwargs.update(closed=False, active=True)
-    if limit is not None:
-        list_kwargs["limit"] = limit
-    with client:
-        raw_markets = client.list_markets(**list_kwargs)
-        simplified = {
-            row["condition_id"]: row
-            for row in client.list_simplified_markets(max_pages=1)
-            if isinstance(row.get("condition_id"), str)
-        }
-        latest = {}
-        for raw in raw_markets:
-            pairs = _token_pairs(raw)
-            if pairs:
-                condition = raw["conditionId"]
-                latest[condition] = get_last_trade_times_by_token(
-                    client, condition_id=condition, token_ids=[t for t, _ in pairs]
+    """Refresh open Fed markets, latest trade times and stored open markets.
+
+    Stored markets that are not settled yet are always updated, also after they
+    close or if the listing does not include them.
+
+    Args:
+        conn: PostgreSQL connection.
+        max_pages: Stop the listing after this many pages of 100.
+        include_closed: Also store closed markets that are not stored yet.
+        all_markets: List every Polymarket market, not only those of the Fed
+            tag. There are tens of thousands, and one request per traded market.
+    """
+    with conn.transaction():
+        stored = _stored_conditions(conn, seed_polymarket_platform(conn))
+    pending = {condition for condition, rows in stored.items() if not _is_settled(rows)}
+    with PolymarketClient() as client:
+        if all_markets:
+            listed = client.list_markets(closed=False, max_pages=max_pages)
+            if include_closed:
+                listed += client.list_markets(closed=True, max_pages=max_pages)
+        else:
+            listed = extract_event_markets(
+                client.list_events(
+                    tag_id=FED_TAG_ID,
+                    related_tags=True,
+                    closed=None if include_closed else False,
+                    max_pages=max_pages,
                 )
-    return _persist_markets(conn, raw_markets, simplified=simplified, latest=latest)
+            )
+        found = {raw["conditionId"] for raw in listed if raw.get("conditionId")}
+        for batch in batched(sorted(pending - found), CONDITION_BATCH_SIZE):
+            listed += client.list_markets(condition_ids=list(batch))
+
+        markets: dict[str, dict] = {}
+        latest: dict[str, dict[str, datetime | None]] = {}
+        traded: dict[str, list[str]] = {}
+        for raw in listed:
+            condition = raw.get("conditionId")
+            closed = normalize_status(raw) != "active"
+            if closed and not include_closed and condition not in pending:
+                continue
+            pairs = _token_pairs(raw)
+            if not pairs:
+                continue
+            condition = str(condition)
+            rows = stored.get(condition, [])
+            markets[condition] = raw
+            # Unchanged times let the upsert accept the new price.
+            latest[condition] = {r["token_id"]: r["last_trade_time"] for r in rows}
+            if _traded_since(raw, rows):
+                traded[condition] = [token for token, _ in pairs]
+
+        failures: list[str] = []
+        lookups = _run_all(
+            lambda condition: get_last_trade_times_by_token(
+                client, condition_id=condition, token_ids=traded[condition]
+            ),
+            traded,
+            failures,
+        )
+        for condition, times in lookups:
+            latest[condition] |= {token: ts for token, ts in times.items() if ts}
+    # Storing the new volume without the trade time would hide the trade from
+    # the next refresh.
+    for condition in failures:
+        del markets[condition]
+    summary = _persist_markets(conn, list(markets.values()), latest=latest)
+    return {**summary, "failed_conditions": failures}
 
 
 def _get_polymarket_markets_for_candles(
@@ -532,7 +630,7 @@ def _get_polymarket_markets_for_candles(
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """
-            SELECT id, condition_id, token_id
+            SELECT id, condition_id, token_id, status, last_trade_time
             FROM pm_markets
             WHERE platform_id = %(platform_id)s
               AND condition_id IS NOT NULL
@@ -545,39 +643,30 @@ def _get_polymarket_markets_for_candles(
         return cur.fetchall()
 
 
-def _missing_candle_ids(
-    conn: psycopg.Connection[dict[str, Any]], market_ids: list[int]
-) -> set[int]:
-    if not market_ids:
-        return set()
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            """
-            SELECT candidate.market_id
-            FROM unnest(%(market_ids)s::int[]) AS candidate(market_id)
-            WHERE EXISTS (
-                SELECT 1 FROM pm_candlesticks c
-                WHERE c.market_id = candidate.market_id
-            )
-            """,
-            {"market_ids": market_ids},
+def _resume_points(
+    groups: dict[str, list[dict[str, Any]]], latest: dict[int, datetime]
+) -> dict[str, datetime | None]:
+    """Choose where each condition's trades resume, omitting finished ones.
+
+    Bars are stored only for whole days and complete histories, so nothing is
+    missing before a condition's newest bar once every token has one. Until then
+    the whole history is read (None).
+    """
+    points: dict[str, datetime | None] = {}
+    for condition, rows in groups.items():
+        stored = [latest.get(row["id"]) for row in rows]
+        newest = max((ts for ts in stored if ts), default=None)
+        if newest is None or None in stored:
+            points[condition] = None
+            continue
+        traded = max(
+            (row["last_trade_time"] for row in rows if row["last_trade_time"]),
+            default=None,
         )
-        return set(market_ids).difference(row["market_id"] for row in cur.fetchall())
-
-
-def _filter_condition_groups_missing_candles(
-    conn: psycopg.Connection[dict[str, Any]],
-    condition_groups: dict[str, list[dict[str, Any]]],
-) -> dict[str, list[dict[str, Any]]]:
-    """Keep entire conditions if any token is missing candles."""
-    missing = _missing_candle_ids(
-        conn, [row["id"] for rows in condition_groups.values() for row in rows]
-    )
-    return {
-        condition: rows
-        for condition, rows in condition_groups.items()
-        if any(row["id"] in missing for row in rows)
-    }
+        finished = _is_settled(rows) and traded and traded < newest + timedelta(days=1)
+        if not finished:
+            points[condition] = newest
+    return points
 
 
 def _group_markets_by_condition(
@@ -599,54 +688,58 @@ def backfill_candlesticks(
     missing_only: bool = True,
     trade_limit: int = 1000,
     max_pages_per_condition: int | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Fetch condition trades, derive token bars, and upsert `pm_candlesticks`.
 
     This is intentionally explicit/manual for now and does not run implicitly as
-    part of metadata ingest.
+    part of metadata ingest. Days get a bar once they are over (UTC). By default
+    each condition resumes at its newest stored bar; `missing_only=False` reads
+    every history again.
     """
     with conn.transaction():
         platform_id = seed_polymarket_platform(conn)
-        market_rows = _get_polymarket_markets_for_candles(
-            conn,
-            platform_id=platform_id,
-            status=status,
-        )
-        condition_groups = _group_markets_by_condition(market_rows)
-        if missing_only:
-            condition_groups = _filter_condition_groups_missing_candles(
-                conn, condition_groups
+        groups = _group_markets_by_condition(
+            _get_polymarket_markets_for_candles(
+                conn, platform_id=platform_id, status=status
             )
+        )
+        resume: dict[str, datetime | None] = dict.fromkeys(groups)
+        if missing_only:
+            ids = [row["id"] for rows in groups.values() for row in rows]
+            resume = _resume_points(groups, latest_candle_times(conn, ids))
+    today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def fetch(condition: str) -> tuple[list[Candlestick], bool]:
+        pagination = Pagination()
+        trades = iter_condition_trades(
+            client,
+            condition_id=condition,
+            limit=trade_limit,
+            max_pages=max_pages_per_condition,
+            stop_before=resume[condition],
+            pagination=pagination,
+        )
+        candles = aggregate_condition_candles(
+            trades,
+            {str(row["token_id"]): int(row["id"]) for row in groups[condition]},
+            pagination=pagination,
+        )
+        return [c for c in candles if c.ts < today], pagination.complete
 
     total_candles = 0
     total_markets = 0
     truncated = 0
-    client = PolymarketClient()
-    with client:
-        for condition_id, rows in condition_groups.items():
-            pagination = Pagination()
-            trades = iter_condition_trades(
-                client,
-                condition_id=condition_id,
-                limit=trade_limit,
-                max_pages=max_pages_per_condition,
-                pagination=pagination,
-            )
-            candles = aggregate_condition_candles(
-                trades,
-                {str(row["token_id"]): int(row["id"]) for row in rows},
-                pagination=pagination,
-            )
+    failures: list[str] = []
+    with PolymarketClient() as client:
+        for condition, (candles, complete) in _run_all(fetch, resume, failures):
             covered = {c.market_id for c in candles}
-            if not pagination.complete:
+            if not complete:
                 truncated += 1
-                # A candle for every token is the missing-only completion signal.
-                # Defer a partial batch if it would fill the last remaining gaps.
-                uncovered = [row["id"] for row in rows if row["id"] not in covered]
-                if not uncovered or not candles:
-                    continue
+                # A candle for every token means the history is complete up to
+                # its newest bar. Defer a partial batch that would claim so.
+                uncovered = {row["id"] for row in groups[condition]} - covered
                 with conn.transaction():
-                    if not _missing_candle_ids(conn, uncovered):
+                    if uncovered <= latest_candle_times(conn, list(uncovered)).keys():
                         continue
             if candles:
                 total_markets += len(covered)
@@ -655,8 +748,9 @@ def backfill_candlesticks(
 
     summary = {
         "platform_id": platform_id,
-        "conditions": len(condition_groups),
+        "conditions": len(resume),
         "truncated_conditions": truncated,
+        "failed_conditions": failures,
         "markets": total_markets,
         "candlesticks": total_candles,
     }

@@ -452,3 +452,58 @@ def test_extraction_requests_each_settled_date_once(monkeypatch, db_conn):
     assert extract(*whole, refresh=True) == 20
     stored = load_timeseries(db_conn, "EURUSD", *whole)
     assert len(stored) == 20
+
+
+def test_failed_kalshi_market_rolls_back_alone(postgres_dsn, db_conn, monkeypatch):
+    """Markets share one connection, each with its own transaction."""
+    from lseg_toolkit.timeseries.prediction_markets.kalshi import extractor
+    from lseg_toolkit.timeseries.prediction_markets.schema import PM_SCHEMA_SQL
+
+    db_conn.execute(PM_SCHEMA_SQL)
+    db_conn.commit()
+    markets = {
+        ticker: {
+            "ticker": ticker,
+            "status": "active",
+            "open_time": "2026-01-05T00:00:00Z",
+            "close_time": "2026-01-07T00:00:00Z",
+            "volume_fp": "5",
+        }
+        for ticker in ("A", "B", "C")
+    }
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.list_markets.return_value = list(markets.values())
+    client.get_last_trade_time.return_value = datetime(2026, 1, 6, tzinfo=UTC)
+    client.get_market.side_effect = lambda ticker: (
+        markets[ticker] | {"status": "finalized", "result": "yes"}
+    )
+    client.get_candlesticks_batch.side_effect = lambda tickers, start_ts: {
+        ticker: [{"end_period_ts": 1767744000}] for ticker in tickers
+    }
+    monkeypatch.setattr(extractor, "SERIES_TICKERS", ["FED"])
+    monkeypatch.setattr(extractor, "KalshiClient", lambda: client)
+    monkeypatch.setattr(extractor, "sync_fomc_meetings", lambda _conn: None)
+
+    def state():
+        rows = db_conn.execute(
+            """SELECT market_ticker, status, COUNT(ts) AS bars FROM pm_markets m
+               LEFT JOIN pm_candlesticks c ON c.market_id = m.id
+               GROUP BY 1, 2 ORDER BY 1"""
+        ).fetchall()
+        db_conn.commit()
+        return [tuple(row.values()) for row in rows]
+
+    assert extractor.daily_refresh(db_conn)["failed_count"] == 0
+    assert state() == [(ticker, "active", 1) for ticker in "ABC"]
+
+    # All three settle, but B's row is rejected after its candles were written.
+    client.list_markets.return_value = []
+    db_conn.execute("DELETE FROM pm_candlesticks")
+    db_conn.execute(
+        """ALTER TABLE pm_markets ADD CHECK
+           (market_ticker <> 'B' OR status <> 'settled')"""
+    )
+    db_conn.commit()
+    assert extractor.daily_refresh(db_conn)["failed_markets"] == ["B"]
+    assert state() == [("A", "settled", 1), ("B", "active", 0), ("C", "settled", 1)]
