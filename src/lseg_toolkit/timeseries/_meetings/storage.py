@@ -106,14 +106,72 @@ def upsert_many(conn: Connection, table: str, meetings: Sequence[BaseMeeting]) -
     return len(meetings)
 
 
+def _known_dates(conn: Connection, table: str, source: str) -> list[date]:
+    """Decisions stored from ``source``, a bank's own list of them.
+
+    Years with a past meeting from elsewhere, such as the schedule, are left out:
+    that meeting still has to be confirmed.
+    """
+    # A transaction of its own keeps the caller's connection idle while fetching.
+    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            sql.SQL("""
+                SELECT meeting_date FROM {0}
+                WHERE source = %(source)s
+                  AND EXTRACT(YEAR FROM meeting_date) NOT IN (
+                      SELECT EXTRACT(YEAR FROM meeting_date) FROM {0}
+                      WHERE meeting_date < CURRENT_DATE
+                        AND source NOT IN (%(source)s, 'manual')
+                  )
+                ORDER BY meeting_date
+            """).format(_table(table)),
+            {"source": source},
+        )
+        return [row["meeting_date"] for row in cur.fetchall()]
+
+
+def _delete_misdated(
+    conn: Connection, table: str, source: str, meetings: Sequence[BaseMeeting]
+) -> int:
+    """Remove rows from ``source`` that are not decisions, unless they were edited."""
+    with conn.cursor() as cur:
+        cur.execute(
+            sql.SQL("""
+                DELETE FROM {}
+                WHERE source = %s AND NOT meeting_date = ANY(%s)
+                  AND dissent_count = 0
+                  AND COALESCE(vote_for, vote_against) IS NULL
+                  AND COALESCE(statement_url, minutes_url) IS NULL
+            """).format(_table(table)),
+            (source, [meeting.meeting_date for meeting in meetings]),
+        )
+        return cur.rowcount
+
+
 def sync_meetings(
     conn: Connection,
     table: str,
-    fetch_fn: Callable[[], Sequence[BaseMeeting]],
+    fetch_fn: Callable[[list[date]], Sequence[BaseMeeting]],
     label: str,
+    *,
+    source: str,
+    misdated_source: str | None = None,
 ) -> int:
-    """Fetch before opening the write transaction."""
-    count = upsert_many(conn, table, fetch_fn())
+    """Fetch before opening the write transaction.
+
+    ``fetch_fn`` receives the decision dates already stored from ``source``, so
+    it need not download the archives again. ``misdated_source`` marks rows of
+    earlier versions, which took the day a rate changed for the decision date.
+    """
+    meetings = fetch_fn(_known_dates(conn, table, source))
+    removed = 0
+    with conn.transaction():
+        count = upsert_many(conn, table, meetings)
+        # Without rates, the old rows remain the only record of the changes.
+        if misdated_source and any(m.rate_upper is not None for m in meetings):
+            removed = _delete_misdated(conn, table, misdated_source, meetings)
+    if removed:
+        logger.info("Removed %d %s rows not dated by a decision", removed, label)
     logger.info("Upserted %d %s meetings", count, label)
     return count
 

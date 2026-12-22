@@ -24,7 +24,12 @@ from lseg_toolkit.timeseries.constants import (
     QUARTERLY_MONTH_CODES,
     USD_REPO_RICS,
 )
-from lseg_toolkit.timeseries.fetch import _fetch_raw_histories
+from lseg_toolkit.timeseries.enums import Granularity
+from lseg_toolkit.timeseries.fetch import (
+    _clamp_frame,
+    _fetch_raw_histories,
+    _lseg_history_bounds,
+)
 
 if TYPE_CHECKING:
     from typing import Any
@@ -35,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 
 _BOND_FIELDS = ["BID", "ASK", "MID_YLD_1", "ACCR_INT", "MOD_DURTN"]
-_REPO_FIELDS = ["BID", "ASK", "MID_PRICE"]
+_REPO_FIELDS = ["BID", "ASK", "MID_PRICE", "FIXING_1"]
 _REPO_RICS = {tenor: USD_REPO_RICS[tenor] for tenor in ("ON", "1W", "1M", "2M", "3M")}
 _REPO_RICS["SOFR"] = "USDSOFR="
 
@@ -107,15 +112,19 @@ class BondBasisExtractor:
         end: date,
         interval: str = "daily",
     ) -> pd.DataFrame:
+        """Fetch both dates inclusive, keeping the provider's timezone-naive index."""
+        req_start, req_end = _lseg_history_bounds(start, end, Granularity(interval))
         frame = self.client.get_history(
             ric,
             fields=fields,
-            start=start.isoformat(),
-            end=end.isoformat(),
+            start=req_start,
+            end=req_end,
             interval=interval,
             raise_on_none=isinstance(ric, list) and len(ric) > 1,
         )
-        return frame if frame is not None else pd.DataFrame()
+        if frame is None or frame.empty:
+            return pd.DataFrame()
+        return _clamp_frame(frame, start, end).tz_localize(None)
 
     def get_continuous_futures_history(
         self,

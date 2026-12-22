@@ -84,7 +84,7 @@ def _download_notes(session: Any) -> tuple[TreasuryNote, ...]:
             "filter": "security_type:eq:Note",
             "fields": "cusip,security_term,int_rate,issue_date,maturity_date,auction_date,original_security_term",
             "sort": "-auction_date",
-            "page[size]": 500,
+            "page[size]": 10_000,
             "page[number]": page,
         }
         try:

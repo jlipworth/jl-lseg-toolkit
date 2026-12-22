@@ -67,7 +67,10 @@ def fetch_boe_bank_rate_html(
     if end_date is None:
         end_date = date(date.today().year + 5, 12, 31)
     return fetch_html(
-        url, params=_build_iadb_params(start_date, end_date), timeout=60.0
+        url,
+        params=_build_iadb_params(start_date, end_date),
+        browser=True,
+        timeout=60.0,
     )
 
 

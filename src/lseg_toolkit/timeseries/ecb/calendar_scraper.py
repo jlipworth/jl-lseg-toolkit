@@ -3,17 +3,33 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from datetime import date
 
+from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries._meetings.calendar import (
     MONTH_PATTERN,
     MONTHS,
+    calendar_client,
     calendar_text,
     fetch_html,
+    get_pages,
 )
 from lseg_toolkit.timeseries.ecb.models import ECBMeeting
 
 ECB_CALENDAR_URL = "https://www.ecb.europa.eu/press/calendars/mgcgc/html/index.en.html"
+
+# One page per year of everything published about monetary policy decisions.
+_DECISIONS_URL = (
+    "https://www.ecb.europa.eu/press/govcdec/mopo/{}/html/index_include.en.html"
+)
+_FIRST_YEAR = 1999
+_DAY_RE = re.compile(
+    r'<dt\b[^>]*\bisoDate="(\d{4}-\d{2}-\d{2})"(.*?)(?=<dt\b|\Z)', re.S | re.I
+)
+_DECISION_RE = re.compile(
+    r'<a\b[^>]*\bhref="/press/pr/[^"]*"[^>]*>\s*Monetary policy decisions\b', re.I
+)
 
 # Live ECB calendar lists each row as "DD/MM/YYYY <description>". The rate
 # decision is announced on Day 2 of the monetary-policy meeting (followed by
@@ -97,3 +113,35 @@ def fetch_future_ecb_meetings(
     url: str = ECB_CALENDAR_URL,
 ) -> list[ECBMeeting]:
     return parse_future_ecb_meetings(fetch_html(url), today=today)
+
+
+def fetch_decision_dates(
+    known_dates: Collection[date] = (), *, today: date | None = None
+) -> list[date]:
+    """Return every announcement date since 1999, holds included.
+
+    Pages are requested from the last known year on, and for years without a
+    known date.
+    """
+    today = today or date.today()
+    known_years = {day.year for day in known_dates}
+    complete = known_years - {max(known_years, default=None)}
+    years = [
+        year for year in range(_FIRST_YEAR, today.year + 1) if year not in complete
+    ]
+    dates = set(known_dates)
+    with calendar_client() as client:
+        pages = get_pages(client, map(_DECISIONS_URL.format, years))
+    for year, page in zip(years, pages, strict=True):
+        # A new year's page appears with its first decision.
+        if year == today.year and page.status_code == 404:
+            continue
+        found = {
+            date.fromisoformat(day)
+            for day, entry in _DAY_RE.findall(page.text)
+            if page.is_success and _DECISION_RE.search(entry)
+        }
+        if not found and (year < today.year or page.is_error):
+            raise DataRetrievalError(f"No ECB decisions found for {year}")
+        dates |= found
+    return sorted(dates)

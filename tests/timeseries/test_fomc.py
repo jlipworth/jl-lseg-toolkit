@@ -8,7 +8,6 @@ import pytest
 
 from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries.fomc import fetcher
-from lseg_toolkit.timeseries.fomc.models import FOMCMeeting
 
 CALENDAR_HTML = """
 <div class="panel panel-default">
@@ -83,7 +82,41 @@ def test_statement_dates_request_only_indexes(monkeypatch):
         ]
     factory.assert_called_once()
     assert client.is_closed
-    assert requested == [f"/monetarypolicy/{name}" for name in pages]
+    assert sorted(requested) == sorted(f"/monetarypolicy/{name}" for name in pages)
+
+
+def test_repeat_sync_downloads_the_calendar_once(monkeypatch):
+    """Stored years are not downloaded again, nor is the page with both lists."""
+    monkeypatch.setattr(fetcher, "_FIRST_STATEMENT_YEAR", 2024)
+    statement = '<a href="/newsevents/pressreleases/monetary{}a.htm">HTML</a>'
+    pages = {
+        "/monetarypolicy/fomccalendars.htm": CALENDAR_HTML.replace("2026", "2097")
+        + statement.format("20260128"),
+        "/monetarypolicy/fomchistorical2025.htm": statement.format("20250129").replace(
+            "HTML", "Statement"
+        ),
+    }
+    requested = []
+
+    def respond(request):
+        requested.append(request.url.path)
+        return httpx.Response(200, text=pages[request.url.path])
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(httpx, "Client", lambda **_kw: client)
+    monkeypatch.setattr(fetcher, "fetch_fed_funds_rate_history", lambda _key: [])
+    meetings = fetcher.fetch_fomc_meetings(
+        allow_missing_rate_history=True, known_dates=[date(2024, 1, 31)]
+    )
+    assert [m.meeting_date for m in meetings if m.source == "fedtools"] == [
+        date(2024, 1, 31),
+        date(2025, 1, 29),
+        date(2026, 1, 28),
+    ]
+    assert [m.meeting_date.year for m in meetings if m.source == "fed_calendar"][
+        -2:
+    ] == [2097, 2097]
+    assert requested == list(pages)
 
 
 @pytest.mark.parametrize("status", [200, 503])
@@ -140,41 +173,22 @@ class TestCalendarScraper:
         assert meetings[1].has_sep is True
 
 
-class TestFetchFOMCMeetings:
-    @patch("lseg_toolkit.timeseries.fomc.fetcher.fetch_future_fomc_meetings")
-    @patch("lseg_toolkit.timeseries.fomc.fetcher.fetch_fomc_dates_from_fedtools")
-    @patch("lseg_toolkit.timeseries.fomc.fetcher.fetch_fed_funds_rate_history")
-    def test_fetch_fomc_meetings_merges_future_schedule(
-        self,
-        mock_rate_history,
-        mock_fedtools,
-        mock_future,
-    ):
-        from lseg_toolkit.timeseries.fomc.fetcher import fetch_fomc_meetings
-
-        mock_fedtools.return_value = [date(2026, 1, 28)]
-        mock_rate_history.return_value = [
-            {"date": date(2026, 1, 29), "upper": 4.50, "lower": 4.25}
-        ]
-        mock_future.return_value = [
-            FOMCMeeting(
-                meeting_date=date(2026, 3, 18),
-                meeting_start_date=date(2026, 3, 17),
-                source="fed_calendar",
-                has_sep=True,
-                has_presser=True,
-            )
-        ]
-
-        meetings = fetch_fomc_meetings()
-
-        assert [meeting.meeting_date for meeting in meetings] == [
-            date(2026, 1, 28),
-            date(2026, 3, 18),
-        ]
-        assert meetings[0].source == "fedtools"
-        assert meetings[0].rate_upper == 4.50
-        assert meetings[1].source == "fed_calendar"
+def test_fetch_fomc_meetings_merges_future_schedule(monkeypatch):
+    monkeypatch.setattr(
+        fetcher,
+        "_download_calendar",
+        lambda _known: ([date(2026, 1, 28)], CALENDAR_HTML.replace("2027", "2097")),
+    )
+    monkeypatch.setattr(
+        fetcher,
+        "fetch_fed_funds_rate_history",
+        lambda _key: [{"date": date(2026, 1, 29), "upper": 4.50, "lower": 4.25}],
+    )
+    recorded, *_, scheduled = fetcher.fetch_fomc_meetings()
+    assert (recorded.meeting_date, recorded.source) == (date(2026, 1, 28), "fedtools")
+    assert recorded.rate_upper == 4.50
+    assert scheduled.meeting_date == date(2097, 3, 17)
+    assert scheduled.source == "fed_calendar"
 
 
 def test_spaced_headings_december_rollover_and_reversed_dates():

@@ -24,15 +24,19 @@ def sync_ecb_meetings(
     allow_missing_rate_history: bool = True,
 ) -> int:
     """Fetch ECB meetings and upsert them into PostgreSQL."""
-    from lseg_toolkit.timeseries.ecb.fetcher import fetch_ecb_meetings
+    from lseg_toolkit.timeseries.ecb.fetcher import ECB_SOURCE, fetch_ecb_meetings
 
     return storage.sync_meetings(
         conn,
         _TABLE,
-        lambda: fetch_ecb_meetings(
-            api_key=api_key, allow_missing_rate_history=allow_missing_rate_history
+        lambda known: fetch_ecb_meetings(
+            api_key=api_key,
+            allow_missing_rate_history=allow_missing_rate_history,
+            known_dates=known,
         ),
         "ECB",
+        source=ECB_SOURCE,
+        misdated_source="fred+ecb_calendar",
     )
 
 

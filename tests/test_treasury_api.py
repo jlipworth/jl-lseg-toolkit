@@ -53,6 +53,15 @@ def test_complete_pages_reuse_session_and_count_skipped_rows():
         factory.return_value.__exit__.assert_called_once()
 
 
+def test_every_auction_fits_in_one_request():
+    """The API holds about 2,100 note auctions and allows 10,000 rows a page."""
+    with patch("httpx.Client") as factory:
+        session = factory.return_value.__enter__.return_value
+        session.get.side_effect = [page([ROW], 1)]
+        fetch_all_notes()
+        assert session.get.call_args.kwargs["params"]["page[size]"] == 10_000
+
+
 @pytest.mark.parametrize(
     "failure",
     [

@@ -15,6 +15,7 @@ import psycopg
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
+from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries.fomc import sync_fomc_meetings
 from lseg_toolkit.timeseries.fomc.storage import get_fomc_meetings
 from lseg_toolkit.timeseries.prediction_markets.kalshi.client import KalshiClient
@@ -282,8 +283,16 @@ def _fetch_markets(
 def _sync(
     conn: Connection, *, daily: bool, connection_factory: ConnectionFactory | None
 ) -> dict:
-    sync_fomc_meetings(conn)
+    sync_error = None
+    try:
+        sync_fomc_meetings(conn)
+    except DataRetrievalError as exc:
+        sync_error = exc
     meetings = fomc_meeting_ids(get_fomc_meetings(conn))
+    if sync_error:
+        if not meetings:
+            raise sync_error
+        logger.warning("FOMC sync failed, using stored meetings: %s", sync_error)
     platform_id = seed_kalshi_platform(conn)
     summary: dict = {"platform_id": platform_id, "series": {}, "failed_markets": []}
     client = KalshiClient()

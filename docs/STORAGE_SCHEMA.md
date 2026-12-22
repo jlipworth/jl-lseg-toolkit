@@ -83,6 +83,17 @@ Notable current `scheduler_state` columns:
 | `pm_markets` | Market/outcome layer |
 | `pm_candlesticks` | Stored PM candles |
 
+`meeting_date` is the announcement date. A new rate can apply later: the next day for the FOMC
+and the Bank of Canada, up to a week later for the ECB. Until the rate source shows it, the
+decision and rate stay empty. Every past decision has a row, holds included, from these sources:
+
+| Table | Decision dates | Rates |
+|-------|----------------|-------|
+| `fomc_meetings` | Fed statement lists, from 1994 | FRED, from December 2008 |
+| `ecb_meetings` | ECB decision pages, from 1999 | FRED `ECBDFR` |
+| `boe_meetings` | MPC voting record, from June 1997; rate changes from 1995 before that | BoE `IUDBEDR` |
+| `boc_meetings` | Policy rate page and press releases, from 2009 | Valet `V39079`, from April 2009 |
+
 This is the active schema used by:
 - `timeseries/fomc/`, `timeseries/ecb/`, `timeseries/boe/`, `timeseries/boc/`
 - `timeseries/prediction_markets/kalshi/`

@@ -23,15 +23,18 @@ def sync_boe_meetings(
     api_key: str | None = None,
     allow_missing_rate_history: bool = True,
 ) -> int:
-    from lseg_toolkit.timeseries.boe.fetcher import fetch_boe_meetings
+    from lseg_toolkit.timeseries.boe.fetcher import BOE_SOURCE, fetch_boe_meetings
 
     return storage.sync_meetings(
         conn,
         _TABLE,
-        lambda: fetch_boe_meetings(
+        lambda _known: fetch_boe_meetings(
             api_key=api_key, allow_missing_rate_history=allow_missing_rate_history
         ),
         "BoE",
+        source=BOE_SOURCE,
+        # The first day of the rate series used to be stored as a decision.
+        misdated_source=BOE_SOURCE,
     )
 
 
