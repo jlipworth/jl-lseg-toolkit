@@ -1,19 +1,24 @@
-"""BoC meeting/rate fetcher - calendar dates + Valet API Target Overnight Rate."""
+"""BoC meeting/rate fetcher - announcement dates + Valet Target Overnight Rate."""
 
 from __future__ import annotations
 
-from datetime import date
+from collections.abc import Collection
+from datetime import date, timedelta
 
 import httpx
 
 from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries._meetings import history
-from lseg_toolkit.timeseries.boc.calendar_scraper import fetch_future_boc_meetings
+from lseg_toolkit.timeseries.boc.calendar_scraper import (
+    fetch_decision_dates,
+    fetch_future_boc_meetings,
+)
 from lseg_toolkit.timeseries.boc.models import BoCMeeting
 
 VALET_BASE_URL = "https://www.bankofcanada.ca/valet"
 # V39079 = "Target for the overnight rate" — verified against the Valet API.
 BOC_TARGET_RATE_SERIES = "V39079"
+BOC_SOURCE = "boc_announcements+valet"
 
 
 def fetch_target_rate_history(
@@ -63,16 +68,24 @@ def build_boc_meetings_from_dates(
     return history.build_history(
         dates,
         rate_history,
-        lambda day: BoCMeeting(meeting_date=day, source="valet+boc_calendar"),
+        lambda day: BoCMeeting(meeting_date=day, source=BOC_SOURCE),
+        # Since 2021 a new rate applies from the day after its announcement.
+        effective_lag=timedelta(days=1),
     )
 
 
 def fetch_boc_meetings(
     allow_missing_rate_history: bool = True,
+    known_dates: Collection[date] = (),
 ) -> list[BoCMeeting]:
+    """Fetch past BoC decisions with their rate, and the scheduled meetings.
+
+    Pass the announcement dates already stored to skip the archive.
+    """
     rates = history.fetch_bank_history(
         fetch_target_rate_history, allow_missing_rate_history
     )
-    return history.fetch_rate_derived_meetings(
-        rates, build_boc_meetings_from_dates, fetch_future_boc_meetings
+    return history.with_schedule(
+        build_boc_meetings_from_dates(fetch_decision_dates(known_dates), rates),
+        fetch_future_boc_meetings,
     )

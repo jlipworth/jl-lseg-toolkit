@@ -31,15 +31,18 @@ def sync_fomc_meetings(
     allow_missing_rate_history: bool = True,
 ) -> int:
     """Fetch FOMC meetings and upsert them into PostgreSQL."""
-    from lseg_toolkit.timeseries.fomc.fetcher import fetch_fomc_meetings
+    from lseg_toolkit.timeseries.fomc.fetcher import FOMC_SOURCE, fetch_fomc_meetings
 
     return storage.sync_meetings(
         conn,
         _TABLE,
-        lambda: fetch_fomc_meetings(
-            api_key=api_key, allow_missing_rate_history=allow_missing_rate_history
+        lambda known: fetch_fomc_meetings(
+            api_key=api_key,
+            allow_missing_rate_history=allow_missing_rate_history,
+            known_dates=known,
         ),
         "FOMC",
+        source=FOMC_SOURCE,
     )
 
 

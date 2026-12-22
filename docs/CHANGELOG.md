@@ -21,6 +21,8 @@ All notable changes to this project are documented here.
   `SCHEDULER_REQUEST_RETRY_DELAY` (5 seconds) instead of the job's 60 second retry delay
 - Valuation and return ratios for an index load about 4 times faster
 - Earnings-date prices for several dates share a request, about 4 times faster for an index
+- Repeated FOMC syncs make 3 requests instead of 31: archive years already stored are skipped
+- Treasury auctions load in one request instead of five
 - Documentation now reflects timeseries, scheduler, FOMC, and prediction-markets as first-class repo surfaces
 - CI-aligned contributor guidance now centers on `make ci-local`
 - Repo examples/docs now avoid stale flags and outdated schema/table names
@@ -36,6 +38,12 @@ All notable changes to this project are documented here.
 - Fixings published after the run that first asked for them are now stored
 - Repeatedly failing instruments are retried daily instead of being paused forever
 - FOMC decisions use the rate effective the day after the statement
+- ECB and Bank of Canada decisions are dated by their announcement, not by the day the rate
+  changed, and the ECB, Bank of Canada and Bank of England tables include holds. The next sync
+  removes the rows with the old dates, except those with votes or links added
+- The Bank of Canada meeting schedule loads again; the site refuses browser user agents
+- A failed FOMC sync no longer stops the Kalshi refresh when meetings are already stored
+- Bond-basis histories include the start date, all of the last day of intraday bars, and SOFR
 - `pytest` no longer runs live tests by default, and none of them write to a configured database
 - Removed stale CLI/documentation references such as nonexistent `--db` / `--ric` examples
 - Archived implementation-plan / roadmap docs that had become historical rather than active guidance

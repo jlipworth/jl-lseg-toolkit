@@ -1,8 +1,12 @@
 """Tests for Kalshi data extractor/orchestrator."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from lseg_toolkit.exceptions import DataRetrievalError
+from lseg_toolkit.timeseries.prediction_markets.kalshi import extractor
 from lseg_toolkit.timeseries.prediction_markets.kalshi.extractor import (
     SERIES_TICKERS,
     _fetch_candlesticks_for_markets,
@@ -226,6 +230,26 @@ class TestBackfill:
         # Should have called seed_kalshi_platform (via SQL)
         calls = [str(c) for c in mock_cursor.execute.call_args_list]
         assert any("pm_platforms" in c for c in calls)
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_failed_fomc_sync_falls_back_to_stored_meetings(stored, caplog):
+    mock_conn, _ = make_mock_conn(fetchone={"id": 1})
+    meetings = [{"id": 7, "meeting_date": date(2026, 3, 18)}] if stored else []
+    with (
+        patch.object(
+            extractor, "sync_fomc_meetings", side_effect=DataRetrievalError("Fed down")
+        ),
+        patch.object(extractor, "get_fomc_meetings", return_value=meetings),
+        patch.object(extractor, "KalshiClient") as client_cls,
+    ):
+        client_cls.return_value.list_markets.return_value = []
+        if stored:
+            assert daily_refresh(mock_conn)["platform_id"] == 1
+            assert "using stored meetings" in caplog.text
+        else:
+            with pytest.raises(DataRetrievalError, match="Fed down"):
+                daily_refresh(mock_conn)
 
 
 class TestDailyRefresh:

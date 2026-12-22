@@ -343,6 +343,78 @@ def test_fomc_resync_corrects_a_stored_decision(db_conn):
     assert float(stored["rate_upper"]) == 5.0
 
 
+def test_boc_sync_replaces_rows_dated_by_effective_date(db_conn, monkeypatch):
+    from lseg_toolkit.timeseries import boc
+
+    announced, effective = date(2024, 6, 5), date(2024, 6, 6)
+    april, noted = date(2024, 4, 10), date(2023, 7, 13)
+    boc.upsert_boc_meetings(
+        db_conn,
+        [
+            boc.BoCMeeting(meeting_date=day, source=source, **extra)
+            for day, source, extra in [
+                (effective, "valet+boc_calendar", {"rate_upper": 4.75}),
+                # Rows somebody worked on are kept.
+                (noted, "valet+boc_calendar", {"statement_url": "https://x"}),
+                (date(2024, 3, 7), "manual", {"rate_upper": 5.0}),
+                (announced, "boc_calendar", {}),
+            ]
+        ],
+    )
+    known = []
+
+    def dates(stored):
+        known.append(set(stored))
+        return [april, announced]
+
+    rates = {april: 5.0, date(2024, 4, 11): 5.0, announced: 5.0, effective: 4.75}
+    monkeypatch.setattr(boc.fetcher, "fetch_decision_dates", dates)
+    monkeypatch.setattr(boc.fetcher, "fetch_future_boc_meetings", list)
+
+    # Without rates, the old rows are the only record of the change.
+    monkeypatch.setattr(boc.fetcher, "fetch_target_rate_history", dict)
+    boc.sync_boc_meetings(db_conn)
+    assert len(boc.get_boc_meetings(db_conn)) == 5
+
+    monkeypatch.setattr(boc.fetcher, "fetch_target_rate_history", lambda: rates)
+    for _ in range(2):
+        boc.sync_boc_meetings(db_conn)
+    stored = {m["meeting_date"]: m for m in boc.get_boc_meetings(db_conn)}
+    assert sorted(stored) == [noted, date(2024, 3, 7), april, announced]
+    assert (stored[announced]["decision"], stored[announced]["rate_change_bps"]) == (
+        "cut",
+        -25,
+    )
+    # 2024 is known once the row from the schedule has its decision.
+    assert known == [set(), set(), {april, announced}]
+
+
+def test_year_with_unconfirmed_meetings_is_not_known(db_conn):
+    """A past meeting stored from the schedule only, as without a FRED key."""
+    from lseg_toolkit.timeseries import ecb
+    from lseg_toolkit.timeseries._meetings import storage
+
+    listed = [date(2024, 1, 25), date(2025, 1, 30), date(2025, 3, 6)]
+    ecb.upsert_ecb_meetings(
+        db_conn,
+        [ecb.ECBMeeting(meeting_date=day, source="listed") for day in listed]
+        + [
+            ecb.ECBMeeting(meeting_date=date(2024, 3, 7), source="ecb_calendar"),
+            ecb.ECBMeeting(meeting_date=date(2025, 4, 17), source="manual"),
+            ecb.ECBMeeting(meeting_date=date(2999, 1, 1), source="ecb_calendar"),
+        ],
+    )
+    known = []
+    storage.sync_meetings(
+        db_conn,
+        "ecb_meetings",
+        lambda dates: known.extend(dates) or [],
+        "ECB",
+        source="listed",
+    )
+    assert known == listed[1:]
+
+
 @pytest.mark.usefixtures("ambient_postgres")
 def test_extraction_requests_each_settled_date_once(monkeypatch, db_conn):
     """Coverage, rows and planning agree through the real schema."""

@@ -187,12 +187,48 @@ def extractor(mock_db, mock_client):
     return BondBasisExtractor(conn, client=mock_client)
 
 
+def history_frame(columns, start="2024-01-02"):
+    rows = len(next(iter(columns.values())))
+    return pd.DataFrame(columns, index=pd.date_range(start, periods=rows))
+
+
+class TestHistoryBounds:
+    """LSEG excludes the first date of daily and the last day of intraday requests."""
+
+    START, END = date(2024, 1, 2), date(2024, 1, 4)
+
+    def fetch(self, client, interval, index):
+        client.get_history.return_value = pd.DataFrame(
+            {"SETTLE": range(len(index))}, index=pd.to_datetime(index)
+        )
+        frame = BondBasisExtractor(client=client).get_continuous_futures_history(
+            "TY", self.START, self.END, interval
+        )
+        sent = client.get_history.call_args.kwargs
+        return frame, (sent["start"], sent["end"])
+
+    def test_daily_includes_the_start_date(self, mock_client):
+        days = ["2024-01-01", "2024-01-02", "2024-01-04"]
+        frame, bounds = self.fetch(mock_client, "daily", days)
+        assert bounds == ("2024-01-01", "2024-01-04")
+        assert frame.index.tolist() == [
+            pd.Timestamp("2024-01-02"),
+            pd.Timestamp("2024-01-04"),
+        ]
+
+    def test_intraday_includes_the_whole_last_day(self, mock_client):
+        bars = ["2024-01-02 00:00", "2024-01-04 23:00"]
+        frame, bounds = self.fetch(mock_client, "hourly", bars)
+        assert bounds == ("2024-01-02T00:00:00Z", "2024-01-04T23:59:59Z")
+        assert len(frame) == 2
+
+
 class TestContinuousFuturesHistory:
     """Test continuous futures history fetching."""
 
     def test_get_continuous_futures_basic(self, mock_client, extractor):
         """Should fetch continuous front contract (c1)."""
-        mock_df = pd.DataFrame(
+        mock_df = history_frame(
             {
                 "OPEN_PRC": [110.0],
                 "HIGH_1": [111.0],
@@ -241,7 +277,7 @@ class TestDiscreteContractHistory:
     def test_discrete_contract_decade_suffix(
         self, mock_client, extractor, year, expected
     ):
-        mock_client.get_history.return_value = pd.DataFrame({"SETTLE": [110.5]})
+        mock_client.get_history.return_value = history_frame({"SETTLE": [110.5]})
         with patch("lseg_toolkit.timeseries.bond_basis.extractor.date") as mock_date:
             mock_date.today.return_value = date(2024, 1, 15)
             extractor.get_discrete_contract_history(
@@ -313,7 +349,7 @@ class TestBondPriceHistory:
         prices = {"BID": [100.5]}
         if not identifier.endswith("="):
             prices.update(ASK=[100.6], MID_YLD_1=[2.5])
-        mock_client.get_history.return_value = pd.DataFrame(prices)
+        mock_client.get_history.return_value = history_frame(prices)
         result = extractor.get_bond_price_history(
             identifier, start_date=date(2024, 1, 1), end_date=date(2024, 1, 31)
         )
@@ -338,12 +374,14 @@ class TestRepoRateHistory:
         prices = {"MID_PRICE": [5.125]}
         if tenor == "ON":
             prices.update(BID=[5.1], ASK=[5.15])
-        mock_client.get_history.return_value = pd.DataFrame(prices)
+        mock_client.get_history.return_value = history_frame(prices)
         result = extractor.get_repo_rate_history(
             date(2024, 1, 1), date(2024, 1, 31), tenor=tenor
         )
         assert not result.empty
         assert mock_client.get_history.call_args.args[0] == ric
+        # LSEG publishes the SOFR fixing in this field only.
+        assert "FIXING_1" in mock_client.get_history.call_args.kwargs["fields"]
 
     def test_get_repo_rate_invalid_tenor(self, mock_client, extractor):
         """Invalid tenor should return empty DataFrame."""
@@ -362,7 +400,7 @@ class TestExtractAll:
     def test_extract_all_basic(self, mock_client, extractor):
         """extract_all should orchestrate all data fetching."""
         # Mock continuous futures
-        mock_client.get_history.return_value = pd.DataFrame({"SETTLE": [110.5] * 10})
+        mock_client.get_history.return_value = history_frame({"SETTLE": [110.5] * 10})
 
         # Mock deliverable basket
         mock_client.get_data.return_value = pd.DataFrame(
@@ -388,7 +426,7 @@ class TestExtractAll:
 
     def test_extract_all_fetches_all_components(self, mock_client, extractor):
         """extract_all should fetch futures, bonds, and repo rates."""
-        mock_client.get_history.return_value = pd.DataFrame({"SETTLE": [110.5]})
+        mock_client.get_history.return_value = history_frame({"SETTLE": [110.5]})
         mock_client.get_data.return_value = pd.DataFrame(
             {
                 "Instrument": ["91282CFV8="],
@@ -539,7 +577,7 @@ def test_invalid_csv_layout_or_row(tmp_path, csv):
 
 
 def test_component_failures_do_not_discard_successes(mock_client):
-    data = pd.DataFrame({"BID": [1, 2]})
+    data = history_frame({"BID": [1, 2]}, "2025-01-01")
     mock_client.get_data.return_value = pd.DataFrame({"Instrument": ["A=", "B="]})
     mock_client.get_history.side_effect = [
         RuntimeError("futures failed"),
@@ -559,8 +597,8 @@ def test_component_failures_do_not_discard_successes(mock_client):
         "bond B: bond failed",
         "repo 1M: repo failed",
     ]
-    assert result.bonds["A"] is data and result.bond_rows == 2
-    assert result.repo["SOFR"] is data and result.repo_rows == 6
+    assert result.bonds["A"].equals(data) and result.bond_rows == 2
+    assert result.repo["SOFR"].equals(data) and result.repo_rows == 6
     assert len(result.basket) == 2
     mock_client.close.assert_not_called()
 
@@ -570,7 +608,7 @@ def test_malformed_basket_row_does_not_discard_valid_bonds(mock_client, invalid)
     mock_client.get_data.return_value = pd.DataFrame(
         {"Instrument": ["A=", invalid, "B="]}
     )
-    mock_client.get_history.return_value = pd.DataFrame({"BID": [1]})
+    mock_client.get_history.return_value = history_frame({"BID": [1]}, "2025-01-01")
     with BondBasisExtractor(client=mock_client) as extractor:
         result = extractor.extract_all("TY", date(2025, 1, 1), date(2025, 1, 2))
     assert result.errors == ["basket TY: invalid Instrument in row 2"]
@@ -585,12 +623,12 @@ def test_default_client_and_failed_basket():
     ) as factory:
         client = factory.return_value
         client.get_data.side_effect = RuntimeError("offline")
-        client.get_history.return_value = pd.DataFrame({"BID": [1]})
+        client.get_history.return_value = history_frame({"BID": [1]}, "2025-01-01")
         with BondBasisExtractor() as extractor:
             result = extractor.extract_all("TY", date(2025, 1, 1), date(2025, 1, 2))
         client.close.assert_called_once()
         assert result.errors == ["basket TY: offline"]
-        assert result.futures is client.get_history.return_value
+        assert result.futures.equals(client.get_history.return_value)
         assert result.repo_rows == 4
 
 
@@ -598,9 +636,14 @@ def test_extract_all_batches_distinct_bond_and_repo_histories(mock_client):
     mock_client.get_data.return_value = pd.DataFrame({"Instrument": ["A=", "B=", "A="]})
     repos = ["USONRP=", "US1MRP=", "US3MRP=", "USDSOFR="]
     mock_client.get_history.side_effect = [
-        pd.DataFrame({"SETTLE": [110]}),
-        pd.DataFrame({("B=", "BID"): [None, 101], ("A=", "BID"): [99, None]}),
-        pd.DataFrame({"Instrument": repos, "MID_PRICE": [4, 5, 6, 7]}),
+        history_frame({"SETTLE": [110]}, "2025-01-01"),
+        history_frame(
+            {("B=", "BID"): [None, 101], ("A=", "BID"): [99, None]}, "2025-01-01"
+        ),
+        pd.DataFrame(
+            {"Instrument": repos, "MID_PRICE": [4, 5, 6, 7]},
+            index=pd.to_datetime(["2025-01-01"] * 4),
+        ),
     ]
     result = BondBasisExtractor(client=mock_client).extract_all(
         "TY", date(2025, 1, 1), date(2025, 1, 2)

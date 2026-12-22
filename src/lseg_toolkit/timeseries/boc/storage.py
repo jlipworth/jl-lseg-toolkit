@@ -22,15 +22,17 @@ def sync_boc_meetings(
     conn: storage.Connection,
     allow_missing_rate_history: bool = True,
 ) -> int:
-    from lseg_toolkit.timeseries.boc.fetcher import fetch_boc_meetings
+    from lseg_toolkit.timeseries.boc.fetcher import BOC_SOURCE, fetch_boc_meetings
 
     return storage.sync_meetings(
         conn,
         _TABLE,
-        lambda: fetch_boc_meetings(
-            allow_missing_rate_history=allow_missing_rate_history
+        lambda known: fetch_boc_meetings(
+            allow_missing_rate_history=allow_missing_rate_history, known_dates=known
         ),
         "BoC",
+        source=BOC_SOURCE,
+        misdated_source="valet+boc_calendar",
     )
 
 

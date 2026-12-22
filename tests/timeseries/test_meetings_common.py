@@ -14,7 +14,7 @@ from psycopg.rows import dict_row
 
 from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries import boc, boe, ecb, fomc
-from lseg_toolkit.timeseries._meetings import history, storage
+from lseg_toolkit.timeseries._meetings import calendar, history, storage
 from lseg_toolkit.timeseries._meetings.models import BaseMeeting, RateDecision
 
 from .conftest import make_mock_conn
@@ -26,6 +26,12 @@ BANKS = [
     (ecb, ecb.ECBMeeting, "ecb_calendar", "fetch_dfr_history"),
     (fomc, fomc.FOMCMeeting, "fedtools", "fetch_fed_funds_rate_history"),
 ]
+
+
+def stub_fed_calendar(monkeypatch, dates):
+    monkeypatch.setattr(
+        fomc.fetcher, "_download_calendar", lambda _known=(): (dates, "")
+    )
 
 
 @pytest.mark.parametrize("bank,model,source,provider", BANKS)
@@ -71,13 +77,14 @@ def test_calendar_only_fallback_when_history_unavailable(
         fomc: date(2025, 1, 29),
     }[bank]
     if bank is fomc:
-        monkeypatch.setattr(
-            bank.fetcher, "fetch_fomc_dates_from_fedtools", lambda: [day]
-        )
-        future = []
+        stub_fed_calendar(monkeypatch, [day])
     else:
-        future = [model(meeting_date=day, source=source)]
-    monkeypatch.setattr(bank.fetcher, f"fetch_future_{name}_meetings", lambda: future)
+        monkeypatch.setattr(bank.fetcher, "fetch_decision_dates", lambda _known=(): [])
+        monkeypatch.setattr(
+            bank.fetcher,
+            f"fetch_future_{name}_meetings",
+            lambda: [model(meeting_date=day, source=source)],
+        )
     (meeting,) = getattr(bank, f"fetch_{name}_meetings")(
         allow_missing_rate_history=True
     )
@@ -87,12 +94,14 @@ def test_calendar_only_fallback_when_history_unavailable(
 
 @pytest.mark.parametrize("bank,provider", [(b, p) for b, _, _, p in BANKS])
 def test_strict_rejects_empty_history(bank, provider, monkeypatch):
-    if bank is fomc:
-        monkeypatch.setattr(
-            bank.fetcher, "fetch_fomc_dates_from_fedtools", lambda: [DAY]
-        )
     name = bank.__name__.split(".")[-1]
-    monkeypatch.setattr(bank.fetcher, f"fetch_future_{name}_meetings", list)
+    if bank is fomc:
+        stub_fed_calendar(monkeypatch, [DAY])
+    else:
+        monkeypatch.setattr(
+            bank.fetcher, "fetch_decision_dates", lambda _known=(): [DAY]
+        )
+        monkeypatch.setattr(bank.fetcher, f"fetch_future_{name}_meetings", list)
     monkeypatch.setattr(
         bank.fetcher, provider, lambda *_args: [] if bank is fomc else {}
     )
@@ -212,16 +221,21 @@ def test_single_upsert_and_filtered_query():
 
 
 BUILDERS = [
-    boc.fetcher.build_boc_meetings_from_dates,
-    boe.fetcher.build_boe_meetings_from_dates,
-    ecb.fetcher.build_ecb_meetings_from_dates,
+    (boc.fetcher.build_boc_meetings_from_dates, 1),
+    (boe.fetcher.build_boe_meetings_from_dates, 0),
+    (ecb.fetcher.build_ecb_meetings_from_dates, 6),
 ]
 
 
-@pytest.mark.parametrize("build", BUILDERS)
-def test_build_assigns_cut_then_hold(build):
+@pytest.mark.parametrize("build,days_until_effective", BUILDERS)
+def test_build_assigns_cut_then_hold(build, days_until_effective):
+    """The announcement day still shows the old rate where the change comes later."""
     dates = [date(2026, 1, 30), date(2026, 3, 13), date(2026, 4, 24)]
-    rates = dict(zip(dates, [4.0, 3.75, 3.75], strict=True))
+    effective = dates[1] + timedelta(days=days_until_effective)
+    rates = {
+        day: 3.75 if day >= effective else 4.0
+        for day in (date(2026, 1, 1) + timedelta(days=i) for i in range(150))
+    }
     first, cut, hold = build(dates, rates)
     assert first.decision is None
     assert cut.decision == RateDecision.CUT
@@ -229,8 +243,16 @@ def test_build_assigns_cut_then_hold(build):
     assert hold.decision == RateDecision.HOLD
 
 
-@pytest.mark.parametrize("build", BUILDERS)
-def test_alignment_bounded_by_delay_and_next_meeting(build):
+def build(dates, rates, lag=0):
+    return history.build_history(
+        dates,
+        rates,
+        lambda day: boc.BoCMeeting(meeting_date=day),
+        effective_lag=timedelta(days=lag),
+    )
+
+
+def test_alignment_bounded_by_delay_and_next_meeting():
     a, b, c, d, e = [DAY + timedelta(days=i) for i in (0, 10, 12, 30, 50)]
     rates = {e + timedelta(days=8): 6.0, d: 4.25, c: 4.0, a + timedelta(days=2): 3.5}
     meetings = build([b, c, d, a, c, e], rates)
@@ -238,6 +260,26 @@ def test_alignment_bounded_by_delay_and_next_meeting(build):
     assert [m.rate_upper for m in meetings] == [3.5, None, 4.0, 4.25, None]
     assert [m.rate_change_bps for m in meetings] == [None, None, None, 25, None]
     assert [m.decision for m in meetings] == [None, None, None, RateDecision.HIKE, None]
+
+
+def test_long_lag_stops_before_the_next_meeting():
+    """ECB, September 2001: decisions on the 13th and 17th, cut from the 18th."""
+    rates = {
+        date(2001, 8, 25) + timedelta(days=i): 3.25 if i < 24 else 2.75
+        for i in range(60)
+    }
+    august, hold, cut = build(
+        [date(2001, 8, 30), date(2001, 9, 13), date(2001, 9, 17)], rates, lag=7
+    )
+    assert (august.rate_upper, hold.rate_upper, cut.rate_upper) == (3.25, 3.25, 2.75)
+    assert (hold.decision, cut.decision) == (RateDecision.HOLD, RateDecision.CUT)
+
+
+def test_next_day_meeting_leaves_the_first_decision_unknown():
+    rates = {DAY: 5.0, DAY + timedelta(days=1): 5.0, DAY + timedelta(days=2): 4.0}
+    first, second = build([DAY, DAY + timedelta(days=1)], rates, lag=1)
+    assert first.rate_upper is None
+    assert second.rate_upper == 4.0
 
 
 def test_fomc_incomplete_bounds_and_duplicate_dates():
@@ -360,6 +402,7 @@ def test_unexpected_errors_propagate(bank, provider):
     name = bank.__name__.split(".")[-1]
     error = ValueError if bank is ecb else RuntimeError
     with (
+        patch.object(bank.fetcher, "fetch_decision_dates", return_value=[DAY]),
         patch.object(bank.fetcher, provider, side_effect=error("unexpected")),
         pytest.raises(error, match="unexpected"),
     ):
@@ -383,10 +426,41 @@ def test_valet_data_and_http_failures(status):
 
 def test_fomc_strict_fetch_and_permissive_sync(monkeypatch):
     monkeypatch.delenv("FRED_API_KEY", raising=False)
-    monkeypatch.setattr(fomc.fetcher, "fetch_fomc_dates_from_fedtools", lambda: [DAY])
-    monkeypatch.setattr(fomc.fetcher, "fetch_future_fomc_meetings", list)
+    stub_fed_calendar(monkeypatch, [DAY])
     with pytest.raises(ValueError, match="FRED_API_KEY"):
         fomc.fetch_all_fomc_meetings()
     with pytest.raises(ValueError, match="FRED_API_KEY"):
         fomc.fetch_fomc_meetings()
-    assert fomc.sync_fomc_meetings(MagicMock()) == 1
+    conn, _ = make_mock_conn(fetchall=[])
+    assert fomc.sync_fomc_meetings(conn) == 1
+
+
+def test_failed_or_empty_schedule_is_logged(caplog):
+    recorded = [boc.BoCMeeting(meeting_date=DAY)]
+
+    def refused():
+        raise DataRetrievalError("Failed to fetch central-bank page")
+
+    assert history.with_schedule(recorded, refused) == recorded
+    assert "Failed to fetch scheduled meetings" in caplog.text
+    caplog.clear()
+    assert history.with_schedule(recorded, list) == recorded
+    assert "No scheduled meetings" in caplog.text
+
+
+@pytest.mark.parametrize("browser", [False, True])
+def test_only_banks_that_need_it_see_a_browser_user_agent(browser):
+    """The Bank of Canada answers 403 to a browser name, the BoE to anything else."""
+    agents = []
+
+    def respond(request):
+        agents.append(request.headers["User-Agent"])
+        return httpx.Response(200, text="page")
+
+    transport = httpx.MockTransport(respond)
+    calendar.fetch_html(
+        "https://bank.example/",
+        browser=browser,
+        client_factory=lambda **kw: httpx.Client(transport=transport, **kw),
+    )
+    assert agents[0].startswith("Mozilla") is browser

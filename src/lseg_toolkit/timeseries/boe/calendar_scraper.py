@@ -9,17 +9,30 @@ repeated on the row, so the parser tracks the active section header.
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
+from io import BytesIO
+from zipfile import BadZipFile
 
+import openpyxl
+
+from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries._meetings.calendar import (
     MONTH_PATTERN,
     MONTHS,
+    calendar_client,
     calendar_text,
     fetch_html,
 )
 from lseg_toolkit.timeseries.boe.models import BoEMeeting
 
 BOE_CALENDAR_URL = "https://www.bankofengland.co.uk/monetary-policy/upcoming-mpc-dates"
+
+# How each member voted at every MPC meeting since the first in June 1997.
+BOE_VOTING_URL = (
+    "https://www.bankofengland.co.uk/-/media/boe/files/"
+    "monetary-policy-summary-and-minutes/mpcvoting.xlsx"
+)
+_VOTING_SHEET = "Bank Rate Decisions"
 
 # Year section header, e.g. "2026 confirmed dates" or "2027 provisional dates".
 _YEAR_HEADER_RE = re.compile(
@@ -82,4 +95,20 @@ def parse_future_boe_meetings(
 def fetch_future_boe_meetings(
     *, today: date | None = None, url: str = BOE_CALENDAR_URL
 ) -> list[BoEMeeting]:
-    return parse_future_boe_meetings(fetch_html(url), today=today)
+    return parse_future_boe_meetings(fetch_html(url, browser=True), today=today)
+
+
+def fetch_decision_dates() -> list[date]:
+    """Return the date of every MPC decision, holds included."""
+    with calendar_client(browser=True) as client:
+        response = client.get(BOE_VOTING_URL)
+        response.raise_for_status()
+    try:
+        book = openpyxl.load_workbook(BytesIO(response.content), read_only=True)
+        rows = book[_VOTING_SHEET].iter_rows(min_col=2, max_col=2, values_only=True)
+        dates = {value.date() for (value,) in rows if isinstance(value, datetime)}
+    except (BadZipFile, KeyError, ValueError):
+        raise DataRetrievalError("Unreadable MPC voting record") from None
+    if not dates:
+        raise DataRetrievalError("No decisions in the MPC voting record")
+    return sorted(dates)
