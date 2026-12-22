@@ -11,7 +11,6 @@ from typing import Literal
 from lseg_toolkit.timeseries._contracts import (
     delivery_month,
     delivery_ric,
-    month_code,
     validate_ff_rank,
 )
 from lseg_toolkit.timeseries.constants import STIR_FUTURES_RICS
@@ -149,25 +148,6 @@ def get_continuous_ric(product: StirProduct, month: int = 1) -> str:
     if product == "FF":
         validate_ff_rank(month)
     return f"{product}c{month}"
-
-
-def get_futures_month_code(dt: date) -> tuple[str, str]:
-    """
-    Get the futures month code and year suffix for a date.
-
-    Args:
-        dt: The date
-
-    Returns:
-        Tuple of (month_code, year_suffix)
-
-    Example:
-        >>> get_futures_month_code(date(2024, 12, 15))
-        ('Z', '24')
-        >>> get_futures_month_code(date(2025, 1, 10))
-        ('F', '25')
-    """
-    return month_code(dt.year, dt.month)
 
 
 def get_front_month_contract(

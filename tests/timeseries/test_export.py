@@ -15,9 +15,9 @@ import pytest
 from lseg_toolkit.timeseries.enums import Granularity
 from lseg_toolkit.timeseries.export import (
     INSTRUMENT_SCHEMA,
-    OHLCV_DAILY_SCHEMA,
-    OHLCV_INTRADAY_SCHEMA,
     ROLL_EVENTS_SCHEMA,
+    _arrow_table,
+    _atomic_write,
 )
 
 from .conftest import make_mock_conn, make_ohlcv
@@ -26,35 +26,21 @@ from .conftest import make_mock_conn, make_ohlcv
 class TestSchemaDefinitions:
     """Test PyArrow schema definitions."""
 
-    def test_ohlcv_daily_schema_fields(self):
-        """Daily OHLCV schema should have expected fields."""
-        field_names = [f.name for f in OHLCV_DAILY_SCHEMA]
-
-        assert "date" in field_names
-        assert "open" in field_names
-        assert "high" in field_names
-        assert "low" in field_names
-        assert "close" in field_names
-        assert "volume" in field_names
-        assert "settle" in field_names
-
-    def test_ohlcv_daily_schema_types(self):
-        """Daily OHLCV schema should have correct types."""
-        type_map = {f.name: f.type for f in OHLCV_DAILY_SCHEMA}
-
-        assert type_map["date"] == pa.date32()
-        assert type_map["open"] == pa.float64()
-        assert type_map["close"] == pa.float64()
-        assert type_map["volume"] == pa.float64()
-
-    def test_ohlcv_intraday_schema_has_timestamp(self):
-        """Intraday schema should use timestamp instead of date."""
-        field_names = [f.name for f in OHLCV_INTRADAY_SCHEMA]
-        type_map = {f.name: f.type for f in OHLCV_INTRADAY_SCHEMA}
-
-        assert "timestamp" in field_names
-        assert "date" not in field_names
-        assert type_map["timestamp"] == pa.timestamp("us")
+    @pytest.mark.parametrize(
+        "granularity,time_key,time_type",
+        [
+            (Granularity.DAILY, "date", pa.date32()),
+            (Granularity.HOURLY, "timestamp", pa.timestamp("us")),
+        ],
+    )
+    def test_ohlcv_schema(self, granularity, time_key, time_type):
+        """Daily files are keyed by date, intraday files by timestamp."""
+        frame = make_ohlcv(
+            pd.date_range("2024-01-01", periods=2), price=[1, 2], volume=[3, 4]
+        )
+        schema = _arrow_table(frame, granularity).schema
+        assert schema.names == [time_key, "open", "high", "low", "close", "volume"]
+        assert schema.types == [time_type, *[pa.float64()] * 5]
 
     def test_instrument_schema_fields(self):
         """Instrument schema should have expected fields."""
@@ -81,9 +67,7 @@ class TestWriteParquet:
     """Test Parquet file writing."""
 
     def test_write_parquet_creates_file(self, tmp_path):
-        """_write_parquet should create a valid Parquet file."""
-        from lseg_toolkit.timeseries.export import _write_parquet
-
+        """A written table should be a valid Parquet file."""
         file_path = tmp_path / "test.parquet"
 
         df = make_ohlcv(
@@ -93,7 +77,7 @@ class TestWriteParquet:
             volume=[1000.0, 1100.0],
         )
 
-        _write_parquet(df, file_path, Granularity.DAILY)
+        _atomic_write(_arrow_table(df, Granularity.DAILY), file_path)
 
         assert file_path.exists()
 
@@ -123,7 +107,6 @@ class TestExportSymbol:
         mock_export.return_value = [tmp_path / "ZN.parquet"]
 
         result = export_symbol(
-            db_path=None,
             symbol="ZN",
             output_dir=tmp_path,
         )
@@ -146,7 +129,6 @@ class TestExportSymbol:
 
         with pytest.raises(StorageError) as exc_info:
             export_symbol(
-                db_path=None,
                 symbol="INVALID",
                 output_dir=tmp_path,
             )
@@ -156,14 +138,12 @@ class TestExportSymbol:
 
 @pytest.mark.parametrize("granularity", [Granularity.DAILY, Granularity.HOURLY])
 def test_export_preserves_quote_fields_and_time_key(tmp_path, granularity):
-    from lseg_toolkit.timeseries.export import _write_parquet
-
     frame = pd.DataFrame(
         {"bid": [1.1, 1.2], "ask": [1.2, 1.3]},
         index=pd.date_range("2026-01-02 10:00", periods=2, freq="h", tz="UTC"),
     )
     target = tmp_path / "quotes.parquet"
-    _write_parquet(frame, target, granularity)
+    _atomic_write(_arrow_table(frame, granularity), target)
     actual = pq.read_table(target).to_pandas()
     time_key = "date" if granularity == Granularity.DAILY else "timestamp"
     assert actual.columns.tolist() == [time_key, "bid", "ask"]
@@ -175,8 +155,6 @@ def test_export_preserves_quote_fields_and_time_key(tmp_path, granularity):
 
 
 def test_export_failed_write_preserves_previous_file(tmp_path):
-    from lseg_toolkit.timeseries.export import _write_parquet
-
     target = tmp_path / "quotes.parquet"
     target.write_bytes(b"previous complete file")
     frame = pd.DataFrame({"close": [1.0]}, index=pd.to_datetime(["2026-01-02"]))
@@ -187,7 +165,7 @@ def test_export_failed_write_preserves_previous_file(tmp_path):
         ),
         pytest.raises(OSError, match="disk full"),
     ):
-        _write_parquet(frame, target, Granularity.DAILY)
+        _atomic_write(_arrow_table(frame, Granularity.DAILY), target)
     assert target.read_bytes() == b"previous complete file"
     assert list(tmp_path.iterdir()) == [target]
 
@@ -225,7 +203,7 @@ def test_export_passes_config_and_escapes_symbol_path(tmp_path):
         paths = export_to_parquet(
             output_dir=str(tmp_path), symbol="../../escape", config=config
         )
-    connection.assert_called_once_with(config=config, db_path=None)
+    connection.assert_called_once_with(config=config)
     assert len(paths) == 1
     assert paths[0].is_relative_to(tmp_path)
     assert "%2F" in paths[0].name

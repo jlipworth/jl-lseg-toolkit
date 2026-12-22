@@ -83,19 +83,9 @@ class TestFieldMapper:
             ),
         ],
     )
-    def test_extract_row(self, shape, raw, expected):
-        extracted = FieldMapper.extract_row(pd.Series(raw), shape)
+    def test_normalize_frame(self, shape, raw, expected):
+        extracted = FieldMapper.normalize_frame(pd.DataFrame([raw]), shape).iloc[0]
         assert {key: extracted[key] for key in expected} == expected
-
-    def test_extract_required_field_raises(self):
-        row = pd.Series({"volume": 1000})
-
-        with pytest.raises(ValueError, match="Required field 'close'"):
-            FieldMapper.extract_row(row, "ohlcv")
-
-    def test_calculate_mid(self):
-        assert FieldMapper.calculate_mid(100.0, 100.5) == 100.25
-        assert FieldMapper.calculate_mid(None, 100.5) is None
 
 
 def test_rate_aliases_coalesce_by_priority_including_duplicate_labels():
@@ -134,18 +124,14 @@ def test_vectorized_midpoint_precedes_bid_and_preserves_zero(
 
 
 def test_bond_yield_fallback_before_validation_and_dirty_price():
-    row = FieldMapper.extract_row(
-        pd.Series(
-            {
-                "B_YLD_1": 2,
-                "A_YLD_1": 4,
-                "SEC_YLD_1": 8,
-                "CLEAN_PRC": 97,
-                "ACCR_INT": 1.25,
-            }
-        ),
-        "bond",
-    )
+    raw = {
+        "B_YLD_1": 2,
+        "A_YLD_1": 4,
+        "SEC_YLD_1": 8,
+        "CLEAN_PRC": 97,
+        "ACCR_INT": 1.25,
+    }
+    row = FieldMapper.normalize_frame(pd.DataFrame([raw]), "bond").iloc[0]
     assert row["yield"] == 3
     assert row["dirty_price"] == 98.25
 

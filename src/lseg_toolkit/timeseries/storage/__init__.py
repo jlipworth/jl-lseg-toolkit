@@ -34,14 +34,12 @@ from .instruments import (
     DETAIL_TABLES,
     get_data_shape,
     get_instrument,
-    get_instrument_by_ric,
     get_instrument_id,
     get_instruments,
     save_instrument,
 )
 from .pg_schema import SCHEMA_SQL
 from .progress import (
-    get_extraction_progress,
     log_extraction,
 )
 from .queries import Queries
@@ -72,7 +70,6 @@ __all__ = [
     "save_instrument",
     "get_instrument",
     "get_instrument_id",
-    "get_instrument_by_ric",
     "get_instruments",
     # Writer
     "SaveContext",
@@ -92,7 +89,6 @@ __all__ = [
     "get_roll_events",
     # Progress
     "log_extraction",
-    "get_extraction_progress",
     # Types
     "BondDetails",
     "EquityDetails",

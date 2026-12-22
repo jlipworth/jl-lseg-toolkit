@@ -7,7 +7,6 @@ import pytest
 from lseg_toolkit.timeseries import (
     AssetClass,
     ContinuousType,
-    FuturesMonth,
     Granularity,
     RollEvent,
     RollMethod,
@@ -112,10 +111,6 @@ class TestTimeSeriesConfig:
         (RollMethod.VOLUME_SWITCH, "volume_switch"),
         (RollMethod.FIRST_NOTICE, "first_notice"),
         (RollMethod.FIXED_DAYS, "fixed_days"),
-        (FuturesMonth.H, "H"),
-        (FuturesMonth.M, "M"),
-        (FuturesMonth.U, "U"),
-        (FuturesMonth.Z, "Z"),
     ],
 )
 def test_enum_serialization(member, value):
@@ -172,9 +167,3 @@ class TestRollEvent:
 )
 def test_futures_root_suffixes(symbol, expected):
     assert futures_root(symbol) == expected
-
-
-@pytest.mark.parametrize("month", [-1, 0, 13])
-def test_invalid_month(month):
-    with pytest.raises(ValueError):
-        FuturesMonth.from_month(month)

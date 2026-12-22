@@ -46,7 +46,6 @@ from lseg_toolkit.timeseries.fetch import (
     GOVT_YIELD_SYMBOL_PATTERN,
     fetch_futures,
     fetch_grouped_history,
-    fetch_single_history,
     get_bond_contract_chain,
     parse_govt_yield_symbol,
     resolve_ric,
@@ -94,7 +93,6 @@ class ExtractionResult:
     success: bool
     error: str | None = None
     roll_events: int = 0
-    parquet_path: Path | None = None
     up_to_date: bool = False  # Every requested date was already stored
 
 
@@ -210,8 +208,6 @@ class TimeSeriesExtractionPipeline:
                         if not files:
                             raise RuntimeError("No Parquet files produced")
                         result.parquet_files.extend(files)
-                        if len(files) == 1:
-                            extraction.parquet_path = files[0]
                     except Exception as exc:
                         extraction.success = False
                         extraction.error = (
@@ -543,19 +539,11 @@ class TimeSeriesExtractionPipeline:
         ]
         if not requests:
             return
-        client = get_client()
-
-        def fetch_one(
-            target: _Target, first: date, last: date, interval: Granularity
-        ) -> pd.DataFrame:
-            return fetch_single_history(client, target.ric, first, last, interval)
-
         for target, first, last, raw in fetch_grouped_history(
-            client,
+            get_client(),
             requests,
             self.config.granularity,
             pending=lambda target: target.error is None,
-            fetch_one=fetch_one,
         ):
             try:
                 if isinstance(raw, Exception):

@@ -7,7 +7,6 @@ Uses LSEGDataClient for batched requests, retry logic, and input validation.
 
 from __future__ import annotations
 
-import inspect
 import logging
 import re
 from collections.abc import Callable, Iterable, Iterator
@@ -56,13 +55,6 @@ logger = logging.getLogger(__name__)
 GOVT_YIELD_SYMBOL_PATTERN = re.compile(
     r"^(?:(?P<country>[A-Z]{2}))?(?P<tenor>\d{1,2}[MY])T?$"
 )
-
-
-# =============================================================================
-# Interval Mapping
-# =============================================================================
-
-GRANULARITY_TO_INTERVAL = {interval: interval.value for interval in Granularity}
 
 
 # =============================================================================
@@ -130,24 +122,6 @@ def resolve_ric(symbol: str, asset_class: AssetClass | None = None) -> str:
     # Pass through if we can't identify it
     logger.warning(f"Could not resolve symbol {symbol}, passing through as-is")
     return symbol
-
-
-def get_continuous_ric(cme_symbol: str, rank: int = 1) -> str:
-    """
-    Get continuous contract RIC for a CME symbol.
-
-    Args:
-        cme_symbol: CME symbol (e.g., 'ZN', 'ZB')
-        rank: Contract rank (1=front, 2=second, etc.)
-
-    Returns:
-        LSEG continuous RIC (e.g., 'TYc1', 'TYc2')
-    """
-    symbol_upper = cme_symbol.upper()
-    if symbol_upper in ALL_FUTURES_MAPPING:
-        lseg_root = ALL_FUTURES_MAPPING[symbol_upper]
-        return f"{lseg_root}c{rank}"
-    raise InstrumentNotFoundError(f"Unknown CME symbol: {cme_symbol}")
 
 
 def get_bond_contract_chain(
@@ -219,43 +193,6 @@ def _clamp_frame(df: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
     return df.loc[(index >= lower) & (index < upper)]
 
 
-def _call_get_history(
-    client: LSEGDataClient,
-    *,
-    rics: str | list[str],
-    start: str | date,
-    end: str | date,
-    fields: list[str] | None,
-    interval: str,
-    raise_on_none: bool = False,
-    positional_ric: bool = False,
-) -> pd.DataFrame:
-    """Support legacy injected clients without retrying internal TypeErrors."""
-    history = client.get_history
-    options: dict[str, Any] = {"fields": fields}
-    if raise_on_none:
-        side_effect = getattr(history, "side_effect", None)
-        target = side_effect if callable(side_effect) else history
-        try:
-            signature = inspect.signature(target)
-        except (TypeError, ValueError):
-            pass
-        else:
-            params = signature.parameters
-            variadic = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
-            if "raise_on_none" in params or variadic:
-                options["raise_on_none"] = True
-            if not variadic and "fields" not in params and fields is None:
-                options.pop("fields")
-    options.update(start=start, end=end, interval=interval)
-    raw = history(rics, **options) if positional_ric else history(rics=rics, **options)
-    if raw is None and raise_on_none:
-        raise DataRetrievalError(f"No provider response for {rics}")
-    return raw
-
-
 def _single_frame(raw: pd.DataFrame, ric: str, start: date, end: date) -> pd.DataFrame:
     if isinstance(raw.index, pd.MultiIndex) or "Instrument" in raw:
         frames = _split_multi_ric_response(raw, {ric: ric})
@@ -272,12 +209,10 @@ def fetch_single_history(
     req_start, req_end = _lseg_history_bounds(start, end, granularity)
     rank = fed_funds.parse_ff_continuous_rank(ric)
     if rank is None:
-        raw = _call_get_history(
-            client,
+        raw = client.get_history(
             rics=ric,
             start=req_start,
             end=req_end,
-            fields=None,
             interval=granularity.value,
             raise_on_none=True,
         )
@@ -294,7 +229,7 @@ def fetch_single_history(
     def get_history(**kwargs: Any) -> pd.DataFrame:
         nonlocal had_rows
         kwargs["raise_on_none"] = True
-        raw = _call_get_history(client, **kwargs)
+        raw = client.get_history(**kwargs)
         frame = _single_frame(raw, kwargs["rics"], start, end)
         had_rows = not frame.empty
         return frame
@@ -355,7 +290,7 @@ def _fetch_ff_batch(
         kwargs["raise_on_none"] = True
         ric = kwargs["rics"]
         result = outage.attempt(
-            partial(_call_get_history, client, **kwargs), batch=not isinstance(ric, str)
+            partial(client.get_history, **kwargs), batch=not isinstance(ric, str)
         )
         if not isinstance(result, Exception):
             return result
@@ -411,12 +346,10 @@ def fetch_batch_history(
                     )
                     frames = {ric: strip.get(f"FFc{funds[ric]}") for ric in chunk}
                 else:
-                    raw = _call_get_history(
-                        client,
+                    raw = client.get_history(
                         rics=list(chunk),
                         start=req_start,
                         end=req_end,
-                        fields=None,
                         interval=granularity.value,
                         raise_on_none=True,
                     )
@@ -450,12 +383,10 @@ def fetch_grouped_history[T](
     *,
     max_batch_size: int | None = None,
     pending: Callable[[T], bool] | None = None,
-    fetch_one: Callable[[T, date, date, Granularity], pd.DataFrame],
 ) -> Iterator[tuple[T, date, date, pd.DataFrame | Exception]]:
     """Batch matching windows and fan each result out to its requesting owners.
 
     Check pending just before dispatch so a failed plan can skip later chunks.
-    Single requests and unbatched clients use the caller's single-RIC fetcher.
     """
     groups: dict[tuple[date, date, bool], list[tuple[T, str]]] = {}
     for owner, ric, start, end in requests:
@@ -472,7 +403,7 @@ def fetch_grouped_history[T](
             continue
         if not tasks:
             continue
-        if len(tasks) > 1 and max_batch_size != 1:
+        if len(tasks) > 1:
             rics = list(dict.fromkeys(ric for _, ric in tasks))
             frames = fetch_batch_history(
                 client, rics, start, end, granularity, max_batch_size=max_batch_size
@@ -481,13 +412,9 @@ def fetch_grouped_history[T](
                 outage.record(frames[ric])
                 yield owner, start, end, frames[ric]
         else:
-            for owner, _ in tasks:
-                yield (
-                    owner,
-                    start,
-                    end,
-                    outage.attempt(partial(fetch_one, owner, start, end, granularity)),
-                )
+            owner, ric = tasks[0]
+            fetch = partial(fetch_single_history, client, ric, start, end, granularity)
+            yield owner, start, end, outage.attempt(fetch)
 
 
 def _shape_or_aliases(columns: dict[str, str] | None) -> DataShape | dict[str, str]:
@@ -550,17 +477,13 @@ def fetch_timeseries(
     req_start, req_end = _lseg_history_bounds(start_date, end_date, granularity)
     shape = data_shape or _shape_or_aliases(column_mapping)
 
-    # Map granularity to LSEG interval
-    interval = GRANULARITY_TO_INTERVAL[granularity]
-
     def history(request: str | list[str]) -> pd.DataFrame:
-        return _call_get_history(
-            client,
+        return client.get_history(
             rics=[request] if isinstance(request, str) else request,
             start=req_start,
             end=req_end,
             fields=fields,
-            interval=interval,
+            interval=granularity.value,
             raise_on_none=raise_on_none or len(rics) > 1,
         )
 
@@ -869,18 +792,6 @@ def fetch_fras(
 # =============================================================================
 # Column Normalization
 # =============================================================================
-
-
-def _normalize_columns(
-    df: pd.DataFrame,
-    column_mapping: dict[str, str] | None = None,
-) -> pd.DataFrame:
-    """Normalize a legacy mapping while preserving unrecognized provider fields."""
-    return FieldMapper.normalize_frame(
-        df,
-        _shape_or_aliases(column_mapping),
-        keep_extra=True,
-    )
 
 
 def _drop_sparse_intraday_ohlcv_rows(

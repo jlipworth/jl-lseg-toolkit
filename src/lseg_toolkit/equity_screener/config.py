@@ -10,7 +10,6 @@ from datetime import date, datetime
 from typing import Any
 
 from ..client.config import validate_market_caps
-from ..constants import MARKET_CAP_DIVISOR_MILLIONS
 from ..exceptions import ConfigurationError
 
 logger = logging.getLogger(__name__)
@@ -106,22 +105,3 @@ class EquityScreenerConfig:
             result["Max Market Cap"] = format_mkt_cap(self.max_mkt_cap)
 
         return result
-
-    def get_mkt_cap_range(self) -> tuple[float | None, float | None]:
-        """
-        Get market cap range in actual values (not millions).
-
-        Returns:
-            Tuple of (min_cap, max_cap) in actual dollar values, or None if unrestricted
-        """
-        min_cap = (
-            self.min_mkt_cap * MARKET_CAP_DIVISOR_MILLIONS
-            if self.min_mkt_cap is not None
-            else None
-        )
-        max_cap = (
-            self.max_mkt_cap * MARKET_CAP_DIVISOR_MILLIONS
-            if self.max_mkt_cap is not None
-            else None
-        )
-        return (min_cap, max_cap)

@@ -28,17 +28,11 @@ from lseg_toolkit.timeseries.scheduler.universes import (
     get_available_groups,
 )
 
+from .conftest import fetch_gap
+
 
 class TestUniverseBuilding:
     """Tests for instrument universe building."""
-
-    def test_available_groups_match_enum_order(self):
-        """Expose every instrument group in enum order."""
-        from lseg_toolkit.timeseries.scheduler.models import InstrumentGroup
-
-        groups = get_available_groups()
-        assert [group.value for group in InstrumentGroup] == groups
-        assert InstrumentGroup.STIR_FF == "stir_ff"
 
     def test_build_universe_unknown_group_raises(self):
         """Unknown group should raise ValueError."""
@@ -237,14 +231,14 @@ class TestExtractionMocked:
             name="30-Day Fed Funds Continuous" + (" Rank 2" if rank == 2 else ""),
         )
 
-        rows = job._fetch_gap(
+        rows = fetch_gap(
+            job,
             conn=MagicMock(),
             spec=spec,
             instrument_id=123,
-            start_date=pd.Timestamp("2026-03-01").date(),
-            end_date=pd.Timestamp("2026-03-03").date(),
+            start=pd.Timestamp("2026-03-01").date(),
+            end=pd.Timestamp("2026-03-03").date(),
             granularity=Granularity.HOURLY,
-            max_chunk_days=30,
         )
 
         assert rows == 2

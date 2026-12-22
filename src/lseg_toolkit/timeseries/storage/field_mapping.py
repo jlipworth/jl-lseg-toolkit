@@ -9,7 +9,6 @@ column names (close, volume, etc.) with fallback chains.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import pandas as pd
 
@@ -107,21 +106,6 @@ class FieldMapper:
     def get_mappings(cls, data_shape: str) -> list[FieldMapping]:
         """Get field mappings for a data shape."""
         return getattr(cls, data_shape.upper(), cls.OHLCV)
-
-    @classmethod
-    def extract_row(cls, row: pd.Series, data_shape: str) -> dict[str, Any]:
-        """Extract all mapped fields from a row."""
-        shape = DataShape(data_shape.lower())
-        frame = cls.normalize_frame(row.to_frame().T, shape)
-        required = SHAPES[shape].required
-        if required and (required not in frame or pd.isna(frame[required].iat[0])):
-            raise ValueError(f"Required field '{required}' not found in row")
-        return {
-            field.target: frame[field.target].iat[0]
-            if field.target in frame and pd.notna(frame[field.target].iat[0])
-            else None
-            for field in cls.get_mappings(shape)
-        }
 
     @staticmethod
     def single_instrument(data: pd.DataFrame, ric: str | None = None) -> pd.DataFrame:
@@ -284,10 +268,3 @@ class FieldMapper:
         if not frame.index.is_unique:
             frame = frame.loc[~frame.index.duplicated(keep="last")]
         return frame
-
-    @classmethod
-    def calculate_mid(cls, bid: Any, ask: Any) -> float | None:
-        """Calculate mid from bid/ask if both available."""
-        if pd.notna(bid) and pd.notna(ask):
-            return (float(bid) + float(ask)) / 2
-        return None

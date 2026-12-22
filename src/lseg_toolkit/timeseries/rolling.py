@@ -383,25 +383,3 @@ def _stitch(
                     segment[col] = segment[col] + factor
         segments.append(segment)
     return pd.concat(reversed(segments))
-
-
-def get_roll_calendar(
-    roll_events: list[RollEvent],
-) -> pd.DataFrame:
-    """
-    Convert roll events to a DataFrame for analysis.
-
-    Args:
-        roll_events: List of RollEvent objects.
-
-    Returns:
-        DataFrame with roll calendar data.
-    """
-    if not roll_events:
-        return pd.DataFrame()
-
-    records = [event.to_dict() for event in roll_events]
-    df = pd.DataFrame(records)
-    df["roll_date"] = pd.to_datetime(df["roll_date"])
-    df.set_index("roll_date", inplace=True)
-    return df

@@ -147,9 +147,6 @@ def test_daily_job_batches_state_coverage_and_history(monkeypatch, sdk_crash, mo
     client.get_history.side_effect = history
     monkeypatch.setattr(jobs, "save_timeseries", save)
     monkeypatch.setattr(jobs, "save_fetch_coverage", coverage)
-    monkeypatch.setattr(
-        jobs, "load_fetch_coverage", lambda _c, ident, *_a: saved[ident]
-    )
     monkeypatch.setattr(jobs, "upsert_instrument_state", state)
     result = job.execute(conn)
     reads = [

@@ -41,6 +41,20 @@ All notable changes to this project are documented here.
 - Archived implementation-plan / roadmap docs that had become historical rather than active guidance
 - Reconciled bond-futures mapping docs with current code in `timeseries/constants.py`
 
+### Removed
+- `DataCache` async methods; `get_or_fetch_many` already groups the requests of several RICs
+- Ignored settings: `SCHEDULER_LOOKBACK_DAYS`, `SCHEDULER_MAX_CHUNK_DAYS`, the scheduler's
+  `priority_*` fields, `DatabaseConfig.batch_size`, and the `db_path` arguments left from DuckDB
+- Unused helpers: `FuturesMonth`, `InstrumentGroup`, `CacheError`, `get_roll_calendar`,
+  `get_futures_month_code`, `fetch.get_continuous_ric`, `get_instrument_by_ric`,
+  `get_instrument_state`, `get_extraction_progress`, `extract_contract_life_from_strip`,
+  `convert_datetime_to_timezone`, `convert_earnings_times`, `get_mkt_cap_range`,
+  `get_fomc_meeting_by_date`, `get_next_fomc_meeting` and `get_meeting_date_range`
+- `ExtractionResult.parquet_path` in the extraction pipeline; use the run's `parquet_files`
+- New databases no longer get the unused `extraction_progress` table and `data_coverage` view;
+  existing databases keep theirs
+- The Mermaid rendering script and its pre-commit hook; the docs contain no diagrams
+
 ## [0.1.0] - 2025-10-29
 
 ### Completed Features

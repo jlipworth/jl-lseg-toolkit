@@ -16,7 +16,6 @@ from lseg_toolkit.timeseries.storage.fetch_coverage import (
     load_fetch_coverage,
     save_fetch_coverage,
 )
-from lseg_toolkit.timeseries.storage.progress import get_extraction_progress
 from lseg_toolkit.timeseries.storage.writer import _copy_with_upsert
 
 from .conftest import make_mock_conn
@@ -48,21 +47,6 @@ class TestGetConnection:
         with get_connection(dsn="postgresql://test", use_pool=False) as conn:
             mock_psycopg.connect.assert_called_once()
             assert conn == mock_conn
-
-    @patch("lseg_toolkit.timeseries.storage.connection.get_pool")
-    def test_get_connection_db_path_deprecated(self, mock_get_pool):
-        """db_path parameter should emit deprecation warning."""
-        from lseg_toolkit.timeseries.storage import get_connection
-
-        mock_conn = (
-            mock_get_pool.return_value.connection.return_value.__enter__.return_value
-        )
-
-        with (
-            pytest.warns(DeprecationWarning, match="db_path.*deprecated"),
-            get_connection(db_path="/path/to/db") as conn,
-        ):
-            assert conn is mock_conn
 
 
 class TestInitDb:
@@ -131,7 +115,6 @@ class TestSchemaSQL:
             "roll_events",
             "fetch_coverage",
             "extraction_log",
-            "extraction_progress",
             "futures_contracts",
             "deliverable_bonds",
             "conversion_factors",
@@ -148,7 +131,6 @@ class TestSchemaSQL:
             "idx_instruments_asset_class",
             "idx_instruments_data_shape",
             "idx_roll_events_continuous",
-            "idx_progress",
             "idx_futures_contracts_root",
             "idx_futures_contracts_expiry",
             "idx_deliverable_bonds_contract",
@@ -616,7 +598,7 @@ def test_mutated_config_recreates_pool(monkeypatch, field, value):
     assert factory.call_args.kwargs["max_size"] == config.pool_max_size
 
 
-def test_optional_compression_failure_rolled_back_before_views(mock_db):
+def test_optional_compression_failure_keeps_the_schema(mock_db):
     import psycopg
 
     from lseg_toolkit.timeseries.storage import pg_schema
@@ -628,12 +610,10 @@ def test_optional_compression_failure_rolled_back_before_views(mock_db):
         if statement == pg_schema.COMPRESSION_SQL:
             savepoint.__enter__.assert_called_once()
             raise psycopg.Error("Compression already set")
-        if statement == pg_schema.VIEWS_SQL:
-            assert savepoint.__exit__.call_args.args[0] is psycopg.Error
 
     cursor.execute.side_effect = execute
     pg_schema.init_schema(conn)
-    assert cursor.execute.call_args.args[0] == pg_schema.VIEWS_SQL
+    assert savepoint.__exit__.call_args.args[0] is psycopg.Error
     conn.commit.assert_called_once()
     assert "idx_instruments_symbol" not in pg_schema.SCHEMA_SQL
 
@@ -913,9 +893,3 @@ def test_current_and_future_dates_never_persist_as_complete():
     conn.execute.assert_not_called()
     save_fetch_coverage(conn, 42, Granularity.HOURLY, today - timedelta(days=1), today)
     assert conn.execute.call_args.args[1][-1] == today - timedelta(days=1)
-
-
-def test_progress_returns_values_not_column_names():
-    record = {"id": 7, "instrument": "ZN", "status": "completed"}
-    conn, _ = make_mock_conn(fetchall=[record])
-    assert get_extraction_progress(conn) == [record]

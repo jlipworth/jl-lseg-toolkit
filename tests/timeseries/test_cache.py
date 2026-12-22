@@ -11,16 +11,9 @@ from lseg_toolkit.exceptions import DataRetrievalError
 from lseg_toolkit.timeseries.cache import (
     CacheConfig,
     DataCache,
-    FetchResult,
-    FetchStatus,
     InstrumentNotFoundError,
 )
 from lseg_toolkit.timeseries.enums import Granularity
-
-
-@pytest.fixture
-def anyio_backend():
-    return "asyncio"
 
 
 @pytest.fixture
@@ -32,7 +25,7 @@ def cache(monkeypatch):
     import lseg_toolkit.timeseries.cache as cache_module
 
     monkeypatch.setattr(cache_module.storage, "get_connection", fake_connection)
-    monkeypatch.setattr(cache_module, "get_client", lambda: object())
+    monkeypatch.setattr(cache_module, "get_client", MagicMock)
     monkeypatch.setattr(cache_module, "get_registry", lambda: object())
     coverage = []
     monkeypatch.setattr(
@@ -48,70 +41,11 @@ def cache(monkeypatch):
         CacheConfig(
             validate_instruments=False,
             auto_register_instruments=False,
-            max_concurrent_fetches=2,
         )
     )
 
 
-@pytest.mark.anyio
-async def test_async_get_or_fetch_returns_dataframe(cache, monkeypatch):
-    expected = pd.DataFrame(
-        {"close": [1.0, 2.0]}, index=pd.to_datetime(["2026-01-01", "2026-01-02"])
-    )
-
-    async def fake_async_get_or_fetch_single(self, ric, start, end, granularity):
-        return FetchResult(
-            ric=ric,
-            status=FetchStatus.SUCCESS,
-            data=expected,
-            rows_fetched=len(expected),
-        )
-
-    monkeypatch.setattr(
-        DataCache, "_async_get_or_fetch_single", fake_async_get_or_fetch_single
-    )
-
-    result = await cache.async_get_or_fetch("TYc1", "2026-01-01", "2026-01-02")
-
-    pd.testing.assert_frame_equal(result, expected)
-
-
-@pytest.mark.anyio
-async def test_async_get_or_fetch_raises_not_found(cache, monkeypatch):
-    async def fake_async_get_or_fetch_single(self, ric, start, end, granularity):
-        return FetchResult(
-            ric=ric,
-            status=FetchStatus.NOT_FOUND,
-            error=f"Unknown instrument: {ric}",
-        )
-
-    monkeypatch.setattr(
-        DataCache, "_async_get_or_fetch_single", fake_async_get_or_fetch_single
-    )
-
-    with pytest.raises(InstrumentNotFoundError, match="Unknown instrument: BADRIC"):
-        await cache.async_get_or_fetch("BADRIC", "2026-01-01", "2026-01-02")
-
-
-@pytest.mark.anyio
-async def test_async_get_or_fetch_raises_data_retrieval_error(cache, monkeypatch):
-    async def fake_async_get_or_fetch_single(self, ric, start, end, granularity):
-        return FetchResult(
-            ric=ric,
-            status=FetchStatus.FAILED,
-            error="LSEG fetch failed",
-        )
-
-    monkeypatch.setattr(
-        DataCache, "_async_get_or_fetch_single", fake_async_get_or_fetch_single
-    )
-
-    with pytest.raises(DataRetrievalError, match="LSEG fetch failed"):
-        await cache.async_get_or_fetch("TYc1", "2026-01-01", "2026-01-02")
-
-
-@pytest.mark.anyio
-async def test_async_get_or_fetch_many_returns_results_and_progress(cache, monkeypatch):
+def test_get_or_fetch_many_keeps_results_beside_an_unknown_ric(cache, monkeypatch):
     from unittest.mock import Mock
 
     from lseg_toolkit.timeseries.cache import InstrumentRegistry
@@ -121,57 +55,20 @@ async def test_async_get_or_fetch_many_returns_results_and_progress(cache, monke
         "TYc1": pd.DataFrame({"close": [111.0]}, index=index),
         "USc1": pd.DataFrame({"close": [112.0]}, index=index),
     }
-    progress_calls: list[tuple[str, int, int]] = []
     cache.config.validate_instruments = True
     cache.registry = InstrumentRegistry()
     _mock_cache_storage(monkeypatch, pd.DataFrame())
-    fetch = Mock(side_effect=lambda ric, *_args: frames[ric])
-    monkeypatch.setattr(cache, "_fetch_from_lseg", fetch)
+    fetch = Mock(return_value=pd.concat(frames, axis=1))
+    cache.client.get_history = fetch
 
-    result = await cache.async_get_or_fetch_many(
-        ["TYc1", "BADRIC", "USc1"],
-        "2026-01-01",
-        "2026-01-02",
-        progress_callback=lambda ric, completed, total: progress_calls.append(
-            (ric, completed, total)
-        ),
+    result = cache.get_or_fetch_many(
+        ["TYc1", "BADRIC", "USc1"], "2026-01-01", "2026-01-02"
     )
 
-    assert [call.args[0] for call in fetch.call_args_list] == ["TYc1", "USc1"]
+    assert [call.kwargs["rics"] for call in fetch.call_args_list] == [["TYc1", "USc1"]]
     pd.testing.assert_frame_equal(result["TYc1"], frames["TYc1"])
     pd.testing.assert_frame_equal(result["USc1"], frames["USc1"])
     assert result["BADRIC"].empty
-    assert len(progress_calls) == 3
-    assert progress_calls[-1][1:] == (3, 3)
-    assert {ric for ric, _, _ in progress_calls} == {"TYc1", "BADRIC", "USc1"}
-
-
-@pytest.mark.anyio
-async def test_async_iter_fetch_yields_results(cache, monkeypatch):
-    async def fake_async_get_or_fetch_single(self, ric, start, end, granularity):
-        return FetchResult(
-            ric=ric,
-            status=FetchStatus.SUCCESS,
-            data=pd.DataFrame({"close": [1.0]}),
-            rows_fetched=1,
-        )
-
-    monkeypatch.setattr(
-        DataCache, "_async_get_or_fetch_single", fake_async_get_or_fetch_single
-    )
-
-    results = [
-        result
-        async for result in cache.async_iter_fetch(
-            ["TYc1", "USc1"],
-            "2026-01-01",
-            "2026-01-02",
-        )
-    ]
-
-    assert len(results) == 2
-    assert {result.ric for result in results} == {"TYc1", "USc1"}
-    assert all(result.success for result in results)
 
 
 def test_daily_gaps_include_interior_session_but_not_holiday():
@@ -240,7 +137,7 @@ def _mock_cache_storage(monkeypatch, cached):
     monkeypatch.setattr(
         module,
         "get_instrument",
-        lambda conn, ric: {"id": 1, "data_shape": "ohlcv", "lseg_ric": ric},
+        lambda conn, ric, **_kwargs: {"id": 1, "data_shape": "ohlcv", "lseg_ric": ric},
     )
     monkeypatch.setattr(module, "load_timeseries", lambda *args, **kwargs: cached)
     saved = []
@@ -259,10 +156,10 @@ def test_failed_gap_fetch_preserves_error_even_with_cached_rows(cache, monkeypat
     cached = pd.DataFrame({"close": [1]}, index=pd.to_datetime(["2026-01-05"]))
     _mock_cache_storage(monkeypatch, cached)
 
-    def fail(*args):
+    def fail(**_kwargs):
         raise DataRetrievalError("provider unavailable")
 
-    monkeypatch.setattr(cache, "_fetch_from_lseg", fail)
+    cache.client.get_history = fail
     result = cache._get_or_fetch_single(
         "EUR=", "2026-01-05", "2026-01-07", Granularity.DAILY
     )
@@ -278,7 +175,7 @@ def test_successful_empty_fetch_is_not_provider_failure(cache, monkeypatch):
     from lseg_toolkit.timeseries.enums import Granularity
 
     _mock_cache_storage(monkeypatch, pd.DataFrame())
-    monkeypatch.setattr(cache, "_fetch_from_lseg", lambda *args: pd.DataFrame())
+    cache.client.get_history.return_value = pd.DataFrame()
     result = cache._get_or_fetch_single(
         "EUR=", "2026-01-03", "2026-01-04", Granularity.DAILY
     )
@@ -297,7 +194,7 @@ def test_fetched_and_cached_rows_are_clamped_to_request(cache, monkeypatch):
         {"close": [4, 5, 6]},
         index=pd.to_datetime(["2026-01-02", "2026-01-06", "2026-01-21"]),
     )
-    monkeypatch.setattr(cache, "_fetch_from_lseg", lambda *args: fetched)
+    cache.client.get_history.return_value = fetched
     result = cache.get_or_fetch("EUR=", "2026-01-05", "2026-01-07")
     assert result.index.tolist() == list(
         pd.to_datetime(["2026-01-05", "2026-01-06"], utc=True)
@@ -307,7 +204,7 @@ def test_fetched_and_cached_rows_are_clamped_to_request(cache, monkeypatch):
 
 def test_known_schedule_incomplete_provider_response_raises(cache, monkeypatch):
     _mock_cache_storage(monkeypatch, pd.DataFrame())
-    monkeypatch.setattr(cache, "_fetch_from_lseg", lambda *args: pd.DataFrame())
+    cache.client.get_history.return_value = pd.DataFrame()
     with pytest.raises(DataRetrievalError, match="coverage remains incomplete"):
         cache.get_or_fetch("TYc1", "2026-01-05", "2026-01-07")
 
@@ -336,7 +233,7 @@ def test_successful_empty_interval_is_cached(cache, monkeypatch):
 
     _mock_cache_storage(monkeypatch, pd.DataFrame())
     fetch = Mock(return_value=pd.DataFrame())
-    monkeypatch.setattr(cache, "_fetch_from_lseg", fetch)
+    cache.client.get_history = fetch
     assert cache.get_or_fetch("EUR=", "2026-01-03", "2026-01-04").empty
     assert cache.get_or_fetch("EUR=", "2026-01-03", "2026-01-04").empty
     fetch.assert_called_once()
@@ -347,7 +244,7 @@ def test_failed_interval_is_not_cached(cache, monkeypatch):
 
     _mock_cache_storage(monkeypatch, pd.DataFrame())
     fetch = Mock(side_effect=DataRetrievalError("provider unavailable"))
-    monkeypatch.setattr(cache, "_fetch_from_lseg", fetch)
+    cache.client.get_history = fetch
     for _ in range(2):
         with pytest.raises(DataRetrievalError):
             cache.get_or_fetch("EUR=", "2026-01-03", "2026-01-04")
@@ -503,7 +400,7 @@ def test_refresh_canonicalizes_mixed_timezones_and_prefers_new_rows(cache, monke
     provider = pd.DataFrame(
         {"TRDPRC_1": range(24), "ACVOL_UNS": 5}, index=hours.tz_localize(None)
     )
-    monkeypatch.setattr(cache, "_fetch_from_lseg", lambda *args: provider)
+    cache.client.get_history.return_value = provider
     result = cache._get_or_fetch_single(
         "ZN", "2025-01-02", "2025-01-02", Granularity.HOURLY
     )
@@ -525,7 +422,7 @@ def test_volume_only_bar_cannot_satisfy_schedule(cache, monkeypatch):
     hours = pd.date_range("2025-01-02", periods=2, freq="h")
     cache.config.expected_timestamps = lambda *args: hours
     provider = pd.DataFrame({"TRDPRC_1": [3, pd.NA], "ACVOL_UNS": [5, 6]}, index=hours)
-    monkeypatch.setattr(cache, "_fetch_from_lseg", lambda *args: provider)
+    cache.client.get_history.return_value = provider
     result = cache._get_or_fetch_single(
         "ZN", "2025-01-02", "2025-01-02", Granularity.HOURLY
     )
@@ -556,7 +453,7 @@ def test_auto_registration_and_fetch_use_canonical_ric(
     cache.registry = module.InstrumentRegistry()
     cache.config.auto_register_instruments = True
     cache.config.validate_instruments = alias != "CUSTOM.O"
-    monkeypatch.setattr(module, "get_instrument", lambda *args: None)
+    monkeypatch.setattr(module, "get_instrument", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         module, "load_timeseries", lambda *args, **kwargs: pd.DataFrame()
     )
@@ -568,9 +465,9 @@ def test_auto_registration_and_fetch_use_canonical_ric(
             {"TRDPRC_1": [1]}, index=pd.to_datetime(["2025-01-02"])
         )
     )
-    monkeypatch.setattr(cache, "_fetch_from_lseg", fetch)
+    cache.client.get_history = fetch
     assert len(cache.get_or_fetch(alias, "2025-01-02", "2025-01-02")) == 1
-    assert fetch.call_args.args[0] == ric
+    assert fetch.call_args.kwargs["rics"] == ric
     assert save.call_args.kwargs["lseg_ric"] == ric
     assert save.call_args.kwargs["asset_class"].value == asset
     assert save.call_args.kwargs["data_shape"].value == "ohlcv"
@@ -587,7 +484,7 @@ def test_eurex_historical_schedule_resolved_once(cache, monkeypatch):
     schedule = Mock(wraps=module.sessions_in_range)
     monkeypatch.setattr(module, "sessions_in_range", schedule)
     frame = pd.DataFrame({"TRDPRC_1": [2]}, index=pd.to_datetime(["1999-01-04"]))
-    monkeypatch.setattr(cache, "_fetch_from_lseg", lambda *args: frame)
+    cache.client.get_history.return_value = frame
     assert len(cache.get_or_fetch("FGBL", "1999-01-04", "1999-01-04")) == 1
     schedule.assert_called_once()
 
@@ -749,13 +646,13 @@ def test_invalid_ff_response_and_zero_writes_leave_gap_retryable(cache, monkeypa
     index = pd.to_datetime(["2025-01-02"])
     valid = pd.DataFrame({"SETTLE": [95.0]}, index=index)
     cache.client.get_history.side_effect = [
-        None,
+        DataRetrievalError("returned None"),
         pd.DataFrame({"UNKNOWN": [1]}, index=index),
         valid,
         valid,
     ]
     for error in (
-        "No provider response",
+        "returned None",
         "No usable Fed Funds prices",
         "No observations saved",
     ):
@@ -929,11 +826,7 @@ def test_write_phase_locks_instrument_row_for_share(cache, monkeypatch):
     assert calls == [False, True]
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("asynchronous", [False, True])
-async def test_many_fx_gaps_share_one_request_and_lock_each_write(
-    cache, monkeypatch, asynchronous
-):
+def test_many_fx_gaps_share_one_request_and_lock_each_write(cache, monkeypatch):
     from unittest.mock import Mock
 
     from lseg_toolkit.timeseries import cache as module
@@ -952,17 +845,11 @@ async def test_many_fx_gaps_share_one_request_and_lock_each_write(
         {(ric, "BID"): [0.0, i + 1.0, 0.0] for i, ric in enumerate(rics)},
         index=pd.date_range("2025-11-30", periods=3),
     )
-    args = (rics, "2025-12-01", "2025-12-01")
-    results = (
-        await cache.async_get_or_fetch_many(*args)
-        if asynchronous
-        else cache.get_or_fetch_many(*args)
-    )
+    results = cache.get_or_fetch_many(rics, "2025-12-01", "2025-12-01")
     cache.client.get_history.assert_called_once_with(
         rics=rics,
         start="2025-11-30",
         end="2025-12-01",
-        fields=None,
         interval="daily",
         raise_on_none=True,
     )
@@ -990,7 +877,7 @@ def test_missing_null_and_out_of_window_rics_retry_individually():
         ),
         pd.DataFrame({"BID": [2.0]}, index=[day]),
         TypeError("bad C"),
-        None,
+        DataRetrievalError("returned None"),
         pd.DataFrame({"BID": [5.0]}, index=[day]),
     ]
     results = fetch_batch_history(client, list("ABCDE"), day, day, Granularity.DAILY)

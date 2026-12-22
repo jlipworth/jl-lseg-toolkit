@@ -337,25 +337,6 @@ def get_instrument_id(
     return result["id"] if result else None
 
 
-def get_instrument_by_ric(
-    conn: psycopg.Connection[dict[str, Any]], lseg_ric: str
-) -> dict | None:
-    """
-    Get instrument by LSEG RIC.
-
-    Args:
-        conn: Database connection.
-        lseg_ric: LSEG RIC code.
-
-    Returns:
-        Instrument dict or None if not found.
-    """
-    with conn.cursor() as cur:
-        cur.execute("SELECT * FROM instruments WHERE lseg_ric = %s", [lseg_ric])
-        result = cur.fetchone()
-        return dict(result) if result else None
-
-
 def get_instruments(
     conn: psycopg.Connection[dict[str, Any]], asset_class: AssetClass | None = None
 ) -> list[dict]:

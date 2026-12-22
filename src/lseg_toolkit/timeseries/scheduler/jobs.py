@@ -22,7 +22,7 @@ from lseg_toolkit.timeseries.cache import (
 )
 from lseg_toolkit.timeseries.calendars import _schedule
 from lseg_toolkit.timeseries.enums import Granularity
-from lseg_toolkit.timeseries.fetch import fetch_grouped_history, fetch_single_history
+from lseg_toolkit.timeseries.fetch import fetch_grouped_history
 from lseg_toolkit.timeseries.scheduler.config import SchedulerConfig
 from lseg_toolkit.timeseries.scheduler.models import (
     ExtractionResult,
@@ -34,7 +34,6 @@ from lseg_toolkit.timeseries.scheduler.state import (
     complete_run,
     create_run,
     get_coverage_batch,
-    get_instrument_state,
     get_instrument_states_batch,
     get_job_by_id,
     lock_run,
@@ -56,7 +55,6 @@ if TYPE_CHECKING:
 
 from lseg_toolkit.timeseries.storage.fetch_coverage import (
     SETTLEMENT_DAYS,
-    load_fetch_coverage,
     save_fetch_coverage,
     settled_through,
 )
@@ -129,9 +127,7 @@ class ExtractionJob:
             self._prepare_job(conn, plans, job)
             self._fetch_plans(plans, job.granularity, job.max_chunk_days)
             for plan in plans:
-                item = self._extract_instrument(
-                    conn, plan.spec, plan.instrument_id, job, plan=plan
-                )
+                item = self._extract_instrument(conn, plan, job.granularity)
                 conn.commit()
                 if item.skipped:
                     result.instruments_skipped += 1
@@ -373,23 +369,13 @@ class ExtractionJob:
                     requests.append((plan, plan.spec.ric, current, last))
                     current = last + timedelta(days=1)
 
-        def fetch_one(
-            plan: _Plan, first: date, last: date, interval: Granularity
-        ) -> pd.DataFrame:
-            return self._fetch_timeseries(plan.spec, first, last, interval)
-
         for plan, first, last, df in fetch_grouped_history(
             self.client,
             requests,
             granularity,
-            max_batch_size=1
-            if "_fetch_timeseries" in vars(self)
-            else self.config.max_rics_per_batch,
+            max_batch_size=self.config.max_rics_per_batch,
             pending=lambda plan: plan.error is None,
-            fetch_one=fetch_one,
         ):
-            if df is None:
-                df = ValueError(f"No provider response for {plan.spec.symbol}")
             if isinstance(df, Exception):
                 plan.error = df
                 plan.chunks.clear()
@@ -431,39 +417,12 @@ class ExtractionJob:
     def _extract_instrument(
         self,
         conn: psycopg.Connection[dict[str, Any]],
-        spec: InstrumentSpec,
-        instrument_id: int,
-        job: JobDefinition | dict,
-        *,
-        plan: _Plan | None = None,
+        plan: _Plan,
+        granularity: Granularity,
     ) -> ExtractionResult:
         """Commit observations, coverage and the success watermark atomically."""
-        if isinstance(job, JobDefinition):
-            granularity = job.granularity
-            lookback_days = job.lookback_days
-            max_chunk_days = job.max_chunk_days
-        else:
-            granularity = Granularity(job["granularity"])
-            lookback_days = job["lookback_days"]
-            max_chunk_days = job["max_chunk_days"]
+        spec, instrument_id = plan.spec, plan.instrument_id
         try:
-            if plan is None:
-                plan = _Plan(spec, instrument_id)
-                with conn.transaction():
-                    plan.state = get_instrument_state(conn, self.job_id, instrument_id)
-                    self._set_window(plan, lookback_days, granularity)
-                    if plan.window:
-                        plan.gaps = detect_gaps(
-                            conn,
-                            spec.symbol,
-                            *plan.window,
-                            granularity,
-                            expected_timestamps=plan.expected,
-                            covered_ranges=load_fetch_coverage(
-                                conn, instrument_id, granularity, *plan.window
-                            ),
-                        )
-                self._fetch_plans([plan], granularity, max_chunk_days)
             if plan.error is not None:
                 raise plan.error
             if plan.window is None:
@@ -496,9 +455,7 @@ class ExtractionJob:
             if conn.info.transaction_status == TransactionStatus.INERROR:
                 conn.rollback()
             logger.error("%s: Extraction failed - %s", spec.symbol, exc)
-            failures = (
-                plan.state.get("consecutive_failures", 0) if plan and plan.state else 0
-            )
+            failures = plan.state.get("consecutive_failures", 0) if plan.state else 0
             if failures + 1 >= self.config.consecutive_failure_threshold:
                 retry_delay = self.config.failing_retry_delay
             else:
@@ -517,41 +474,6 @@ class ExtractionJob:
             return ExtractionResult(
                 instrument_id, spec.symbol, success=False, error=str(exc)
             )
-
-    def _fetch_gap(
-        self,
-        conn: psycopg.Connection[dict[str, Any]],
-        spec: InstrumentSpec,
-        instrument_id: int,
-        start_date: date,
-        end_date: date,
-        granularity: Granularity,
-        max_chunk_days: int,
-    ) -> int:
-        """Fetch one standalone gap, then persist its chunks together."""
-        plan = _Plan(spec, instrument_id, gaps=[DateGap(start_date, end_date)])
-        self._fetch_plans([plan], granularity, max_chunk_days)
-        if plan.error:
-            raise plan.error
-        with conn.transaction():
-            return self._save_chunks(conn, plan, granularity)
-
-    def _fetch_timeseries(
-        self,
-        spec: InstrumentSpec,
-        start_date: date,
-        end_date: date,
-        granularity: Granularity,
-    ):
-        """
-        Fetch timeseries for one instrument/date chunk.
-
-        FF continuous ranks must use the dedicated Fed Funds extraction path so
-        session_date and source_contract are populated correctly.
-        """
-        return fetch_single_history(
-            self.client, spec.ric, start_date, end_date, granularity
-        )
 
 
 def run_job_now(

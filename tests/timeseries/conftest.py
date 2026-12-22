@@ -7,9 +7,11 @@ import httpx
 import pandas as pd
 import pytest
 
+from lseg_toolkit.timeseries.cache import DateGap
 from lseg_toolkit.timeseries.enums import AssetClass, DataShape
 from lseg_toolkit.timeseries.prediction_markets.models import Market
-from lseg_toolkit.timeseries.scheduler.models import InstrumentSpec
+from lseg_toolkit.timeseries.scheduler.jobs import _Plan
+from lseg_toolkit.timeseries.scheduler.models import InstrumentSpec, JobDefinition
 
 
 def make_mock_conn(*, fetchone=None, fetchall=None, rowcount=0):
@@ -85,6 +87,24 @@ def _job_row(**overrides):
         "max_chunk_days": 30,
         **overrides,
     }
+
+
+def run_instrument(job, conn, spec, instrument_id, row):
+    """Prepare, fetch and store one instrument the way ``execute`` does."""
+    definition = JobDefinition.from_row(_job_row(**row))
+    plan = _Plan(spec, instrument_id)
+    job._prepare_job(conn, [plan], definition)
+    job._fetch_plans([plan], definition.granularity, definition.max_chunk_days)
+    return job._extract_instrument(conn, plan, definition.granularity)
+
+
+def fetch_gap(job, conn, spec, instrument_id, start, end, granularity, chunk_days=30):
+    """Fetch and store one gap, raising what the job would record as its error."""
+    plan = _Plan(spec, instrument_id, gaps=[DateGap(start, end)])
+    job._fetch_plans([plan], granularity, chunk_days)
+    if plan.error:
+        raise plan.error
+    return job._save_chunks(conn, plan, granularity)
 
 
 def tracking_transaction(conn):

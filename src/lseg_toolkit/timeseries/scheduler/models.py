@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from enum import StrEnum
 from typing import Self
 
 from apscheduler.triggers.cron import CronTrigger
@@ -21,14 +20,8 @@ from lseg_toolkit.timeseries.scheduler.universes import (
 )
 from lseg_toolkit.timeseries.scheduler.universes import (
     build_universe,
-    get_available_groups,
 )
 from lseg_toolkit.timeseries.storage.types import SHAPES
-
-# Keep the original enum import available without a second group list.
-InstrumentGroup = StrEnum(  # type: ignore[misc]  # mypy requires literal enum members
-    "InstrumentGroup", {name.upper(): name for name in get_available_groups()}
-)
 
 
 class JobSchedule(BaseModel):

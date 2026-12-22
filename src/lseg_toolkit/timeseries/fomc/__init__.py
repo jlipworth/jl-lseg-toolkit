@@ -17,11 +17,8 @@ from lseg_toolkit.timeseries.fomc.fetcher import (
 )
 from lseg_toolkit.timeseries.fomc.models import FOMCMeeting, RateDecision
 from lseg_toolkit.timeseries.fomc.storage import (
-    get_fomc_meeting_by_date,
     get_fomc_meetings,
     get_meeting_count,
-    get_meeting_date_range,
-    get_next_fomc_meeting,
     sync_fomc_meetings,
     upsert_fomc_meeting,
     upsert_fomc_meetings,
@@ -36,11 +33,8 @@ __all__ = [
     "fetch_fomc_dates_from_fedtools",
     "fetch_fomc_meetings",
     "fetch_future_fomc_meetings",
-    "get_fomc_meeting_by_date",
     "get_fomc_meetings",
     "get_meeting_count",
-    "get_meeting_date_range",
-    "get_next_fomc_meeting",
     "parse_future_fomc_meetings",
     "sync_fomc_meetings",
     "upsert_fomc_meeting",

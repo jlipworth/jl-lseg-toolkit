@@ -5,48 +5,9 @@ IMPORTANT: LSEG returns all earnings times in GMT/UTC.
 This module provides conversion from GMT to user's desired timezone.
 """
 
-from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-
-
-def convert_datetime_to_timezone(
-    dt: datetime, from_tz: str = "GMT", to_tz: str = "US/Eastern"
-) -> datetime:
-    """
-    Convert a datetime from one timezone to another.
-
-    LSEG returns all times in GMT/UTC, so from_tz defaults to 'GMT'.
-
-    Args:
-        dt: Datetime object (naive or aware)
-        from_tz: Source timezone string (default: 'GMT')
-        to_tz: Target timezone string (e.g., 'US/Eastern')
-
-    Returns:
-        Datetime object in target timezone
-
-    Examples:
-        >>> dt = datetime(2025, 10, 30, 20, 0, 0)  # 8:00 PM GMT
-        >>> convert_datetime_to_timezone(dt, 'GMT', 'US/Eastern')
-        # Returns 2025-10-30 16:00:00 EDT (4:00 PM Eastern)
-    """
-    source_tz = ZoneInfo(from_tz)
-    target_tz = ZoneInfo(to_tz)
-
-    if dt.tzinfo is None:
-        first = dt.replace(tzinfo=source_tz, fold=0)
-        second = dt.replace(tzinfo=source_tz, fold=1)
-        # Match pytz.localize() default (is_dst=False) for ambiguous fall-back times.
-        aware = (
-            second
-            if first.utcoffset() != second.utcoffset() and second.dst() == timedelta(0)
-            else first
-        )
-    else:
-        aware = dt
-    return aware.astimezone(target_tz)
 
 
 def add_timezone_converted_columns(
@@ -104,6 +65,3 @@ def add_timezone_converted_columns(
     result["Event Time Display"] = announced.dt.strftime("%H:%M %Z").fillna("")
     result["Event Local Date"] = local.dt.date
     return result
-
-
-convert_earnings_times = add_timezone_converted_columns

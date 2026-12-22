@@ -102,11 +102,7 @@ def test_outage_stops_later_date_ranges():
         for i in range(10)
         for ric in ("A=", "B=")
     ]
-    results = list(
-        fetch_grouped_history(
-            client, requests, Granularity.DAILY, fetch_one=MagicMock()
-        )
-    )
+    results = list(fetch_grouped_history(client, requests, Granularity.DAILY))
     assert client.get_history.call_count == 1
     assert len(results) == len(requests)
     assert all(isinstance(result[3], SessionError) for result in results)
@@ -144,16 +140,12 @@ def test_failures_of_single_rics_still_leave_the_others():
 )
 def test_only_intraday_backfills_are_chunked(fx_spec, granularity, requests):
     job = ExtractionJob(1, MagicMock(), SchedulerConfig())
-    fetched = []
-
-    def fetch(_spec, first, last, _granularity):
-        fetched.append((first, last))
-        return pd.DataFrame()
-
-    job._fetch_timeseries = fetch
+    job.client.get_history.return_value = pd.DataFrame()
     start = date(2025, 1, 1)
     plan = _Plan(fx_spec, 7, gaps=[DateGap(start, date(2025, 12, 31))])
     job._fetch_plans([plan], granularity, 90)
-    assert len(fetched) == requests
-    assert fetched[0][0] == start
-    assert fetched[-1][1] == date(2025, 12, 31)
+    assert job.client.get_history.call_count == requests
+    assert [chunk[:2] for chunk in (plan.chunks[0], plan.chunks[-1])] == [
+        (start, plan.chunks[0][1]),
+        (plan.chunks[-1][0], date(2025, 12, 31)),
+    ]
