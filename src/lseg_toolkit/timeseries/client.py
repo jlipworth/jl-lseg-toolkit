@@ -14,9 +14,10 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from functools import wraps
+from functools import partial, wraps
 from itertools import batched
 from typing import TypeVar
 
@@ -30,6 +31,7 @@ from lseg_toolkit.exceptions import (
     ProviderUnavailableError,
     SessionError,
 )
+from lseg_toolkit.timeseries._bars import request_bars, supports
 from lseg_toolkit.timeseries.constants import VALID_INTERVALS
 
 logger = logging.getLogger(__name__)
@@ -41,6 +43,11 @@ T = TypeVar("T")
 # decides whether to fetch another page, so a longer request can silently lose
 # its oldest bars.
 _PAGE_DAYS = {"1min": 30, "5min": 90, "10min": 90, "30min": 90, "hourly": 90}
+
+# LSEG serves 5 requests a second and queues the rest, so more workers only wait.
+_BAR_WORKERS = 8
+# Requests sent before other threads may use the shared session.
+_BAR_BATCH = 40
 
 
 def _page_windows(start: str, end: str, interval: str) -> list[tuple[str, str]]:
@@ -379,6 +386,9 @@ class LSEGDataClient:
             self._validate_date_range(start, end)
             self._validate_interval(interval)
 
+        if supports(rics, fields, interval):
+            return self._get_bars(rics, start, end, fields, interval)
+
         # Batch large RIC lists
         if len(rics) > self.config.max_rics_per_request:
             return self._batch_get_history(
@@ -442,6 +452,78 @@ class LSEGDataClient:
             lambda: self._request(_fetch),
             f"get_history({ric_summary}..., {start} to {end}, {interval})",
         )
+
+    def _get_bars(
+        self,
+        rics: list[str],
+        start: str,
+        end: str,
+        fields: list[str] | None,
+        interval: str,
+    ) -> pd.DataFrame:
+        """Fetch intraday bars, several pages at a time.
+
+        A RIC that LSEG rejects is left out with a warning, unless none remain.
+        """
+        rics = list(dict.fromkeys(rics))
+        requests = [
+            (ric, first, last)
+            for first, last in _page_windows(start, end, interval)
+            for ric in rics
+        ]
+        pages: dict[tuple[str, str, str], pd.DataFrame] = {}
+        rejected: dict[str, Exception] = {}
+
+        def attempt(request: tuple[str, str, str]) -> pd.DataFrame | Exception:
+            try:
+                return request_bars(*request, interval, fields)
+            except Exception as exc:
+                return exc
+
+        def fetch(batch: tuple[tuple[str, str, str], ...]) -> None:
+            # A retry repeats only the pages that are still missing.
+            pending = [r for r in batch if r not in pages and r[0] not in rejected]
+            failure: Exception | None = None
+            with ThreadPoolExecutor(_BAR_WORKERS) as pool:
+                for request, result in zip(
+                    pending, pool.map(attempt, pending), strict=True
+                ):
+                    if isinstance(result, pd.DataFrame):
+                        pages[request] = result
+                    elif type(result) is DataRetrievalError:
+                        rejected[request[0]] = result
+                    else:
+                        failure = result
+            if failure is not None:
+                raise failure
+
+        for batch in batched(requests, _BAR_BATCH):
+            self._retry_with_backoff(
+                partial(self._request, partial(fetch, batch)),
+                f"get_history({rics[:3]}..., {start} to {end}, {interval})",
+            )
+
+        for exc in rejected.values():
+            if len(rejected) == len(rics):
+                raise DataRetrievalError(
+                    f"Permanent failure in get_history: {exc}"
+                ) from exc
+            logger.warning("LSEG rejected %s", exc)
+
+        histories = {}
+        for ric in rics:
+            found = [
+                page
+                for request, page in pages.items()
+                if request[0] == ric and ric not in rejected and not page.empty
+            ]
+            if found:
+                histories[ric] = pd.concat(found).convert_dtypes()
+        if not histories:
+            return pd.DataFrame()
+        if len(rics) == 1:
+            return histories[rics[0]].rename_axis(columns=rics[0])
+        return pd.concat(histories, axis=1)
 
     def _batch_get_history(
         self,

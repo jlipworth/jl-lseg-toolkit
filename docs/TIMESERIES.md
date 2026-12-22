@@ -113,6 +113,9 @@ Current/future dates are not stored as completed coverage and are refreshed.
 
 Intraday requests are split into windows of 30 days (1min) or 90 days (longer
 bars), the most that fits in one LSEG response.
+The windows of all requested instruments are fetched several at a time, directly from
+the endpoint behind `rd.get_history`. An unknown RIC is reported on its own and does not
+affect the others.
 
 ### Direct client access
 

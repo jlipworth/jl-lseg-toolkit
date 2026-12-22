@@ -205,10 +205,14 @@ def test_incomplete_scheduler_coverage_does_not_advance_watermark(
     [("fx_spot", "daily"), ("stir_ff", "daily"), ("stir_ff", "hourly")],
 )
 def test_sdk_none_fails_without_coverage_or_watermark(monkeypatch, group, interval):
+    from lseg_toolkit.exceptions import ProviderUnavailableError
     from lseg_toolkit.timeseries import client
     from lseg_toolkit.timeseries.scheduler.universes import build_universe
 
     sdk = MagicMock(return_value=None)
+    if interval == "hourly":
+        sdk = MagicMock(side_effect=ProviderUnavailableError("returned None"))
+        monkeypatch.setattr(client, "request_bars", sdk)
     monkeypatch.setattr(client.rd, "get_history", sdk)
     monkeypatch.setattr(client, "SessionManager", MagicMock())
     monkeypatch.setattr(jobs, "get_instrument_state", lambda *_args: None)

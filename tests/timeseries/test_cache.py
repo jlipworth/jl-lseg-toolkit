@@ -1056,13 +1056,20 @@ def test_single_history_requests_entire_utc_day_and_excludes_neighbors(
         else pd.date_range("2025-11-30 23:00", periods=26, freq="h")
     )
     sdk = MagicMock(return_value=pd.DataFrame({"BID": 1.0}, index=index))
-    monkeypatch.setattr("lseg_toolkit.timeseries.client.rd.get_history", sdk)
+    uses_sdk = calendar or interval == Granularity.TICK
+    name = "rd.get_history" if uses_sdk else "request_bars"
+    monkeypatch.setattr(f"lseg_toolkit.timeseries.client.{name}", sdk)
     result = fetch_single_history(client, "EUR=", day, day, interval)
-    sdk.assert_called_once_with(
-        universe=["EUR="],
-        fields=None,
-        interval=interval.value,
-        start="2025-11-30" if calendar else "2025-12-01T00:00:00Z",
-        end="2025-12-01" if calendar else "2025-12-01T23:59:59Z",
-    )
+    if uses_sdk:
+        sdk.assert_called_once_with(
+            universe=["EUR="],
+            fields=None,
+            interval=interval.value,
+            start="2025-11-30" if calendar else "2025-12-01T00:00:00Z",
+            end="2025-12-01" if calendar else "2025-12-01T23:59:59Z",
+        )
+    else:
+        sdk.assert_called_once_with(
+            "EUR=", "2025-12-01T00:00:00Z", "2025-12-01T23:59:59Z", interval.value, None
+        )
     assert result.index.equals(index[1:-1].tz_localize("UTC"))
