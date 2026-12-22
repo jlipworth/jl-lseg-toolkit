@@ -100,14 +100,6 @@ Use for:
 
 CLOB is the **liquidity/orderbook source of truth**.
 
-### Convenience enrichment
-
-The current implementation also uses:
-
-- `/simplified-markets`
-
-Treat that as helpful enrichment, not the canonical semantic model.
-
 ---
 
 ## Structural Normalization
@@ -188,9 +180,13 @@ Normalize to:
 Current precedence:
 
 1. resolved/UMA-resolved -> `settled`
-2. `active = true` -> `active`
-3. `closed = true` or `archived = true` -> `closed`
-4. otherwise default to `active`
+2. `closed = true` or `archived = true` -> `closed`
+3. otherwise default to `active`
+
+### `result`
+
+Set once a market is `settled`, from Gamma `outcomePrices`: a token that pays 1 is
+`yes`, one that pays 0 is `no`. A split payout has no result.
 
 ### `last_price`
 
@@ -201,7 +197,6 @@ Preferred source order:
 
 1. explicit token-level CLOB snapshot price, if fetched
 2. Gamma `outcomePrices`
-3. simplified CLOB convenience payload, if needed
 
 ### `last_trade_time`
 

@@ -3,9 +3,6 @@
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
-import httpx
-import pytest
-
 from lseg_toolkit.timeseries.prediction_markets.polymarket.trades import (
     aggregate_daily_candles,
     get_condition_trades,
@@ -23,14 +20,14 @@ def sample_trade(
     tx: str = "0xabc",
 ) -> dict:
     return {
-        "asset": asset,
-        "conditionId": "cond-1",
+        "token_id": asset,
+        "condition_id": "cond-1",
         "price": price,
         "size": size,
         "timestamp": timestamp,
         "side": "BUY",
         "outcome": "Yes" if asset == "token-yes" else "No",
-        "transactionHash": tx,
+        "transaction_hash": tx,
     }
 
 
@@ -53,96 +50,42 @@ class TestParseTrade:
 
 
 class TestConditionTradeFetch:
-    def test_get_condition_trades_uses_offset_pagination(self):
+    def test_get_condition_trades_follows_the_cursor(self):
         client = MagicMock()
         client.get_trades.side_effect = [
-            [
-                sample_trade(timestamp=1774133887, tx="0x1"),
-                sample_trade(asset="token-no", timestamp=1774133880, tx="0x2"),
-            ],
-            [sample_trade(timestamp=1774133870, tx="0x3")],
+            (
+                [
+                    sample_trade(timestamp=1774133887, tx="0x1"),
+                    sample_trade(asset="token-no", timestamp=1774133880, tx="0x2"),
+                ],
+                "NEXT",
+            ),
+            ([sample_trade(timestamp=1774133870, tx="0x3")], None),
         ]
 
         trades = get_condition_trades(client, condition_id="cond-1", limit=2)
 
         assert len(trades) == 3
-        assert client.get_trades.call_args_list[0].kwargs == {
-            "limit": 2,
-            "offset": 0,
-            "market": "cond-1",
-        }
-        assert client.get_trades.call_args_list[1].kwargs == {
-            "limit": 2,
-            "offset": 2,
-            "market": "cond-1",
-        }
+        assert trades.complete
+        assert [c.kwargs for c in client.get_trades.call_args_list] == [
+            {"limit": 2, "condition_id": "cond-1", "cursor": None},
+            {"limit": 2, "condition_id": "cond-1", "cursor": "NEXT"},
+        ]
 
     def test_get_last_trade_times_by_token_stops_when_all_seen(self):
         client = MagicMock()
         client.get_trades.side_effect = [
-            [sample_trade(asset="token-yes", timestamp=1774133887, tx="0x1")],
-            [sample_trade(asset="token-no", timestamp=1774133800, tx="0x2")],
+            ([sample_trade(asset="token-yes", timestamp=1774133887)], "A"),
+            ([sample_trade(asset="token-no", timestamp=1774133800)], "B"),
         ]
 
         latest = get_last_trade_times_by_token(
-            client,
-            condition_id="cond-1",
-            token_ids=["token-yes", "token-no"],
-            limit=1,
-            max_pages=5,
+            client, condition_id="cond-1", token_ids=["token-yes", "token-no"]
         )
 
         assert latest["token-yes"] == datetime.fromtimestamp(1774133887, tz=UTC)
         assert latest["token-no"] == datetime.fromtimestamp(1774133800, tz=UTC)
         assert client.get_trades.call_count == 2
-
-    def test_get_condition_trades_tolerates_deep_offset_400(self):
-        client = MagicMock()
-        request = httpx.Request("GET", "https://data-api.polymarket.com/trades")
-        response = httpx.Response(400, request=request)
-        client.get_trades.side_effect = [
-            [sample_trade(timestamp=1774133887, tx="0x1")],
-            httpx.HTTPStatusError("bad request", request=request, response=response),
-        ]
-
-        trades = get_condition_trades(client, condition_id="cond-1", limit=1)
-
-        assert len(trades) == 1
-        assert client.get_trades.call_count == 2
-
-    def test_get_condition_trades_raises_initial_400(self):
-        client = MagicMock()
-        request = httpx.Request("GET", "https://data-api.polymarket.com/trades")
-        response = httpx.Response(400, request=request)
-        client.get_trades.side_effect = httpx.HTTPStatusError(
-            "bad request",
-            request=request,
-            response=response,
-        )
-
-        with pytest.raises(httpx.HTTPStatusError) as error:
-            get_condition_trades(client, condition_id="cond-1", limit=1)
-        assert error.value.response.status_code == 400
-
-    def test_get_last_trade_times_by_token_tolerates_deep_offset_400(self):
-        client = MagicMock()
-        request = httpx.Request("GET", "https://data-api.polymarket.com/trades")
-        response = httpx.Response(400, request=request)
-        client.get_trades.side_effect = [
-            [sample_trade(asset="token-yes", timestamp=1774133887, tx="0x1")],
-            httpx.HTTPStatusError("bad request", request=request, response=response),
-        ]
-
-        latest = get_last_trade_times_by_token(
-            client,
-            condition_id="cond-1",
-            token_ids=["token-yes", "token-no"],
-            limit=1,
-            max_pages=5,
-        )
-
-        assert latest["token-yes"] == datetime.fromtimestamp(1774133887, tz=UTC)
-        assert latest["token-no"] is None
 
 
 class TestDailyAggregation:
@@ -209,13 +152,10 @@ class TestDailyAggregation:
 
 def test_cutoff_crossing_full_page_stops_before_requesting_another():
     client = MagicMock()
-    client.get_trades.side_effect = [
-        [
-            sample_trade(timestamp=90),
-            sample_trade(timestamp=100),
-            sample_trade(timestamp=110),
-        ]
-    ]
+    client.get_trades.return_value = (
+        [sample_trade(timestamp=ts) for ts in (110, 100, 90)],
+        "NEXT",
+    )
     trades = get_condition_trades(
         client,
         condition_id="cond-1",
@@ -250,7 +190,7 @@ def test_utc_grouping_and_out_of_order_open_close_with_ties():
 
 def test_truncated_trade_list_marks_coverage_and_prevents_partial_bars():
     client = MagicMock()
-    client.get_trades.return_value = [sample_trade()]
+    client.get_trades.return_value = ([sample_trade()], "NEXT")
     trades = get_condition_trades(client, condition_id="cond-1", limit=1, max_pages=1)
     assert not trades.complete
     assert "max_pages" in trades.pagination.reason

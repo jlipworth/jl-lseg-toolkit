@@ -2,7 +2,7 @@
 
 Reference notes for the prediction-market ingestion and comparison workflow.
 
-**Last reviewed:** 2026-03-24
+**Last reviewed:** 2026-12-22
 
 ## Scope
 
@@ -20,7 +20,7 @@ Current implementation status:
   - Kalshi market/candlestick ingestion
   - Kalshi active-market refresh
   - Polymarket metadata ingestion
-  - Polymarket active-market refresh
+  - Polymarket refresh of the Fed tag
   - Polymarket targeted Fed/macro discovery ingest
   - Polymarket trade-derived candlestick backfill workflow
   - conservative Polymarket family-resolution helpers
@@ -122,8 +122,7 @@ Polymarket should be treated as a multi-source system.
 | event + market metadata | Gamma API |
 | executed trade activity | Data API |
 | last trade timestamp | Data API |
-| best bid / ask / spread / midpoint | CLOB API |
-| convenience enrichment | CLOB `/simplified-markets` |
+| best bid / ask / spread / midpoint | CLOB API (not used yet) |
 
 Operational rule:
 
@@ -133,10 +132,17 @@ Operational rule:
 
 Important trade-endpoint note:
 
-- public Data API trade fetches should use `market=<condition_id>` plus
-  `offset` pagination
-- token-level filtering should be done client-side using the trade row's
-  `asset` field, which matches `token_id`
+- trades come from `/v2/trades?condition=<condition_id>` and follow
+  `next_cursor`; the older `/trades` endpoint is gone (HTTP 410)
+- token-level filtering is done client-side using the trade row's `token_id`
+
+Important listing note:
+
+- `/events/keyset` and `/markets/keyset` return at most 100 rows and follow
+  `next_cursor`
+- they ignore filters they do not know, such as `active`, without an error
+- markets are listed open **or** closed, except by `condition_ids`, where
+  `closed=any` returns both; events can be listed both at once
 
 ## Polymarket Normalization Summary
 
@@ -206,8 +212,14 @@ Entry point:
 Behavior:
 
 - sync FOMC meetings
-- fetch Kalshi series + markets
-- store settled/finalized market candlesticks
+- fetch Kalshi series + markets, including the archive that Kalshi moves
+  markets to a few months after settlement
+- store candlesticks of closed and settled markets whose stored history does not
+  reach the close
+
+The first run takes a few minutes: archived candles need one request per market,
+and Kalshi allows about four requests a second. Later runs only fetch what is
+missing.
 
 ### Active refresh
 
@@ -220,8 +232,10 @@ Behavior:
 - sync FOMC meetings
 - fetch active Kalshi markets
 - update market metadata
-- populate `last_trade_time` from the most recent trade
-- fetch active-market candlesticks
+- populate `last_trade_time` from the most recent trade, for markets whose
+  volume shows new trades
+- update stored markets that closed or settled since the last run
+- fetch active-market candlesticks in batches of up to 100 markets
 
 ## Polymarket Ingestion Paths
 
@@ -236,12 +250,14 @@ Entry point:
 Current behavior:
 
 - seed Polymarket platform
-- fetch Gamma market pages
+- fetch Gamma pages of every open market: more than 70,000 at the end of 2026,
+  so prefer the targeted Fed ingest below
 - normalize event buckets into `pm_series`
 - normalize token/outcome rows into `pm_markets`
 - explicit/manual candle step available separately:
   - group stored token rows by `condition_id`
-  - fetch condition trades once
+  - fetch condition trades once, from the newest stored bar on
+  - skip settled conditions whose bars reach the last trade
   - split by `token_id`
   - derive daily bars
   - upsert into `pm_candlesticks`
@@ -255,6 +271,7 @@ Current daily Polymarket bars are derived as follows:
 
 - one row per **UTC trade date**
 - `ts` is stored at **00:00:00 UTC**
+- a day gets its bar once it is over, so stored bars are final
 - `price_open` / `price_close` use first / last trade of the UTC day
 - `price_high` / `price_low` use max / min traded price
 - `price_mean` is a **size-weighted average trade price**
@@ -264,9 +281,8 @@ Important caveats:
 
 - Polymarket trade size is fractional, but `pm_candlesticks.volume` is
   currently an integer field, so some precision is lost
-- deep trade-history pagination can return HTTP 400 around large offsets; the
-  current backfill treats **offset > 0** 400s as end-of-history for that
-  condition rather than failing the whole run
+- a history cut short by `max_pages_per_condition` is stored only while a token
+  of the condition still has no bars, so that a later run completes it
 - `yes_bid_close` / `yes_ask_close` are still generally null for Polymarket
   derived bars; the practical public source is the **current** CLOB `/book`
   snapshot, not true historical daily bid/ask close history
@@ -278,7 +294,7 @@ Current decision:
 - defer bid/ask enrichment until/unless we explicitly want
   **current-day token snapshot** enrichment for active markets
 
-### Generic active refresh
+### Daily refresh
 
 Entry point:
 
@@ -287,10 +303,12 @@ Entry point:
 Current behavior:
 
 - seed Polymarket platform
-- fetch active Gamma markets
-- fetch simplified CLOB market rows for enrichment
-- fetch latest trade timestamps from Data API using condition-level trade pages,
-  then resolve per-token freshness client-side
+- fetch the open events of the Fed tag; `all_markets=True` lists every open
+  market instead
+- fetch stored markets that are not settled and missing from that list, so that
+  they get their final status, price and `result`
+- fetch latest trade timestamps from the Data API for conditions whose volume
+  shows new trades, then resolve per-token freshness client-side
 - upsert token/outcome rows into `pm_markets`
 - populate `volume` from the best available Gamma market-level volume field
   (currently shared across the token rows for that `condition_id`)
@@ -304,15 +322,14 @@ Entry point:
 
 Current behavior:
 
-- seed with Gamma public search
-- expand via Gamma tags
-- fetch Gamma events
+- fetch all events of the Fed tag, open and closed unless filtered
+- add events and macro tags found by Gamma public search (`queries=()` skips it)
 - flatten nested event markets
 - ingest discovered token/outcome rows
 
 Important note:
 
-- generic active-market pagination is a plumbing path
+- listing every open market is a plumbing path
 - targeted event-centric discovery is the current preferred path for macro/Fed
   research workflows
 - the dry-run summary helper is intended to guide manual review, not to

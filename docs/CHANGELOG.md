@@ -23,6 +23,11 @@ All notable changes to this project are documented here.
 - Earnings-date prices for several dates share a request, about 4 times faster for an index
 - Repeated FOMC syncs make 3 requests instead of 31: archive years already stored are skipped
 - Treasury auctions load in one request instead of five
+- Kalshi candles are requested for up to 100 markets at a time, and last trades only for markets
+  whose volume changed
+- The Polymarket daily refresh covers the Fed tag by default (`all_markets=True` for every open
+  market) and no longer takes `limit`
+- Polymarket candles resume at the newest stored bar, and a day is stored once it is over
 - Documentation now reflects timeseries, scheduler, FOMC, and prediction-markets as first-class repo surfaces
 - CI-aligned contributor guidance now centers on `make ci-local`
 - Repo examples/docs now avoid stale flags and outdated schema/table names
@@ -43,6 +48,12 @@ All notable changes to this project are documented here.
   removes the rows with the old dates, except those with votes or links added
 - The Bank of Canada meeting schedule loads again; the site refuses browser user agents
 - A failed FOMC sync no longer stops the Kalshi refresh when meetings are already stored
+- Kalshi backfills include markets that Kalshi moved to its archive, and the daily refresh can
+  still settle them
+- Polymarket trades load again, from the endpoint that replaced the retired one
+- Polymarket listings no longer rely on filters the API ignores; closed markets can be listed
+- Polymarket markets get their `result`, and stored markets are updated after they close
+- One failing prediction market no longer stops the refresh or candle backfill of the others
 - Bond-basis histories include the start date, all of the last day of intraday bars, and SOFR
 - `pytest` no longer runs live tests by default, and none of them write to a configured database
 - Removed stale CLI/documentation references such as nonexistent `--db` / `--ric` examples
@@ -58,6 +69,8 @@ All notable changes to this project are documented here.
   `get_instrument_state`, `get_extraction_progress`, `extract_contract_life_from_strip`,
   `convert_datetime_to_timezone`, `convert_earnings_times`, `get_mkt_cap_range`,
   `get_fomc_meeting_by_date`, `get_next_fomc_meeting` and `get_meeting_date_range`
+- `PolymarketClient.list_simplified_markets` and `list_tags`, the `active` and `archived` listing
+  filters, and `link_fomc_meeting` from the Kalshi extractor
 - `ExtractionResult.parquet_path` in the extraction pipeline; use the run's `parquet_files`
 - New databases no longer get the unused `extraction_progress` table and `data_coverage` view;
   existing databases keep theirs
