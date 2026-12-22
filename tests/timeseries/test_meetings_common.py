@@ -245,12 +245,37 @@ def test_fomc_incomplete_bounds_and_duplicate_dates():
     first, second = fomc.fetcher.build_fomc_meetings(
         [later, DAY, later],
         [
-            {"date": later, "upper": 4.5, "lower": 4.25},
-            {"date": DAY, "upper": 4.0},
+            {"date": later + timedelta(days=1), "upper": 4.5, "lower": 4.25},
+            {"date": DAY + timedelta(days=1), "upper": 4.0},
         ],
     )
     assert first.rate_lower is first.rate_upper is second.decision is None
     assert (second.rate_lower, second.rate_upper) == (4.25, 4.5)
+
+
+def test_fomc_decision_uses_the_rate_effective_the_next_day():
+    """FRED: 2024-09-18 is still 5.50; the 50 bp cut appears on 2024-09-19."""
+    history = {
+        date(2024, 7, 31): 5.5,
+        date(2024, 8, 1): 5.5,
+        date(2024, 9, 18): 5.5,
+        date(2024, 9, 19): 5.0,
+        date(2024, 11, 7): 5.0,
+        date(2024, 11, 8): 4.75,
+    }
+    rows = [{"date": d, "upper": u, "lower": u - 0.25} for d, u in history.items()]
+    july, september, november = fomc.fetcher.build_fomc_meetings(
+        [date(2024, 7, 31), date(2024, 9, 18), date(2024, 11, 7)], rows
+    )
+    assert july.rate_upper == 5.5
+    assert (september.decision, september.rate_change_bps) == (RateDecision.CUT, -50)
+    assert (november.decision, november.rate_change_bps) == (RateDecision.CUT, -25)
+
+
+def test_fomc_decision_is_unknown_until_the_new_rate_is_published():
+    rows = [{"date": DAY, "upper": 5.5, "lower": 5.25}]
+    (meeting,) = fomc.fetcher.build_fomc_meetings([DAY], rows)
+    assert meeting.rate_upper is None and meeting.decision is None
 
 
 def test_history_takes_precedence():

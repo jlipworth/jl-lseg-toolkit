@@ -154,7 +154,7 @@ class TestFetchFOMCMeetings:
 
         mock_fedtools.return_value = [date(2026, 1, 28)]
         mock_rate_history.return_value = [
-            {"date": date(2026, 1, 28), "upper": 4.50, "lower": 4.25}
+            {"date": date(2026, 1, 29), "upper": 4.50, "lower": 4.25}
         ]
         mock_future.return_value = [
             FOMCMeeting(
