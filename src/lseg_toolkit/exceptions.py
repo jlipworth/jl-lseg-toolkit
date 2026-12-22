@@ -5,6 +5,7 @@ Exception hierarchy:
     LsegError (base)
     ├── SessionError - Session management failures
     ├── DataRetrievalError - API call failures
+    │   └── ProviderUnavailableError - Failures that outlasted every retry
     ├── DataValidationError - Invalid/unexpected data
     └── ConfigurationError - Invalid configuration
 """
@@ -31,6 +32,13 @@ class DataRetrievalError(LsegError):
     - API call returns None or fails
     - Network timeout occurs
     - Invalid index/ticker specified
+    """
+
+
+class ProviderUnavailableError(DataRetrievalError):
+    """The provider kept failing, so asking about other instruments won't help.
+
+    Raised when timeouts, throttling or server errors outlast every retry.
     """
 
 

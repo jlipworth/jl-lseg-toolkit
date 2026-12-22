@@ -337,3 +337,42 @@ def test_fomc_resync_corrects_a_stored_decision(db_conn):
     stored = get_fomc_meeting_by_date(db_conn, september)
     assert (stored["decision"], stored["rate_change_bps"]) == ("cut", -50)
     assert float(stored["rate_upper"]) == 5.0
+
+
+@pytest.mark.usefixtures("ambient_postgres")
+def test_extraction_requests_each_settled_date_once(monkeypatch, db_conn):
+    """Coverage, rows and planning agree through the real schema."""
+    from lseg_toolkit.timeseries import pipeline
+    from lseg_toolkit.timeseries.config import TimeSeriesConfig
+
+    client = MagicMock()
+
+    def history(rics, start, end, **_kwargs):
+        days = pd.bdate_range(pd.Timestamp(start) + timedelta(days=1), end)
+        return pd.DataFrame({"BID": 1.0, "ASK": 1.2}, index=days)
+
+    client.get_history.side_effect = history
+    monkeypatch.setattr(pipeline, "get_client", lambda: client)
+
+    def extract(start, end, **options):
+        config = TimeSeriesConfig(
+            symbols=["EURUSD"],
+            asset_class=AssetClass.FX_SPOT,
+            start_date=start,
+            end_date=end,
+            export_parquet=False,
+            **options,
+        )
+        result = pipeline.TimeSeriesExtractionPipeline(config, verbose=False).run()
+        assert result.failure_count == 0, result.results
+        return result.total_rows
+
+    whole = date(2026, 1, 5), date(2026, 1, 30)
+    assert extract(date(2026, 1, 12), date(2026, 1, 16)) == 5
+    assert extract(*whole) == 15
+    calls = client.get_history.call_count
+    assert extract(*whole) == 0
+    assert client.get_history.call_count == calls
+    assert extract(*whole, refresh=True) == 20
+    stored = load_timeseries(db_conn, "EURUSD", *whole)
+    assert len(stored) == 20

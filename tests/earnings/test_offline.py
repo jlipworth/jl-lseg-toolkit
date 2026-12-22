@@ -250,7 +250,7 @@ def test_real_pipeline_with_mock_sdk_uses_local_date_and_cached_price(
             return pd.DataFrame(
                 {"Instrument": ["A"], "Event Start Date": [last_release]}
             )
-        if fields == ["TR.PriceClose"]:
+        if fields[0].startswith("TR.PriceClose("):
             return pd.DataFrame({"Instrument": ["A"], "Price Close": ["4"]})
         return pd.DataFrame()
 
@@ -269,7 +269,7 @@ def test_real_pipeline_with_mock_sdk_uses_local_date_and_cached_price(
     assert get.call_count == 5 + len(price_dates)
     fields = [call.kwargs["fields"] for call in get.call_args_list]
     assert sum("TR.CommonName" in request for request in fields) == 1
-    assert sum("TR.PriceClose" in request for request in fields) == 1 + len(price_dates)
+    assert sum("TR.PriceClose" in request for request in fields) == 1
     assert [
         "TR.RevenueMean(Period=FQ1)",
         "TR.EBITDAMean(Period=FQ1)",
@@ -280,12 +280,9 @@ def test_real_pipeline_with_mock_sdk_uses_local_date_and_cached_price(
         "TR.EPSMean(Period=FY1)",
         "TR.EPSMean(Period=FY1).periodenddate",
     ] in fields
-    price_calls = [
-        call
-        for call in get.call_args_list
-        if call.kwargs["fields"] == ["TR.PriceClose"]
+    assert [f for f in fields if f[0].startswith("TR.PriceClose(")] == [
+        [f"TR.PriceClose(SDate={date},EDate={date})"] for date in price_dates
     ]
-    assert [c.kwargs["parameters"]["EDate"] for c in price_calls] == price_dates
     sheet = load_workbook(path)["Energy"]
     assert sheet["C2"].value == datetime(2020, 1, 1)
     assert sheet["D2"].value == "05:00 PM PST"

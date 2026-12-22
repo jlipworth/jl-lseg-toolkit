@@ -152,7 +152,12 @@ def filter_universe(
         if max_market_cap is not None:
             valid &= caps <= max_market_cap
     if country is not None:
-        aliases = ("Headquarters Country Code", "HQ Country Code", "Country Code")
+        aliases = (
+            "Country ISO Code of Headquarters",
+            "Headquarters Country Code",
+            "HQ Country Code",
+            "Country Code",
+        )
         col = next((name for name in aliases if name in data), None)
         if col is None:
             raise DataValidationError("Missing headquarters country code")

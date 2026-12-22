@@ -414,7 +414,9 @@ def test_batched_earnings_return(close):
         )
     assert get.call_count == 2
     assert get.call_args.kwargs["universe"] == ["A", "B"]
-    assert get.call_args.kwargs["parameters"]["SDate"] == "2020-01-02"
+    assert get.call_args.kwargs["fields"] == [
+        "TR.PriceClose(SDate=2020-01-02,EDate=2020-01-02)"
+    ]
     assert list(data) == [
         "Instrument",
         "Last Earnings Date",
@@ -434,14 +436,20 @@ def test_snapshot_closes_skip_current_request_and_match_sdk_returns(snapshot):
     tickers = ["A", "B"]
     client = LsegEquityClient(False)
 
-    def get_data(*, universe, fields, parameters):
+    release = "TR.PriceClose(SDate=2020-01-02,EDate=2020-01-02)"
+
+    def get_data(*, universe, fields, parameters=None):
         assert universe == tickers
         if fields == ["TR.EventStartDate", "TR.EventType"]:
             return pd.DataFrame(
                 {"Instrument": tickers, "Event Start Date": ["2020-01-02"] * 2}
             )
-        assert fields == ["TR.PriceClose"]
-        prices = [5, 3] if parameters["SDate"] == "2020-01-10" else [4, 4]
+        if fields == ["TR.PriceClose"]:
+            assert parameters["SDate"] == "2020-01-10"
+            prices = [5, 3]
+        else:
+            assert fields == [release]
+            prices = [4, 4]
         return pd.DataFrame({"Instrument": tickers, "Price Close": prices})
 
     with patch.object(session.rd, "get_data", side_effect=get_data) as get:
@@ -452,10 +460,7 @@ def test_snapshot_closes_skip_current_request_and_match_sdk_returns(snapshot):
             tickers, "2020-01-10", current_prices=snapshot
         )
     assert get.call_count == 2
-    assert get.call_args.kwargs["parameters"] == {
-        "SDate": "2020-01-02",
-        "EDate": "2020-01-02",
-    }
+    assert get.call_args.kwargs["fields"] == [release]
     assert actual["Since Last Earnings Return"].tolist() == [25, -25]
     pd.testing.assert_frame_equal(actual, expected)
 

@@ -97,7 +97,11 @@ variables.
 Common scheduler settings:
 - `SCHEDULER_MAX_WORKERS`
 - `SCHEDULER_RATE_LIMIT`
-- `SCHEDULER_MAX_RICS_PER_BATCH`
+- `SCHEDULER_MAX_RICS`: RICs per provider call
+- `SCHEDULER_REQUEST_RETRY_DELAY`: seconds before a failed request is repeated, doubling
+  each time (default 5)
+- `SCHEDULER_RETRY_DELAY`: seconds before a failed instrument is eligible again
+  (default 60)
 - `SCHEDULER_INTRADAY_RETENTION`
 
 ## Schema summary
@@ -116,7 +120,7 @@ Key columns:
 - `priority`
 - `enabled`
 - `lookback_days`
-- `max_chunk_days`
+- `max_chunk_days` (intraday jobs only; daily and longer bars use one request)
 
 ### `scheduler_state`
 
@@ -157,7 +161,7 @@ Key columns:
 
 1. build an instrument universe from `universes.py`
 2. fetch gaps/lookback windows
-3. extract data in chunks
+3. extract data, in chunks for intraday jobs
 4. save results into the appropriate `timeseries_*` table
 5. update `scheduler_state` and `scheduler_runs`
 

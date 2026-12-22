@@ -22,6 +22,7 @@ from ..client._calculations import (
     SECTOR,
     calculate_metrics,
 )
+from ..client._snapshot import get_snapshot
 from ..client.company import snapshot_parameters
 from ..client.constituents import filter_universe
 from ..client.financial import NTM_FIELDS, SNAPSHOT_FIELDS
@@ -125,10 +126,14 @@ class EquityScreenerPipeline(ReportPipeline[EquityScreenerConfig]):
                 as_of_date=self._screen_date,
             )
 
-        # Discovery.Screener expands to RICs only. Request the filter values
-        # at the screen date instead of embedding current values in SCREEN.
+        # Leave other countries on the server, then check the country at the
+        # screen date. Caps are only filtered here: a dated cap inside SCREEN
+        # took 28 seconds and let through names below the bound.
+        terms = ["U(IN(Equity(active,public,primary)))"]
+        if self.config.country is not None:
+            terms.append(f'IN(TR.HQCountryCode,"{self.config.country}")')
         return filter_universe(
-            "SCREEN(U(IN(Equity(active,public,primary))))",
+            f"SCREEN({','.join(terms)})",
             self.config.min_mkt_cap,
             self.config.max_mkt_cap,
             country=self.config.country,
@@ -153,11 +158,7 @@ class EquityScreenerPipeline(ReportPipeline[EquityScreenerConfig]):
         ]
 
         try:
-            df = rd.get_data(
-                universe=rics,
-                fields=fields,
-                parameters=snapshot_parameters(self._screen_date),
-            )
+            df = get_snapshot(rics, fields, snapshot_parameters(self._screen_date))
 
             if df is None or df.empty:
                 return pd.DataFrame(

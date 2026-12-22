@@ -77,6 +77,11 @@ class SessionManager:
             # Load app key from config files (returns None if not found)
             app_key = load_app_key()
 
+            # The SDK repeats throttled (429) requests for its other endpoints only.
+            rd.get_config().set_param(
+                "apis.data.datagrid.auto-retry", True, auto_create=True
+            )
+
             session = rd.open_session(app_key=app_key) if app_key else rd.open_session()
             state = getattr(session, "open_state", None)
             if str(getattr(state, "name", state)).split(".")[-1].casefold() == "closed":

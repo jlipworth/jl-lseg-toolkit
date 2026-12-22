@@ -9,11 +9,8 @@ the codebase to improve maintainability and make adjustments easier.
 # API Request Configuration
 # =============================================================================
 
-# Maximum number of concurrent API requests in ThreadPoolExecutor.
-# Value of 11 is based on empirical testing with LSEG API - higher values
-# don't improve performance and may trigger rate limiting. Lower values
-# are slower due to underutilized parallelism. 11 provides optimal balance
-# for typical queries (5-10 unique earnings dates + 1 reference price fetch).
+# Maximum number of concurrent price requests. Closes for many earnings dates
+# share a request, so a report rarely sends more than two or three.
 MAX_WORKERS = 11
 
 # Maximum depth to search parent directories for local config file.

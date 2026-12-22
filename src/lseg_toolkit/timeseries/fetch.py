@@ -12,13 +12,19 @@ import logging
 import re
 from collections.abc import Callable, Iterable, Iterator
 from datetime import date, timedelta
+from functools import partial
 from itertools import batched
 from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
 
-from lseg_toolkit.exceptions import DataRetrievalError, InstrumentNotFoundError
+from lseg_toolkit.exceptions import (
+    DataRetrievalError,
+    InstrumentNotFoundError,
+    ProviderUnavailableError,
+    SessionError,
+)
 from lseg_toolkit.timeseries import fed_funds
 from lseg_toolkit.timeseries._contracts import (
     CONTINUOUS_RIC_PATTERN,
@@ -300,6 +306,39 @@ def fetch_single_history(
     return _clamp_frame(result, start, end)
 
 
+class _Outage:
+    """Tell a provider outage from one bad RIC, to stop asking RIC by RIC.
+
+    ``error`` is set once the session is gone, or once two RICs in a row failed
+    after every retry. A failed batch alone may still be one RIC's fault.
+    """
+
+    def __init__(self) -> None:
+        self.error: Exception | None = None
+        self._streak = 0
+
+    def record(self, result: object, *, batch: bool = False) -> None:
+        unavailable = isinstance(result, ProviderUnavailableError) and not batch
+        self._streak = self._streak + 1 if unavailable else 0
+        if isinstance(result, SessionError) or self._streak > 1:
+            assert isinstance(result, Exception)
+            self.error = result
+
+    def attempt(
+        self, fetch: Callable[[], pd.DataFrame], *, batch: bool = False
+    ) -> pd.DataFrame | Exception:
+        """Fetch, or return the known outage without a request."""
+        if self.error is not None:
+            return self.error
+        result: pd.DataFrame | Exception
+        try:
+            result = fetch()
+        except Exception as exc:
+            result = exc
+        self.record(result, batch=batch)
+        return result
+
+
 def _fetch_ff_batch(
     client: LSEGDataClient,
     ranks: list[int],
@@ -310,18 +349,21 @@ def _fetch_ff_batch(
 ) -> dict[str, pd.DataFrame | Exception]:
     """Keep successful strip members when the strip's own single-RIC retry fails."""
     errors: dict[str, Exception] = {}
+    outage = _Outage()
 
     def get_history(**kwargs: Any) -> pd.DataFrame:
         kwargs["raise_on_none"] = True
-        try:
-            return _call_get_history(client, **kwargs)
-        except Exception as exc:
-            ric = kwargs["rics"]
-            if not isinstance(ric, str):
-                raise
-            # Let the strip finish normalizing the other ranks, then restore this error.
-            errors[ric] = exc
-            return pd.DataFrame()
+        ric = kwargs["rics"]
+        result = outage.attempt(
+            partial(_call_get_history, client, **kwargs), batch=not isinstance(ric, str)
+        )
+        if not isinstance(result, Exception):
+            return result
+        if not isinstance(ric, str):
+            raise result
+        # Let the strip finish normalizing the other ranks, then restore this error.
+        errors[ric] = result
+        return pd.DataFrame()
 
     view = SimpleNamespace(get_history=get_history)
     frames = fetch_strip(view, start, end, ranks=ranks, interval=interval)
@@ -352,9 +394,10 @@ def fetch_batch_history(
             funds[ric] = rank
 
     results: dict[str, pd.DataFrame | Exception] = {}
+    outage = _Outage()
     for group in (regular, list(funds)):
         for chunk in batched(group, max_batch_size):
-            if len(chunk) == 1:
+            if len(chunk) == 1 or outage.error is not None:
                 continue
             try:
                 if chunk[0] in funds:
@@ -388,17 +431,15 @@ def fetch_batch_history(
                         if not frame.empty:
                             results[ric] = frame
             except Exception as exc:
+                outage.record(exc, batch=True)
                 # A single invalid RIC can crash the SDK's whole frame builder.
                 logger.warning("Retrying unresolved histories individually: %s", exc)
 
     for ric in rics:
         if ric not in results:
-            try:
-                results[ric] = fetch_single_history(
-                    client, ric, start, end, granularity
-                )
-            except Exception as exc:
-                results[ric] = exc
+            results[ric] = outage.attempt(
+                partial(fetch_single_history, client, ric, start, end, granularity)
+            )
     return {ric: results[ric] for ric in rics}
 
 
@@ -421,9 +462,14 @@ def fetch_grouped_history[T](
         key = start, end, fed_funds.parse_ff_continuous_rank(ric) is not None
         groups.setdefault(key, []).append((owner, ric))
 
+    outage = _Outage()
     for (start, end, _), tasks in groups.items():
         if pending is not None:
             tasks = [(owner, ric) for owner, ric in tasks if pending(owner)]
+        if outage.error is not None:
+            for owner, _ in tasks:
+                yield owner, start, end, outage.error
+            continue
         if not tasks:
             continue
         if len(tasks) > 1 and max_batch_size != 1:
@@ -432,15 +478,16 @@ def fetch_grouped_history[T](
                 client, rics, start, end, granularity, max_batch_size=max_batch_size
             )
             for owner, ric in tasks:
+                outage.record(frames[ric])
                 yield owner, start, end, frames[ric]
         else:
             for owner, _ in tasks:
-                try:
-                    frame = fetch_one(owner, start, end, granularity)
-                except Exception as exc:
-                    yield owner, start, end, exc
-                else:
-                    yield owner, start, end, frame
+                yield (
+                    owner,
+                    start,
+                    end,
+                    outage.attempt(partial(fetch_one, owner, start, end, granularity)),
+                )
 
 
 def _shape_or_aliases(columns: dict[str, str] | None) -> DataShape | dict[str, str]:
@@ -870,6 +917,7 @@ def _fetch_raw_histories(
 ) -> dict[str, pd.DataFrame]:
     """Split compatible histories, retrying failed or unidentified RICs alone."""
     frames: dict[str, pd.DataFrame] = {}
+    outage = _Outage()
     if len(mapping) > 1:
         try:
             batch = fetch(list(dict.fromkeys(mapping.values())))
@@ -881,28 +929,33 @@ def _fetch_raw_histories(
                     if not frame.empty:
                         frames[key] = frame
         except Exception as exc:
+            outage.record(exc, batch=True)
             logger.warning("Retrying history individually after batch failure: %s", exc)
+
+    def fetch_alone(key: str, ric: str) -> pd.DataFrame:
+        frame = fetch(ric)
+        if (
+            isinstance(frame.columns, pd.MultiIndex)
+            or isinstance(frame.index, pd.MultiIndex)
+            or "Instrument" in frame
+        ):
+            frame = _split_multi_ric_response(frame, {key: ric}).get(
+                key, pd.DataFrame()
+            )
+        return prepare(frame, key) if prepare and not frame.empty else frame
 
     results = {}
     for key, ric in mapping.items():
         if key in frames:
             results[key] = frames[key]
             continue
-        try:
-            frame = fetch(ric)
-            if (
-                isinstance(frame.columns, pd.MultiIndex)
-                or isinstance(frame.index, pd.MultiIndex)
-                or "Instrument" in frame
-            ):
-                frame = _split_multi_ric_response(frame, {key: ric}).get(
-                    key, pd.DataFrame()
-                )
-            results[key] = prepare(frame, key) if prepare and not frame.empty else frame
-        except Exception as exc:
-            if on_error is None:
-                raise
-            on_error(key, exc)
+        result = outage.attempt(partial(fetch_alone, key, ric))
+        if not isinstance(result, Exception):
+            results[key] = result
+        elif on_error is None:
+            raise result
+        else:
+            on_error(key, result)
     return results
 
 

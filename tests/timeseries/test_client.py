@@ -619,35 +619,6 @@ def test_retry_fails_fast_on_sdk_typeerror_and_permission_error(exc):
     mock_sleep.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "interval,days,windows",
-    [("1min", 30, 1), ("1min", 31, 2), ("hourly", 90, 1), ("hourly", 200, 3)],
-)
-@patch("lseg_toolkit.timeseries.client.rd")
-def test_intraday_history_stays_within_one_provider_page(
-    mock_rd, interval, days, windows
-):
-    """The SDK can stop paging early, so no request may need a second page."""
-    first = pd.Timestamp("2026-01-05", tz="UTC")
-    last = first + pd.Timedelta(days=days) - pd.Timedelta(seconds=1)
-
-    def history(*, universe, fields, start, end, interval):
-        index = pd.date_range(start, end, freq="D")
-        return pd.DataFrame({"BID": range(len(index))}, index=index)
-
-    mock_rd.get_history.side_effect = history
-    frame = LSEGDataClient(ClientConfig(rate_limit_delay=0)).get_history(
-        "EUR=", first.isoformat(), last.isoformat(), interval=interval
-    )
-    assert mock_rd.get_history.call_count == windows
-    assert frame.index.tolist() == pd.date_range(first, periods=days).tolist()
-    ends = [
-        pd.Timestamp(call.kwargs["end"]) - pd.Timestamp(call.kwargs["start"])
-        for call in mock_rd.get_history.call_args_list
-    ]
-    assert max(ends) < pd.Timedelta(days=30 if interval == "1min" else 90)
-
-
 @patch("lseg_toolkit.timeseries.client.rd")
 def test_daily_history_is_never_split(mock_rd):
     mock_rd.get_history.return_value = pd.DataFrame({"BID": [1]})
@@ -658,12 +629,12 @@ def test_daily_history_is_never_split(mock_rd):
 
 
 @patch("lseg_toolkit.timeseries.client.rd")
-def test_split_intraday_history_skips_empty_windows_and_keeps_instruments(mock_rd):
+def test_split_custom_instrument_history_keeps_instruments(mock_rd):
     index = pd.to_datetime(["2026-04-10", "2026-04-11"])
-    wide = pd.DataFrame({("EUR=", "BID"): [1, 2], ("GBP=", "BID"): [3, 4]}, index=index)
+    wide = pd.DataFrame({("S)A", "BID"): [1, 2], ("S)B", "BID"): [3, 4]}, index=index)
     mock_rd.get_history.side_effect = [pd.DataFrame(), wide]
     frame = LSEGDataClient(ClientConfig(rate_limit_delay=0)).get_history(
-        ["EUR=", "GBP="],
+        ["S)A", "S)B"],
         "2026-01-05T00:00:00Z",
         "2026-05-05T23:59:59Z",
         interval="hourly",

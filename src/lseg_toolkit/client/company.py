@@ -56,7 +56,7 @@ def get_company_data(
         "TR.TRBCEconomicSector": "TRBC Economic Sector Name",
         "TR.PriceClose": "Price Close",
         "TR.CompanyMarketCap": "Company Market Cap",
-        "TR.HQCountryCode": "Headquarters Country Code",
+        "TR.HQCountryCode": "Country ISO Code of Headquarters",
     }
     columns = ["Instrument", *(labels.get(f, f) for f in fields)]
     if not tickers:

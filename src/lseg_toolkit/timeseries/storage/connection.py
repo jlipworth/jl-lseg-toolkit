@@ -10,6 +10,7 @@ TimescaleDB/PostgreSQL support.
 
 from __future__ import annotations
 
+import atexit
 import threading
 import warnings
 from contextlib import AbstractContextManager, closing, contextmanager, suppress
@@ -71,6 +72,7 @@ def get_pool(
                 min_size=snapshot[1],
                 max_size=snapshot[2],
                 kwargs={"row_factory": dict_row},
+                open=True,
             )
             _pool_config = snapshot
 
@@ -93,6 +95,10 @@ def close_pool() -> None:
                 _pool.close()
             _pool = None
             _pool_config = None
+
+
+# An open pool delays interpreter exit by about 20 seconds on Python 3.13.
+atexit.register(close_pool)
 
 
 @contextmanager

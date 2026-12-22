@@ -58,6 +58,7 @@ lseg-extract SYMBOLS... [OPTIONS]
 |--------|-------------|
 | `--asset-class` | `futures`, `stir`, `fx`, `ois`, `govt-yield`, `fra` |
 | `--start` / `--end` | Date range in `YYYY-MM-DD` |
+| `--refresh` | Request the whole range again, including dates already stored |
 | `--interval` | `tick`, `1min`, `5min`, `10min`, `30min`, `hourly`, `daily`, `weekly`, `monthly` |
 | `--continuous` | Build a continuous futures series |
 | `--adjust` | `none`, `ratio`, `difference` |
@@ -67,6 +68,12 @@ lseg-extract SYMBOLS... [OPTIONS]
 | `--no-parquet` | Skip Parquet export |
 | `--list` | Print supported instruments |
 | `-q` / `--quiet` | Reduce progress output |
+
+By default only missing dates are requested. A date counts as stored once a request
+made after it settled has covered it, so today and recent weekdays without a value are
+asked for again. Data stored before coverage was recorded is requested once more. LSEG's
+later corrections to old dates are only picked up with `--refresh`. `--continuous` always
+requests its contracts, because the series is rebuilt as a whole.
 
 There is currently **no** `--ric` flag; if you want to use an explicit RIC,
 pass the RIC itself.
@@ -113,6 +120,9 @@ Current/future dates are not stored as completed coverage and are refreshed.
 
 Intraday requests are split into windows of 30 days (1min) or 90 days (longer
 bars), the most that fits in one LSEG response.
+The windows of all requested instruments are fetched several at a time, directly from
+the endpoint behind `rd.get_history`. An unknown RIC is reported on its own and does not
+affect the others.
 
 ### Direct client access
 
